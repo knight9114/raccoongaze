@@ -1,32 +1,77 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
-use crate::config::primitives::{AgentRole, FsAccessMode, ModelId, PolicyVersion};
+use serde::{Deserialize, Serialize};
 
+use crate::config::primitives::{
+    AgentRole, FsAccessMode, ModelId, PolicyVersion, ScalarPolicy, SecretRef, SetPolicy,
+    TogglePolicy,
+};
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AdminPolicy {
     pub version: PolicyVersion,
     pub models: ModelsPolicy,
     pub audit: AuditPolicy,
+    pub rlimits: RLimitPolicy,
+    pub problems: ProblemPolicy,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ModelsPolicy {
-    base_url: String,
-    models: BTreeMap<ModelId, ModelSpec>,
-    unlisted_allowed: bool,
-    unlisted_fs_access_mode: FsAccessMode,
+    pub default_base_url: String,
+    /// Fail-closed allowlist of permitted upstream LLM hostnames or URL prefixes.
+    pub allowed_upstream_hosts: BTreeSet<String>,
+    /// Admin-only invariant: require host proxy to present client mTLS certs upstream.
+    pub require_upstream_mtls: bool,
+
+    pub models: BTreeMap<ModelId, ModelSpec>,
+
+    /// Admin-only switch: whether hosts/tasks may use models absent from `models`.
+    pub unlisted_allowed: bool,
+    pub unlisted_fs_access_mode: ScalarPolicy<FsAccessMode>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ModelSpec {
-    enabled: bool,
-    allowed_roles: Vec<AgentRole>,
-    description: String,
-    fs_access_mode: FsAccessMode,
-    base_url: Option<String>,
-    api_key: Option<String>,
+    /// Admin-only switch: disabled models cannot be enabled by hosts or problems.
+    pub enabled: bool,
+    pub allowed_roles: SetPolicy<AgentRole>,
+    pub description: String,
+    pub fs_access_mode: ScalarPolicy<FsAccessMode>,
+    #[serde(default)]
+    pub base_url: Option<String>,
+    /// Reference to an admin-managed secret rather than raw key material.
+    #[serde(default)]
+    pub api_key_ref: Option<SecretRef>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AuditPolicy {
-    on_task_proposed: bool,
-    on_worker_tool: bool,
-    reviewed_tools: Vec<String>,
-    fail_closed_on_error: bool,
+    pub on_task_proposed: TogglePolicy,
+    pub on_worker_tool: TogglePolicy,
+    pub reviewed_tools: SetPolicy<String>,
+    /// Admin-only invariant: abort the task immediately if the auditor fails or times out.
+    pub fail_closed_on_error: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RLimitPolicy {
+    pub max_memory_bytes: ScalarPolicy<u64>,
+    pub max_cpu_secs: ScalarPolicy<u64>,
+    pub max_open_files: ScalarPolicy<u64>,
+    pub max_processes: ScalarPolicy<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProblemPolicy {
+    pub max_planner_turns: ScalarPolicy<u64>,
+    pub max_parallel_workers: ScalarPolicy<u64>,
+    /// Wall-clock task deadline (complements `max_cpu_secs` for hung network I/O).
+    pub task_timeout_secs: ScalarPolicy<u64>,
 }

@@ -1,28 +1,93 @@
+use std::collections::BTreeSet;
+use std::fmt;
+
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
 pub struct PolicyVersion(pub u64);
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct HostProfileHash(pub String);
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
 pub struct ModelId(pub String);
 
+impl fmt::Display for ModelId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// Reference to a secret stored outside the versioned policy (e.g., an env var name
+/// or secret manager key). Safe to serialize, hash, and display in logs.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct SecretRef(pub String);
+
+/// In-memory secret loaded on the analyst host.
+/// Deliberately omits `Serialize` and redacts `Debug` so it cannot leak into
+/// SQLite snapshots, HTTP payloads, or tracing logs.
+#[derive(Clone, Deserialize)]
+#[serde(transparent)]
+pub struct SecretString(String);
+
+impl SecretString {
+    pub fn new(value: impl Into<String>) -> Self {
+        Self(value.into())
+    }
+
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for SecretString {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("[REDACTED]")
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum AgentRole {
     Planner,
     Worker,
     Auditor,
 }
 
+/// Ordered strictly from least privilege to most privilege.
+/// `ReadOnly < ReadWrite` enables direct ceiling checks (`requested <= max`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum FsAccessMode {
     ReadOnly,
+    #[default]
     ReadWrite,
 }
 
-pub enum PolicyValue<T>
-where
-    T: Ord,
-{
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HarnessKind {
+    Claude,
+    Codex,
+    Pi,
+}
+
+/// Governance rule for ordered scalar values (numbers, `FsAccessMode`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ScalarPolicy<T> {
     Locked {
         value: T,
     },
     Bounded {
         default: T,
+        #[serde(default)]
         min: Option<T>,
+        #[serde(default)]
         max: Option<T>,
     },
     Default {
@@ -30,6 +95,46 @@ where
     },
 }
 
-pub struct UlimitSpec {
+/// Governance rule for boolean flags that lower layers are permitted to override.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
+pub enum TogglePolicy {
+    Locked { value: bool },
+    Default { value: bool },
+}
 
+/// Governance rule for sets (`BTreeSet` guarantees deterministic hashing and no duplicates).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    tag = "mode",
+    rename_all = "snake_case",
+    deny_unknown_fields,
+    bound(
+        serialize = "T: Ord + Serialize",
+        deserialize = "T: Ord + Deserialize<'de>"
+    )
+)]
+pub enum SetPolicy<T> {
+    /// Exact set enforced by admin.
+    Locked { values: BTreeSet<T> },
+    /// Lower layers may narrow the set (e.g., `allowed_roles`), never add unlisted entries.
+    SubsetOf {
+        default: BTreeSet<T>,
+        allowed: BTreeSet<T>,
+    },
+    /// Lower layers may expand the set (e.g., `reviewed_tools`), never remove required entries.
+    SupersetOf {
+        default: BTreeSet<T>,
+        required: BTreeSet<T>,
+    },
+}
+
+/// Optional resource-limit overrides or local host caps, applied via `setrlimit`/`prlimit`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RLimitOverride {
+    pub max_memory_bytes: Option<u64>,
+    pub max_cpu_secs: Option<u64>,
+    pub max_open_files: Option<u64>,
+    pub max_processes: Option<u64>,
 }
