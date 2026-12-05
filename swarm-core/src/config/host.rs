@@ -1,5 +1,7 @@
-use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::PathBuf,
+};
 
 use serde::{Deserialize, Serialize};
 
@@ -62,8 +64,6 @@ pub struct SandboxProfile {
 
     /// Default local EXT4 scratch path (avoids NFS lock/metadata issues inside sandboxes).
     pub default_scratch_dir: PathBuf,
-    /// Canonical host directories that problems are allowed to target.
-    pub allowed_project_roots: BTreeSet<PathBuf>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -71,7 +71,6 @@ pub struct SandboxProfile {
 pub struct SandboxCapabilities {
     pub bwrap_clearenv: bool,
     pub bwrap_die_with_parent: bool,
-    pub pasta_ipv4_only: bool,
     pub user_namespaces_enabled: bool,
 }
 
@@ -108,4 +107,6 @@ pub struct HostModelConfig {
     pub max_fs_access_mode: Option<FsAccessMode>,
     #[serde(default)]
     pub base_url: Option<String>,
+    #[serde(default)]
+    pub has_local_api_key: bool,
 }

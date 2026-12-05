@@ -3,8 +3,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 
 use crate::config::primitives::{
-    AgentRole, FsAccessMode, ModelId, PolicyVersion, ScalarPolicy, SecretRef, SetPolicy,
-    TogglePolicy,
+    AgentRole, AllowedUpstream, FsAccessMode, ModelId, PolicyVersion, ScalarPolicy, SecretRef,
+    SetPolicy, TogglePolicy,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -22,7 +22,7 @@ pub struct AdminPolicy {
 pub struct ModelsPolicy {
     pub default_base_url: String,
     /// Fail-closed allowlist of permitted upstream LLM hostnames or URL prefixes.
-    pub allowed_upstream_hosts: BTreeSet<String>,
+    pub allowed_upstream_hosts: BTreeSet<AllowedUpstream>,
     /// Admin-only invariant: require host proxy to present client mTLS certs upstream.
     pub require_upstream_mtls: bool,
 

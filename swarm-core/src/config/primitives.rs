@@ -1,5 +1,4 @@
-use std::collections::BTreeSet;
-use std::fmt;
+use std::{collections::BTreeSet, fmt};
 
 use serde::{Deserialize, Serialize};
 
@@ -60,7 +59,9 @@ pub enum AgentRole {
 
 /// Ordered strictly from least privilege to most privilege.
 /// `ReadOnly < ReadWrite` enables direct ceiling checks (`requested <= max`).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum FsAccessMode {
     ReadOnly,
@@ -137,4 +138,28 @@ pub struct RLimitOverride {
     pub max_cpu_secs: Option<u64>,
     pub max_open_files: Option<u64>,
     pub max_processes: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AllowedScheme {
+    HttpsOnly,
+    HttpOrHttps, // Useful for local loopback proxies/tunnels only
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
+pub enum PortRule {
+    Any,
+    Exact { port: u16 },
+    Range { min: u16, max: u16 },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AllowedUpstream {
+    pub scheme: AllowedScheme,
+    /// Exact hostname or IPv4 literal (e.g. "api.official.corporate.com", "127.0.0.1", "localhost")
+    pub host: String,
+    pub port: PortRule,
 }
