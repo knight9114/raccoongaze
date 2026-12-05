@@ -1,0 +1,8 @@
+[package]
+name = "swarm-core"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+serde = { version = "1.0.229", features = ["derive"] }
+thiserror = "2.0.21"
