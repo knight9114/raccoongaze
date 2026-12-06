@@ -1,0 +1,11 @@
+pub mod db;
+pub mod errors;
+pub mod sqlite;
+pub mod store;
+
+pub use db::{open_in_memory_pool, open_sqlite_pool};
+pub use errors::StoreError;
+pub use sqlite::SqliteStore;
+pub use store::{
+    AuditPhase, NewAuditEvent, OutboxEnvelope, SwarmStore, WorkerClaimOutcome, WorkerCompletion,
+};

@@ -1,0 +1,998 @@
+use sqlx::{Row, Sqlite, SqlitePool, Transaction};
+
+use swarm_core::{
+    config::{
+        effective::EffectivePlannerConfig,
+        host::HostProfile,
+        jobs::{ProblemSpec, TaskSpec},
+        policy::AdminPolicy,
+        primitives::{HostProfileHash, PolicyVersion, ToolCategory},
+        resolver::{resolve_planner_config, resolve_scalar, resolve_worker_config},
+    },
+    hash::hash_host_profile,
+    protocol::{
+        AuditDecision, MessageId, NodeId, PlannerDecision, PlannerOutput, ProblemId, SseEvent,
+        TaskId,
+    },
+    state::{
+        Effect, PlannerStatus, PlannerTurnOutcome, ProblemAggregate, ProblemEvent, ProblemStatus,
+        ProposedTask, TaskDenialReason, TaskFailureReason,
+    },
+};
+use uuid::Uuid;
+
+use crate::{
+    errors::StoreError,
+    store::{
+        AuditEventResult, AuditPhase, ClaimedPlannerTurn, NewAuditEvent, OutboxEnvelope,
+        PlannerTurnResult, SwarmStore, WorkerClaimOutcome, WorkerCompletion,
+    },
+};
+
+#[derive(Clone)]
+pub struct SqliteStore {
+    pool: SqlitePool,
+}
+
+impl SqliteStore {
+    pub fn new(pool: SqlitePool) -> Self {
+        Self { pool }
+    }
+}
+
+impl SwarmStore for SqliteStore {
+    async fn publish_policy(
+        &self,
+        mut policy: AdminPolicy,
+        created_by: &str,
+    ) -> Result<(AdminPolicy, OutboxEnvelope), StoreError> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+
+        let next_ver: i64 =
+            sqlx::query_scalar("SELECT COALESCE(MAX(version), 0) + 1 FROM admin_policies")
+                .fetch_one(&mut *tx)
+                .await?;
+
+        policy.version = PolicyVersion(next_ver as u64);
+        let policy_json = serde_json::to_string(&policy)?;
+
+        sqlx::query(
+            "INSERT INTO admin_policies (version, policy_json, created_by) VALUES (?, ?, ?)",
+        )
+        .bind(next_ver)
+        .bind(&policy_json)
+        .bind(created_by)
+        .execute(&mut *tx)
+        .await?;
+
+        let outbox = insert_outbox(
+            &mut tx,
+            None,
+            None,
+            SseEvent::PolicyUpdated {
+                version: policy.version,
+            },
+        )
+        .await?;
+
+        tx.commit().await?;
+        Ok((policy, outbox))
+    }
+
+    async fn latest_policy(&self) -> Result<AdminPolicy, StoreError> {
+        let mut conn = self.pool.acquire().await?;
+        load_latest_policy(&mut conn).await
+    }
+
+    async fn register_node(
+        &self,
+        node_id: &NodeId,
+        profile: &HostProfile,
+    ) -> Result<HostProfileHash, StoreError> {
+        let profile_hash = hash_host_profile(profile)?;
+        let profile_json = serde_json::to_string(profile)?;
+
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+
+        sqlx::query(
+            "INSERT OR IGNORE INTO host_profiles (profile_hash, node_id, profile_json)
+             VALUES (?, ?, ?)",
+        )
+        .bind(&profile_hash.0)
+        .bind(&node_id.0)
+        .bind(&profile_json)
+        .execute(&mut *tx)
+        .await?;
+
+        sqlx::query(
+            "INSERT INTO nodes (node_id, username, hostname, current_profile_hash)
+             VALUES (?, ?, ?, ?)
+             ON CONFLICT(node_id) DO UPDATE SET
+                 username = excluded.username,
+                 hostname = excluded.hostname,
+                 current_profile_hash = excluded.current_profile_hash,
+                 last_seen_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')",
+        )
+        .bind(&node_id.0)
+        .bind(&profile.username)
+        .bind(&profile.hostname)
+        .bind(&profile_hash.0)
+        .execute(&mut *tx)
+        .await?;
+
+        tx.commit().await?;
+        Ok(profile_hash)
+    }
+
+    async fn apply_problem_event(
+        &self,
+        problem_id: &ProblemId,
+        expected_revision: Option<u64>,
+        event: ProblemEvent,
+    ) -> Result<(ProblemAggregate, Vec<OutboxEnvelope>), StoreError> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+
+        let mut agg = load_problem_aggregate(&mut tx, problem_id).await?;
+        let loaded_rev = agg.revision;
+
+        if let Some(expected) = expected_revision
+            && loaded_rev != expected {
+                return Err(StoreError::OptimisticLockConflict {
+                    problem_id: problem_id.clone(),
+                    expected_revision: expected,
+                });
+            }
+
+        let effects = agg.apply(event)?;
+        save_problem_aggregate(&mut tx, &agg, loaded_rev).await?;
+        let outbox = persist_effects_to_outbox(&mut tx, &agg, &effects).await?;
+
+        tx.commit().await?;
+        Ok((agg, outbox))
+    }
+
+    async fn claim_worker_task(
+        &self,
+        problem_id: &ProblemId,
+        task_id: &TaskId,
+    ) -> Result<WorkerClaimOutcome, StoreError> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+
+        let policy = load_latest_policy(&mut tx).await?;
+        let (mut agg, problem_spec) = load_problem_with_spec(&mut tx, problem_id).await?;
+        let loaded_rev = agg.revision;
+
+        let (host_profile, host_hash) =
+            load_current_node_profile(&mut tx, &agg.target_node_id).await?;
+        let task_spec = load_task_spec(&mut tx, task_id).await?;
+
+        match resolve_worker_config(
+            &policy,
+            &host_profile,
+            host_hash.clone(),
+            &problem_spec,
+            &task_spec,
+        ) {
+            Ok(effective_config) => {
+                let effects = agg.apply(ProblemEvent::WorkerStarted {
+                    task_id: task_id.clone(),
+                })?;
+
+                let config_json = serde_json::to_string(&effective_config)?;
+                sqlx::query(
+                    "INSERT INTO task_runs
+                     (task_id, problem_id, policy_version, host_profile_hash, effective_config_json)
+                     VALUES (?, ?, ?, ?, ?)",
+                )
+                .bind(&task_id.0)
+                .bind(&problem_id.0)
+                .bind(policy.version.0 as i64)
+                .bind(&host_hash.0)
+                .bind(&config_json)
+                .execute(&mut *tx)
+                .await?;
+
+                save_problem_aggregate(&mut tx, &agg, loaded_rev).await?;
+                let outbox = persist_effects_to_outbox(&mut tx, &agg, &effects).await?;
+
+                tx.commit().await?;
+                Ok(WorkerClaimOutcome::Claimed {
+                    effective_config: Box::new(effective_config),
+                    outbox,
+                })
+            }
+            Err(config_err) => {
+                let effects = agg.apply(ProblemEvent::TaskProposalDenied {
+                    task_id: task_id.clone(),
+                    reason: TaskDenialReason::PolicyConfigRejected {
+                        error: config_err.to_string(),
+                    },
+                })?;
+
+                save_problem_aggregate(&mut tx, &agg, loaded_rev).await?;
+                let outbox = persist_effects_to_outbox(&mut tx, &agg, &effects).await?;
+
+                tx.commit().await?;
+                Ok(WorkerClaimOutcome::RejectedByPolicy {
+                    error: config_err,
+                    outbox,
+                })
+            }
+        }
+    }
+
+    async fn outbox_since_for_node(
+        &self,
+        node_id: &NodeId,
+        last_seq: i64,
+        limit: i64,
+    ) -> Result<Vec<OutboxEnvelope>, StoreError> {
+        let rows = sqlx::query(
+            "SELECT seq, payload_json
+             FROM outbox_events
+             WHERE seq > ?
+               AND (target_node_id IS NULL OR target_node_id = ?)
+             ORDER BY seq ASC
+             LIMIT ?",
+        )
+        .bind(last_seq)
+        .bind(&node_id.0)
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await?;
+
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            let seq: i64 = row.try_get("seq")?;
+            let json: String = row.try_get("payload_json")?;
+            out.push(OutboxEnvelope {
+                seq,
+                event: serde_json::from_str(&json)?,
+            });
+        }
+        Ok(out)
+    }
+
+    async fn create_problem(
+        &self,
+        target_node_id: &NodeId,
+        created_by: &str,
+        spec: ProblemSpec,
+    ) -> Result<(ProblemAggregate, Vec<OutboxEnvelope>), StoreError> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+
+        let policy = load_latest_policy(&mut tx).await?;
+        let (host_profile, host_hash) = load_current_node_profile(&mut tx, target_node_id).await?;
+
+        // Validate ProblemSpec against latest policy + current host before inserting anything.
+        let effective = resolve_planner_config(&policy, &host_profile, host_hash, &spec)?;
+
+        let problem_id = ProblemId(Uuid::now_v7().to_string());
+        let (agg, effects) = ProblemAggregate::new(
+            problem_id.clone(),
+            target_node_id.clone(),
+            effective.max_turns(),
+            effective.max_parallel_workers(),
+        );
+
+        let spec_json = serde_json::to_string(&spec)?;
+        let agg_json = serde_json::to_string(&agg)?;
+
+        sqlx::query(
+            "INSERT INTO problems
+             (id, target_node_id, created_by, revision, status, planner_status, spec_json, aggregate_json)
+             VALUES (?, ?, ?, ?, 'active', 'wake_pending', ?, ?)",
+        )
+        .bind(&problem_id.0)
+        .bind(&target_node_id.0)
+        .bind(created_by)
+        .bind(agg.revision as i64)
+        .bind(&spec_json)
+        .bind(&agg_json)
+        .execute(&mut *tx)
+        .await?;
+
+        let outbox = persist_effects_to_outbox(&mut tx, &agg, &effects).await?;
+        tx.commit().await?;
+
+        Ok((agg, outbox))
+    }
+
+    async fn claim_planner_turn(
+        &self,
+        problem_id: &ProblemId,
+    ) -> Result<ClaimedPlannerTurn, StoreError> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+
+        let policy = load_latest_policy(&mut tx).await?;
+        let (mut agg, problem_spec) = load_problem_with_spec(&mut tx, problem_id).await?;
+        let loaded_rev = agg.revision;
+        let (host_profile, host_hash) =
+            load_current_node_profile(&mut tx, &agg.target_node_id).await?;
+
+        // Re-resolve fresh on every turn so mid-flight policy/host edits apply immediately.
+        let effective =
+            resolve_planner_config(&policy, &host_profile, host_hash.clone(), &problem_spec)?;
+
+        let effects = agg.apply(ProblemEvent::PlannerClaimedTurn {
+            effective_max_parallel_workers: effective.max_parallel_workers(),
+        })?;
+
+        let (turn_number, inbox_batch) = effects
+            .into_iter()
+            .find_map(|eff| match eff {
+                Effect::DeliverPlannerBatch { turn, items, .. } => Some((turn, items)),
+                _ => None,
+            })
+            .ok_or_else(|| {
+                StoreError::NotFound(format!(
+                    "PlannerClaimedTurn produced no DeliverPlannerBatch for '{}'",
+                    problem_id.0
+                ))
+            })?;
+
+        let config_json = serde_json::to_string(&effective)?;
+        let batch_json = serde_json::to_string(&inbox_batch)?;
+
+        sqlx::query(
+            "INSERT INTO planner_turns
+             (problem_id, turn_number, policy_version, host_profile_hash, effective_config_json, inbox_batch_json)
+             VALUES (?, ?, ?, ?, ?, ?)",
+        )
+        .bind(&problem_id.0)
+        .bind(turn_number as i64)
+        .bind(policy.version.0 as i64)
+        .bind(&host_hash.0)
+        .bind(&config_json)
+        .bind(&batch_json)
+        .execute(&mut *tx)
+        .await?;
+
+        save_problem_aggregate(&mut tx, &agg, loaded_rev).await?;
+        tx.commit().await?;
+
+        Ok(ClaimedPlannerTurn {
+            problem_id: problem_id.clone(),
+            turn_number,
+            effective_config: Box::new(effective),
+            inbox_batch,
+        })
+    }
+
+    async fn complete_planner_turn(
+        &self,
+        problem_id: &ProblemId,
+        turn_number: u64,
+        output: PlannerOutput,
+    ) -> Result<PlannerTurnResult, StoreError> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+
+        let mut agg = load_problem_aggregate(&mut tx, problem_id).await?;
+        let loaded_rev = agg.revision;
+
+        match agg.planner {
+            PlannerStatus::Running { turn, .. } if turn == turn_number => {}
+            PlannerStatus::Running { turn, .. } => {
+                return Err(StoreError::TurnMismatch {
+                    problem_id: problem_id.clone(),
+                    expected_turn: turn,
+                    actual_turn: turn_number,
+                });
+            }
+            _ => {
+                return Err(StoreError::Transition(
+                    swarm_core::state::TransitionError::PlannerNotRunning,
+                ));
+            }
+        }
+
+        // Pull `audit_proposed_tasks` from this turn's frozen EffectivePlannerConfig.
+        let frozen_config_json: String = sqlx::query_scalar(
+            "SELECT effective_config_json
+             FROM planner_turns
+             WHERE problem_id = ? AND turn_number = ?",
+        )
+        .bind(&problem_id.0)
+        .bind(turn_number as i64)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| {
+            StoreError::NotFound(format!("planner_turn ({}, {})", problem_id.0, turn_number))
+        })?;
+        let frozen_config: EffectivePlannerConfig = serde_json::from_str(&frozen_config_json)?;
+
+        let output_json = serde_json::to_string(&output)?;
+        sqlx::query(
+            "UPDATE planner_turns
+             SET output_json = ?,
+                 finished_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+             WHERE problem_id = ? AND turn_number = ?",
+        )
+        .bind(&output_json)
+        .bind(&problem_id.0)
+        .bind(turn_number as i64)
+        .execute(&mut *tx)
+        .await?;
+
+        // Persist non-blocking status messages.
+        let mut non_blocking_messages = Vec::with_capacity(output.status_messages.len());
+        for body in &output.status_messages {
+            let msg_id = insert_message(&mut tx, problem_id, "planner", false, body).await?;
+            non_blocking_messages.push(msg_id);
+        }
+
+        let mut created_task_ids = Vec::new();
+        let outcome = match output.decision {
+            PlannerDecision::Continue { new_tasks } => {
+                let mut proposed = Vec::with_capacity(new_tasks.len());
+                for task_spec in new_tasks {
+                    let task_id = TaskId(Uuid::now_v7().to_string());
+                    let task_spec_json = serde_json::to_string(&task_spec)?;
+
+                    sqlx::query(
+                        "INSERT INTO tasks (id, problem_id, created_on_turn, spec_json)
+                         VALUES (?, ?, ?, ?)",
+                    )
+                    .bind(&task_id.0)
+                    .bind(&problem_id.0)
+                    .bind(turn_number as i64)
+                    .bind(&task_spec_json)
+                    .execute(&mut *tx)
+                    .await?;
+
+                    created_task_ids.push(task_id.clone());
+                    proposed.push(ProposedTask {
+                        id: task_id,
+                        role: task_spec.role,
+                        model: task_spec.model,
+                        requested_fs_access: task_spec.requested_fs_access_mode,
+                    });
+                }
+                PlannerTurnOutcome::Continue {
+                    new_tasks: proposed,
+                }
+            }
+            PlannerDecision::Suspend { message } => {
+                let msg_id = insert_message(&mut tx, problem_id, "planner", true, &message).await?;
+                PlannerTurnOutcome::Suspend { message_id: msg_id }
+            }
+            PlannerDecision::Finish { summary } => {
+                let msg_id =
+                    insert_message(&mut tx, problem_id, "planner", false, &summary).await?;
+                PlannerTurnOutcome::Finish { message_id: msg_id }
+            }
+        };
+
+        let effects = agg.apply(ProblemEvent::PlannerTurnFinished {
+            non_blocking_messages,
+            cancel_tasks: output.cancel_tasks,
+            outcome,
+            audit_proposed_tasks: frozen_config.audit_proposed_tasks(),
+        })?;
+
+        save_problem_aggregate(&mut tx, &agg, loaded_rev).await?;
+        let outbox = persist_effects_to_outbox(&mut tx, &agg, &effects).await?;
+        tx.commit().await?;
+
+        Ok(PlannerTurnResult {
+            aggregate: agg,
+            created_task_ids,
+            outbox,
+        })
+    }
+
+    async fn complete_worker_task(
+        &self,
+        problem_id: &ProblemId,
+        task_id: &TaskId,
+        completion: WorkerCompletion,
+    ) -> Result<(ProblemAggregate, Vec<OutboxEnvelope>), StoreError> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+
+        let mut agg = load_problem_aggregate(&mut tx, problem_id).await?;
+        let loaded_rev = agg.revision;
+
+        let event = match completion {
+            WorkerCompletion::Completed { output_text } => {
+                sqlx::query(
+                    "UPDATE task_runs
+                     SET output_text = ?,
+                         audit_failed = 0,
+                         finished_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                     WHERE task_id = ?",
+                )
+                .bind(&output_text)
+                .bind(&task_id.0)
+                .execute(&mut *tx)
+                .await?;
+
+                ProblemEvent::WorkerCompleted {
+                    task_id: task_id.clone(),
+                }
+            }
+            WorkerCompletion::Failed {
+                reason,
+                output_text,
+                audit_trace,
+            } => {
+                let audit_failed: i64 = if matches!(
+                    reason,
+                    TaskFailureReason::RuntimeAuditKilled { .. }
+                        | TaskFailureReason::AuditorErrorFailClosed { .. }
+                ) {
+                    1
+                } else {
+                    0
+                };
+                let trace_json = audit_trace
+                    .as_ref()
+                    .map(serde_json::to_string)
+                    .transpose()?;
+
+                sqlx::query(
+                    "UPDATE task_runs
+                     SET output_text = ?,
+                         audit_failed = ?,
+                         audit_trace_json = ?,
+                         finished_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                     WHERE task_id = ?",
+                )
+                .bind(output_text.as_deref())
+                .bind(audit_failed)
+                .bind(trace_json.as_deref())
+                .bind(&task_id.0)
+                .execute(&mut *tx)
+                .await?;
+
+                ProblemEvent::WorkerFailed {
+                    task_id: task_id.clone(),
+                    reason,
+                }
+            }
+            WorkerCompletion::Cancelled { output_text } => {
+                // `task_runs` may not exist yet if cancelled while Dispatched; 0 rows updated is fine.
+                sqlx::query(
+                    "UPDATE task_runs
+                     SET output_text = COALESCE(?, output_text),
+                         finished_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                     WHERE task_id = ?",
+                )
+                .bind(output_text.as_deref())
+                .bind(&task_id.0)
+                .execute(&mut *tx)
+                .await?;
+
+                ProblemEvent::WorkerCancelled {
+                    task_id: task_id.clone(),
+                }
+            }
+        };
+
+        let effects = agg.apply(event)?;
+        save_problem_aggregate(&mut tx, &agg, loaded_rev).await?;
+        let outbox = persist_effects_to_outbox(&mut tx, &agg, &effects).await?;
+        tx.commit().await?;
+
+        Ok((agg, outbox))
+    }
+
+    async fn submit_user_message(
+        &self,
+        problem_id: &ProblemId,
+        body: String,
+        expected_revision: Option<u64>,
+    ) -> Result<(MessageId, ProblemAggregate, Vec<OutboxEnvelope>), StoreError> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+
+        let policy = load_latest_policy(&mut tx).await?;
+        let (mut agg, problem_spec) = load_problem_with_spec(&mut tx, problem_id).await?;
+        let loaded_rev = agg.revision;
+
+        if let Some(expected) = expected_revision
+            && loaded_rev != expected {
+                return Err(StoreError::OptimisticLockConflict {
+                    problem_id: problem_id.clone(),
+                    expected_revision: expected,
+                });
+            }
+
+        // Compute refill tranche under latest AdminPolicy; if admin lowered max_planner_turns
+        // below the problem's original request, fall back to the latest policy default.
+        let turn_refill_amount = resolve_scalar(
+            "problems.max_planner_turns",
+            policy.version,
+            &policy.problems.max_planner_turns,
+            problem_spec.max_planner_turns,
+        )
+        .or_else(|_| {
+            resolve_scalar(
+                "problems.max_planner_turns",
+                policy.version,
+                &policy.problems.max_planner_turns,
+                None,
+            )
+        })?;
+
+        let message_id = insert_message(&mut tx, problem_id, "user", false, &body).await?;
+        let effects = agg.apply(ProblemEvent::UserMessageReceived {
+            message_id: message_id.clone(),
+            turn_refill_amount,
+        })?;
+
+        save_problem_aggregate(&mut tx, &agg, loaded_rev).await?;
+        let outbox = persist_effects_to_outbox(&mut tx, &agg, &effects).await?;
+        tx.commit().await?;
+
+        Ok((message_id, agg, outbox))
+    }
+
+    async fn record_audit_event(
+        &self,
+        event: NewAuditEvent,
+    ) -> Result<AuditEventResult, StoreError> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+
+        let phase_str = match event.phase {
+            AuditPhase::PreTask => "pre_task",
+            AuditPhase::RuntimeTool => "runtime_tool",
+        };
+        let tool_cat_str = event.tool_category.map(tool_category_as_str);
+        let decision_json = serde_json::to_string(&event.decision)?;
+        let trace_json = event
+            .trace
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()?;
+
+        let audit_event_id: i64 = sqlx::query_scalar(
+            "INSERT INTO audit_events
+             (problem_id, task_id, phase, tool_category, policy_version, host_profile_hash, decision_json, trace_json)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+             RETURNING id",
+        )
+        .bind(&event.problem_id.0)
+        .bind(&event.task_id.0)
+        .bind(phase_str)
+        .bind(tool_cat_str)
+        .bind(event.policy_version.0 as i64)
+        .bind(&event.host_profile_hash.0)
+        .bind(&decision_json)
+        .bind(trace_json.as_deref())
+        .fetch_one(&mut *tx)
+        .await?;
+
+        let (aggregate, outbox) = match event.phase {
+            AuditPhase::PreTask => {
+                let mut agg = load_problem_aggregate(&mut tx, &event.problem_id).await?;
+                let loaded_rev = agg.revision;
+
+                let state_event = match event.decision {
+                    AuditDecision::Approved => ProblemEvent::TaskProposalApproved {
+                        task_id: event.task_id,
+                    },
+                    AuditDecision::Denied { reason, .. } => ProblemEvent::TaskProposalDenied {
+                        task_id: event.task_id,
+                        reason: TaskDenialReason::PreAuditDenied { reason },
+                    },
+                };
+
+                let effects = agg.apply(state_event)?;
+                save_problem_aggregate(&mut tx, &agg, loaded_rev).await?;
+                let outbox = persist_effects_to_outbox(&mut tx, &agg, &effects).await?;
+                (Some(agg), outbox)
+            }
+            AuditPhase::RuntimeTool => (None, Vec::new()),
+        };
+
+        tx.commit().await?;
+
+        Ok(AuditEventResult {
+            audit_event_id,
+            aggregate,
+            outbox,
+        })
+    }
+}
+
+// Keep your existing private helper functions (`load_latest_policy`,
+// `load_current_node_profile`, `load_problem_aggregate`, `load_problem_with_spec`,
+// `load_task_spec`, `save_problem_aggregate`, `persist_effects_to_outbox`,
+// `insert_outbox`) unchanged below this line.
+async fn persist_effects_to_outbox(
+    tx: &mut Transaction<'_, Sqlite>,
+    agg: &ProblemAggregate,
+    effects: &[Effect],
+) -> Result<Vec<OutboxEnvelope>, StoreError> {
+    let mut envelopes = Vec::new();
+    let mut emitted_ui_update = false;
+
+    for effect in effects {
+        match effect {
+            Effect::WakePlanner {
+                problem_id,
+                target_node_id,
+                revision,
+            } => {
+                envelopes.push(
+                    insert_outbox(
+                        tx,
+                        Some(problem_id),
+                        Some(target_node_id),
+                        SseEvent::WakePlanner {
+                            problem_id: problem_id.clone(),
+                            target_node_id: target_node_id.clone(),
+                            revision: *revision,
+                        },
+                    )
+                    .await?,
+                );
+            }
+            Effect::AuditTaskProposal {
+                problem_id,
+                task_id,
+                target_node_id,
+            } => {
+                envelopes.push(
+                    insert_outbox(
+                        tx,
+                        Some(problem_id),
+                        Some(target_node_id),
+                        SseEvent::AuditTaskProposal {
+                            problem_id: problem_id.clone(),
+                            task_id: task_id.clone(),
+                            target_node_id: target_node_id.clone(),
+                        },
+                    )
+                    .await?,
+                );
+            }
+            Effect::DispatchWorker {
+                problem_id,
+                task_id,
+                target_node_id,
+            } => {
+                envelopes.push(
+                    insert_outbox(
+                        tx,
+                        Some(problem_id),
+                        Some(target_node_id),
+                        SseEvent::DispatchWorker {
+                            problem_id: problem_id.clone(),
+                            task_id: task_id.clone(),
+                            target_node_id: target_node_id.clone(),
+                        },
+                    )
+                    .await?,
+                );
+            }
+            Effect::KillWorker {
+                problem_id,
+                task_id,
+                target_node_id,
+                reason,
+            } => {
+                envelopes.push(
+                    insert_outbox(
+                        tx,
+                        Some(problem_id),
+                        Some(target_node_id),
+                        SseEvent::KillWorker {
+                            problem_id: problem_id.clone(),
+                            task_id: task_id.clone(),
+                            target_node_id: target_node_id.clone(),
+                            reason: reason.clone(),
+                        },
+                    )
+                    .await?,
+                );
+            }
+            Effect::NotifyUserMessage { .. } | Effect::NotifyProblemStatusChanged { .. } => {
+                if !emitted_ui_update {
+                    emitted_ui_update = true;
+                    envelopes.push(
+                        insert_outbox(
+                            tx,
+                            Some(&agg.id),
+                            None,
+                            SseEvent::ProblemUpdated {
+                                problem_id: agg.id.clone(),
+                                revision: agg.revision,
+                            },
+                        )
+                        .await?,
+                    );
+                }
+            }
+            // DeliverPlannerBatch is returned directly in the HTTP response to the Planner's
+            // turn-claim call rather than broadcast over SSE.
+            Effect::DeliverPlannerBatch { .. } => {}
+        }
+    }
+
+    Ok(envelopes)
+}
+
+async fn insert_outbox(
+    tx: &mut Transaction<'_, Sqlite>,
+    problem_id: Option<&ProblemId>,
+    target_node_id: Option<&NodeId>,
+    event: SseEvent,
+) -> Result<OutboxEnvelope, StoreError> {
+    let event_kind = match &event {
+        SseEvent::PolicyUpdated { .. } => "policy_updated",
+        SseEvent::WakePlanner { .. } => "wake_planner",
+        SseEvent::AuditTaskProposal { .. } => "audit_task_proposal",
+        SseEvent::DispatchWorker { .. } => "dispatch_worker",
+        SseEvent::KillWorker { .. } => "kill_worker",
+        SseEvent::ProblemUpdated { .. } => "problem_updated",
+    };
+    let payload_json = serde_json::to_string(&event)?;
+
+    let seq: i64 = sqlx::query_scalar(
+        "INSERT INTO outbox_events (problem_id, target_node_id, event_kind, payload_json)
+         VALUES (?, ?, ?, ?)
+         RETURNING seq",
+    )
+    .bind(problem_id.map(|p| p.0.as_str()))
+    .bind(target_node_id.map(|n| n.0.as_str()))
+    .bind(event_kind)
+    .bind(&payload_json)
+    .fetch_one(&mut **tx)
+    .await?;
+
+    Ok(OutboxEnvelope { seq, event })
+}
+
+async fn load_latest_policy(conn: &mut sqlx::SqliteConnection) -> Result<AdminPolicy, StoreError> {
+    let json: Option<String> =
+        sqlx::query_scalar("SELECT policy_json FROM admin_policies ORDER BY version DESC LIMIT 1")
+            .fetch_optional(conn)
+            .await?;
+
+    let json = json.ok_or_else(|| StoreError::NotFound("admin_policies is empty".into()))?;
+    Ok(serde_json::from_str(&json)?)
+}
+
+async fn load_current_node_profile(
+    conn: &mut sqlx::SqliteConnection,
+    node_id: &NodeId,
+) -> Result<(HostProfile, HostProfileHash), StoreError> {
+    let row = sqlx::query(
+        "SELECT hp.profile_hash, hp.profile_json
+         FROM nodes n
+         JOIN host_profiles hp ON hp.profile_hash = n.current_profile_hash
+         WHERE n.node_id = ?",
+    )
+    .bind(&node_id.0)
+    .fetch_optional(conn)
+    .await?
+    .ok_or_else(|| StoreError::NotFound(format!("node '{}'", node_id.0)))?;
+
+    let hash: String = row.try_get("profile_hash")?;
+    let json: String = row.try_get("profile_json")?;
+    Ok((serde_json::from_str(&json)?, HostProfileHash(hash)))
+}
+
+async fn load_problem_aggregate(
+    tx: &mut Transaction<'_, Sqlite>,
+    problem_id: &ProblemId,
+) -> Result<ProblemAggregate, StoreError> {
+    let json: Option<String> =
+        sqlx::query_scalar("SELECT aggregate_json FROM problems WHERE id = ?")
+            .bind(&problem_id.0)
+            .fetch_optional(&mut **tx)
+            .await?;
+
+    let json = json.ok_or_else(|| StoreError::NotFound(format!("problem '{}'", problem_id.0)))?;
+    Ok(serde_json::from_str(&json)?)
+}
+
+async fn load_problem_with_spec(
+    tx: &mut Transaction<'_, Sqlite>,
+    problem_id: &ProblemId,
+) -> Result<(ProblemAggregate, ProblemSpec), StoreError> {
+    let row = sqlx::query("SELECT aggregate_json, spec_json FROM problems WHERE id = ?")
+        .bind(&problem_id.0)
+        .fetch_optional(&mut **tx)
+        .await?
+        .ok_or_else(|| StoreError::NotFound(format!("problem '{}'", problem_id.0)))?;
+
+    let agg_json: String = row.try_get("aggregate_json")?;
+    let spec_json: String = row.try_get("spec_json")?;
+    Ok((
+        serde_json::from_str(&agg_json)?,
+        serde_json::from_str(&spec_json)?,
+    ))
+}
+
+async fn load_task_spec(
+    tx: &mut Transaction<'_, Sqlite>,
+    task_id: &TaskId,
+) -> Result<TaskSpec, StoreError> {
+    let json: Option<String> = sqlx::query_scalar("SELECT spec_json FROM tasks WHERE id = ?")
+        .bind(&task_id.0)
+        .fetch_optional(&mut **tx)
+        .await?;
+
+    let json = json.ok_or_else(|| StoreError::NotFound(format!("task '{}'", task_id.0)))?;
+    Ok(serde_json::from_str(&json)?)
+}
+
+async fn save_problem_aggregate(
+    tx: &mut Transaction<'_, Sqlite>,
+    agg: &ProblemAggregate,
+    expected_revision: u64,
+) -> Result<(), StoreError> {
+    let agg_json = serde_json::to_string(agg)?;
+    let status_col = match agg.status {
+        ProblemStatus::Active => "active",
+        ProblemStatus::Suspended { .. } => "suspended",
+        ProblemStatus::Finished { .. } => "finished",
+        ProblemStatus::Failed { .. } => "failed",
+    };
+    let planner_col = match agg.planner {
+        PlannerStatus::Idle => "idle",
+        PlannerStatus::WakePending => "wake_pending",
+        PlannerStatus::Running { .. } => "running",
+    };
+
+    let result = sqlx::query(
+        "UPDATE problems
+         SET revision = ?,
+             status = ?,
+             planner_status = ?,
+             aggregate_json = ?,
+             updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+         WHERE id = ? AND revision = ?",
+    )
+    .bind(agg.revision as i64)
+    .bind(status_col)
+    .bind(planner_col)
+    .bind(&agg_json)
+    .bind(&agg.id.0)
+    .bind(expected_revision as i64)
+    .execute(&mut **tx)
+    .await?;
+
+    if result.rows_affected() != 1 {
+        return Err(StoreError::OptimisticLockConflict {
+            problem_id: agg.id.clone(),
+            expected_revision,
+        });
+    }
+
+    Ok(())
+}
+
+async fn insert_message(
+    tx: &mut Transaction<'_, Sqlite>,
+    problem_id: &ProblemId,
+    sender: &str,
+    blocking: bool,
+    body: &str,
+) -> Result<MessageId, StoreError> {
+    let message_id = MessageId(Uuid::now_v7().to_string());
+    sqlx::query(
+        "INSERT INTO messages (id, problem_id, sender, blocking, body)
+         VALUES (?, ?, ?, ?, ?)",
+    )
+    .bind(&message_id.0)
+    .bind(&problem_id.0)
+    .bind(sender)
+    .bind(i64::from(blocking))
+    .bind(body)
+    .execute(&mut **tx)
+    .await?;
+
+    Ok(message_id)
+}
+
+fn tool_category_as_str(cat: ToolCategory) -> &'static str {
+    match cat {
+        ToolCategory::ShellExec => "shell_exec",
+        ToolCategory::FileWrite => "file_write",
+        ToolCategory::FileDelete => "file_delete",
+        ToolCategory::Network => "network",
+        ToolCategory::Subagent => "subagent",
+    }
+}

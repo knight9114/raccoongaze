@@ -1,0 +1,404 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
+
+use serde_json::json;
+
+use swarm_core::config::defaults::bootstrap_admin_policy;
+use swarm_core::config::host::{
+    HarnessHostConfig, HostModelConfig, HostProfile, IdentityProfile, MultiModelAgentConfig,
+    SandboxCapabilities, SandboxProfile, SingleModelAgentConfig,
+};
+use swarm_core::config::jobs::{ProblemSpec, TaskSpec};
+use swarm_core::config::policy::{AdminPolicy, ModelSpec};
+use swarm_core::config::primitives::{
+    AgentRole, FsAccessMode, HarnessKind, ModelId, PolicyVersion, RLimitOverride, ScalarPolicy,
+    SetPolicy, ToolCategory,
+};
+use swarm_core::config::resolver::ConfigError;
+use swarm_core::protocol::{AuditDecision, NodeId, PlannerDecision, PlannerOutput, SseEvent};
+use swarm_core::state::{
+    PlannerInboxItem, ProblemStatus, TaskDenialReason, TaskFailureReason, TaskState,
+};
+use swarm_store::{
+    AuditPhase, NewAuditEvent, SqliteStore, StoreError, SwarmStore, WorkerClaimOutcome,
+    WorkerCompletion, open_in_memory_pool,
+};
+
+fn test_policy_v1() -> AdminPolicy {
+    let mut policy = bootstrap_admin_policy("http://127.0.0.1:11434/v1");
+    policy.problems.max_planner_turns = ScalarPolicy::Bounded {
+        default: 2,
+        min: Some(1),
+        max: Some(10),
+    };
+    policy.models.models.insert(
+        ModelId("claude-opus".into()),
+        ModelSpec {
+            enabled: true,
+            allowed_roles: SetPolicy::Locked {
+                values: BTreeSet::from([AgentRole::Planner, AgentRole::Worker, AgentRole::Auditor]),
+            },
+            description: "Primary model".into(),
+            fs_access_mode: ScalarPolicy::Bounded {
+                default: FsAccessMode::ReadOnly,
+                min: None,
+                max: Some(FsAccessMode::ReadWrite),
+            },
+            base_url: None,
+            api_key_ref: None,
+        },
+    );
+    policy
+}
+
+fn test_host_profile() -> HostProfile {
+    HostProfile {
+        username: "analyst".into(),
+        hostname: "workstation-01".into(),
+        identity: IdentityProfile {
+            ca_bundle_path: PathBuf::from("/etc/ssl/corp-ca.pem"),
+            pfx_path: PathBuf::from("/home/analyst/.swarm/client.pfx"),
+        },
+        harnesses: BTreeMap::from([(
+            HarnessKind::Claude,
+            HarnessHostConfig {
+                bin: PathBuf::from("/usr/local/bin/claude"),
+                runtime_ro_dirs: vec![],
+            },
+        )]),
+        planner: SingleModelAgentConfig {
+            model: Some(ModelId("claude-opus".into())),
+            harness: HarnessKind::Claude,
+        },
+        worker: MultiModelAgentConfig {
+            models: BTreeSet::from([ModelId("claude-opus".into())]),
+            harness: HarnessKind::Claude,
+        },
+        auditor: SingleModelAgentConfig {
+            model: Some(ModelId("claude-opus".into())),
+            harness: HarnessKind::Claude,
+        },
+        sandbox: SandboxProfile {
+            bwrap_bin: PathBuf::from("/usr/bin/bwrap"),
+            bwrap_version_raw: "bubblewrap 0.8.0".into(),
+            pasta_bin: PathBuf::from("/usr/bin/pasta"),
+            pasta_version_raw: "pasta 2024_12_11.09478d5".into(),
+            capabilities: SandboxCapabilities {
+                bwrap_clearenv: true,
+                bwrap_die_with_parent: true,
+                user_namespaces_enabled: true,
+            },
+            default_scratch_dir: PathBuf::from("/var/tmp/swarm-scratch"),
+        },
+        models: BTreeMap::from([(
+            ModelId("claude-opus".into()),
+            HostModelConfig {
+                description: None,
+                max_fs_access_mode: None,
+                base_url: None,
+                has_local_api_key: true,
+            },
+        )]),
+        local_rlimits_cap: None,
+    }
+}
+
+fn test_problem_spec() -> ProblemSpec {
+    ProblemSpec {
+        statement: "Refactor parser and run tests".into(),
+        project_directory: PathBuf::from("/home/analyst/repos/target"),
+        agent_root_directory: None,
+        scratch_directory: None,
+        additional_mounts: vec![],
+        planner: None,
+        worker: None,
+        auditor: None,
+        max_planner_turns: None,
+        max_parallel_workers: Some(2),
+        task_timeout_secs: None,
+        rlimits: RLimitOverride::default(),
+        env: BTreeMap::new(),
+    }
+}
+
+#[tokio::test]
+async fn full_swarm_lifecycle_policy_tightening_and_outbox_replay() {
+    let pool = open_in_memory_pool().await.unwrap();
+    let store = SqliteStore::new(pool);
+
+    // 1. Publish AdminPolicy v1 and register analyst node
+    let (p1, p1_outbox) = store
+        .publish_policy(test_policy_v1(), "admin")
+        .await
+        .unwrap();
+    assert_eq!(p1.version, PolicyVersion(1));
+    assert_eq!(p1_outbox.seq, 1);
+
+    let node_id = NodeId("analyst@workstation-01".into());
+    let host_hash = store
+        .register_node(&node_id, &test_host_profile())
+        .await
+        .unwrap();
+
+    // 2. Invalid ProblemSpec (reserved env var) is rejected cleanly before writing any row
+    let mut bad_spec = test_problem_spec();
+    bad_spec
+        .env
+        .insert("SSL_CERT_FILE".into(), "/tmp/evil.pem".into());
+    assert!(matches!(
+        store.create_problem(&node_id, "analyst", bad_spec).await,
+        Err(StoreError::Config(ConfigError::ReservedEnvVar { .. }))
+    ));
+
+    // Valid ProblemSpec creates problem (turn_limit = 2) and emits WakePlanner
+    let (agg, outbox) = store
+        .create_problem(&node_id, "analyst", test_problem_spec())
+        .await
+        .unwrap();
+    let problem_id = agg.id.clone();
+    assert_eq!(agg.turn_limit, 2);
+    assert!(matches!(outbox[0].event, SseEvent::WakePlanner { .. }));
+
+    // 3. Planner claims Turn 1 (receives frozen Policy v1 + [ProblemSubmitted])
+    let turn1 = store.claim_planner_turn(&problem_id).await.unwrap();
+    assert_eq!(turn1.turn_number, 1);
+    assert_eq!(
+        turn1.effective_config.provenance().policy_version,
+        PolicyVersion(1)
+    );
+    assert_eq!(turn1.inbox_batch, vec![PlannerInboxItem::ProblemSubmitted]);
+
+    // 4. Planner finishes Turn 1 proposing two ReadWrite tasks + a status update
+    let turn1_res = store
+        .complete_planner_turn(
+            &problem_id,
+            1,
+            PlannerOutput {
+                status_messages: vec!["Splitting work into 2 tasks".into()],
+                cancel_tasks: vec![],
+                decision: PlannerDecision::Continue {
+                    new_tasks: vec![
+                        TaskSpec {
+                            role: "software engineer".into(),
+                            instructions: "Patch parser".into(),
+                            model: ModelId("claude-opus".into()),
+                            requested_fs_access_mode: FsAccessMode::ReadWrite,
+                            timeout_secs: None,
+                        },
+                        TaskSpec {
+                            role: "verifier".into(),
+                            instructions: "Write regression tests".into(),
+                            model: ModelId("claude-opus".into()),
+                            requested_fs_access_mode: FsAccessMode::ReadWrite,
+                            timeout_secs: None,
+                        },
+                    ],
+                },
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(turn1_res.created_task_ids.len(), 2);
+    let t1 = turn1_res.created_task_ids[0].clone();
+    let t2 = turn1_res.created_task_ids[1].clone();
+
+    // 5. Pre-task audits approve both t1 and t2 -> both transition to Dispatched
+    for tid in [&t1, &t2] {
+        let audit_res = store
+            .record_audit_event(NewAuditEvent {
+                problem_id: problem_id.clone(),
+                task_id: tid.clone(),
+                phase: AuditPhase::PreTask,
+                tool_category: None,
+                policy_version: PolicyVersion(1),
+                host_profile_hash: host_hash.clone(),
+                decision: AuditDecision::Approved,
+                trace: None,
+            })
+            .await
+            .unwrap();
+        assert!(audit_res.outbox.iter().any(
+            |e| matches!(&e.event, SseEvent::DispatchWorker { task_id, .. } if task_id == tid)
+        ));
+    }
+
+    // 6. Worker claims t1 under Policy v1 -> succeeds with ReadWrite
+    let t1_claim = store.claim_worker_task(&problem_id, &t1).await.unwrap();
+    match t1_claim {
+        WorkerClaimOutcome::Claimed {
+            effective_config, ..
+        } => {
+            assert_eq!(
+                effective_config.provenance().policy_version,
+                PolicyVersion(1)
+            );
+            assert_eq!(effective_config.fs_access_mode(), FsAccessMode::ReadWrite);
+        }
+        other => panic!("expected Claimed for t1, got {other:?}"),
+    }
+
+    // 7. Mid-flight AdminPolicy v2 locks claude-opus to ReadOnly and lowers max_planner_turns to 1
+    let mut v2_policy = test_policy_v1();
+    v2_policy
+        .models
+        .models
+        .get_mut(&ModelId("claude-opus".into()))
+        .unwrap()
+        .fs_access_mode = ScalarPolicy::Locked {
+        value: FsAccessMode::ReadOnly,
+    };
+    v2_policy.problems.max_planner_turns = ScalarPolicy::Bounded {
+        default: 1,
+        min: Some(1),
+        max: Some(1),
+    };
+    let (p2, _) = store.publish_policy(v2_policy, "admin").await.unwrap();
+    assert_eq!(p2.version, PolicyVersion(2));
+
+    // 8. Worker attempts to claim t2 -> immediately rejected under Policy v2 and wakes Planner
+    let t2_claim = store.claim_worker_task(&problem_id, &t2).await.unwrap();
+    match t2_claim {
+        WorkerClaimOutcome::RejectedByPolicy { error, outbox } => {
+            assert!(matches!(
+                error,
+                ConfigError::FsAccessExceedsLimit {
+                    policy_version: 2,
+                    ..
+                }
+            ));
+            assert!(
+                outbox
+                    .iter()
+                    .any(|e| matches!(e.event, SseEvent::WakePlanner { .. }))
+            );
+        }
+        other => panic!("expected RejectedByPolicy for t2, got {other:?}"),
+    }
+
+    // 9. Runtime audit kills t1 for unsafe shell command; worker reports RuntimeAuditKilled
+    let rt_audit = store
+        .record_audit_event(NewAuditEvent {
+            problem_id: problem_id.clone(),
+            task_id: t1.clone(),
+            phase: AuditPhase::RuntimeTool,
+            tool_category: Some(ToolCategory::ShellExec),
+            policy_version: PolicyVersion(1),
+            host_profile_hash: host_hash.clone(),
+            decision: AuditDecision::Denied {
+                reason: "destructive rm command".into(),
+                violated_rules: vec!["no-rm-rf".into()],
+            },
+            trace: Some(json!({ "cmd": "rm -rf /tmp/x" })),
+        })
+        .await
+        .unwrap();
+    assert!(rt_audit.aggregate.is_none());
+
+    let (agg_after_t1, _) = store
+        .complete_worker_task(
+            &problem_id,
+            &t1,
+            WorkerCompletion::Failed {
+                reason: TaskFailureReason::RuntimeAuditKilled {
+                    reason: "destructive rm command".into(),
+                },
+                output_text: None,
+                audit_trace: Some(json!({ "audit_event_id": rt_audit.audit_event_id })),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        agg_after_t1.tasks[&t2].state,
+        TaskState::Denied {
+            reason: TaskDenialReason::PolicyConfigRejected { .. }
+        }
+    ));
+    assert!(matches!(
+        agg_after_t1.tasks[&t1].state,
+        TaskState::Failed {
+            reason: TaskFailureReason::RuntimeAuditKilled { .. }
+        }
+    ));
+
+    // 10. Optimistic lock check: stale revision is rejected
+    let stale_err = store
+        .submit_user_message(&problem_id, "stale tab".into(), Some(0))
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        stale_err,
+        StoreError::OptimisticLockConflict { .. }
+    ));
+
+    // 11. Planner claims Turn 2 -> gets Policy v2 AND both t2 + t1 outcomes coalesced!
+    let turn2 = store.claim_planner_turn(&problem_id).await.unwrap();
+    assert_eq!(turn2.turn_number, 2);
+    assert_eq!(
+        turn2.effective_config.provenance().policy_version,
+        PolicyVersion(2)
+    );
+    assert_eq!(
+        turn2.inbox_batch,
+        vec![
+            PlannerInboxItem::TaskOutcome {
+                task_id: t2.clone()
+            },
+            PlannerInboxItem::TaskOutcome {
+                task_id: t1.clone()
+            },
+        ]
+    );
+
+    let finish_res = store
+        .complete_planner_turn(
+            &problem_id,
+            2,
+            PlannerOutput {
+                status_messages: vec![],
+                cancel_tasks: vec![],
+                decision: PlannerDecision::Finish {
+                    summary: "Blocked on ReadOnly policy; awaiting instructions.".into(),
+                },
+            },
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        finish_res.aggregate.status,
+        ProblemStatus::Finished { .. }
+    ));
+
+    // 12. User sends message to Finished problem whose turn budget is exhausted (2/2):
+    // reactivates and refills turn_limit by latest Policy v2's max_planner_turns (+1 -> 3).
+    let (msg_id, resumed_agg, resume_outbox) = store
+        .submit_user_message(
+            &problem_id,
+            "Please do a read-only audit instead.".into(),
+            Some(finish_res.aggregate.revision),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resumed_agg.status, ProblemStatus::Active);
+    assert_eq!(resumed_agg.turn_limit, 3);
+    assert_eq!(
+        resumed_agg.inbox,
+        vec![PlannerInboxItem::UserMessage { message_id: msg_id }]
+    );
+    assert!(
+        resume_outbox
+            .iter()
+            .any(|e| matches!(e.event, SseEvent::WakePlanner { .. }))
+    );
+
+    // 13. Outbox SSE replay returns strictly increasing sequence IDs for this node
+    let replay = store.outbox_since_for_node(&node_id, 0, 100).await.unwrap();
+    assert!(replay.len() >= 8);
+    assert!(replay.windows(2).all(|w| w[0].seq < w[1].seq));
+    assert!(matches!(
+        replay[0].event,
+        SseEvent::PolicyUpdated {
+            version: PolicyVersion(1)
+        }
+    ));
+}
