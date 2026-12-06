@@ -1,4 +1,4 @@
-use std::{collections::BTreeSet, fmt};
+use std::{collections::BTreeSet, fmt, path::PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -162,4 +162,21 @@ pub struct AllowedUpstream {
     /// Exact hostname or IPv4 literal (e.g. "api.official.corporate.com", "127.0.0.1", "localhost")
     pub host: String,
     pub port: PortRule,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolCategory {
+    ShellExec,
+    FileWrite,
+    FileDelete,
+    Network,
+    Subagent,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExtraMount {
+    pub path: PathBuf,
+    pub access: FsAccessMode,
 }

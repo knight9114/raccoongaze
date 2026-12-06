@@ -1,6 +1,5 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
-    net::SocketAddrV4,
     path::{Path, PathBuf},
 };
 
@@ -9,7 +8,8 @@ use serde::{Deserialize, Serialize};
 use crate::config::{
     host::{IdentityProfile, SandboxCapabilities},
     primitives::{
-        FsAccessMode, HarnessKind, HostProfileHash, ModelId, PolicyVersion, SecretRef, SecretString,
+        ExtraMount, FsAccessMode, HarnessKind, HostProfileHash, ModelId, PolicyVersion, SecretRef,
+        ToolCategory,
     },
 };
 
@@ -18,8 +18,7 @@ use crate::config::{
 // ---------------------------------------------------------------------------
 
 /// Stamps every persisted run with the exact inputs that produced it.
-/// Note: `resolved_at` timestamps belong on the SQLite row, not here, so
-/// `resolve()` remains 100% pure and deterministic in unit tests.
+/// Execution timestamps live on the SQLite row so `resolve()` stays deterministic.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConfigProvenance {
     pub policy_version: PolicyVersion,
@@ -28,7 +27,7 @@ pub struct ConfigProvenance {
     pub hostname: String,
 }
 
-/// Concrete resource limits ready for `setrlimit`/`prlimit` before `exec`ing `bwrap`.
+/// Concrete resource limits applied via `setrlimit`/`prlimit` before `exec`ing `bwrap`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResolvedRLimits {
     pub max_memory_bytes: u64,
@@ -37,15 +36,17 @@ pub struct ResolvedRLimits {
     pub max_processes: u64,
 }
 
+/// Identifies the harness kind and host binary path.
+/// Free-form `extra_args` are intentionally excluded; `swarm-harnesses` synthesizes
+/// all CLI flags strictly from structured capability and mount fields.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResolvedHarness {
     pub kind: HarnessKind,
     pub bin: PathBuf,
-    pub extra_args: Vec<String>,
 }
 
-/// Tells the host TLS-to-mTLS proxy where to obtain an upstream API key at runtime
-/// without storing any secret material inside the persisted config snapshot.
+/// Directs the host TLS-to-mTLS proxy to the upstream API key without persisting
+/// secret material into SQLite snapshots.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "source", rename_all = "snake_case")]
 pub enum ApiKeySource {
@@ -58,7 +59,7 @@ pub enum ApiKeySource {
     },
 }
 
-/// Upstream LLM target already validated against `AdminPolicy.models.allowed_upstreams`.
+/// Upstream LLM target validated against `AdminPolicy.models.allowed_upstreams`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResolvedUpstream {
     pub base_url: String,
@@ -76,9 +77,15 @@ pub struct ResolvedSandbox {
     pub capabilities: SandboxCapabilities,
     pub scratch_dir: PathBuf,
     pub agent_root_dir: Option<PathBuf>,
+    /// Host directories mounted read-only strictly so the harness binary can execute
+    /// (e.g., NVM Node or custom libs). Not exposed as workspace dirs to `--add-dir`.
+    pub runtime_ro_dirs: Vec<PathBuf>,
+    /// Validated extra workspace/reference directories.
+    /// `swarm-sandbox` bind-mounts these into `bwrap`, and `swarm-harnesses` reads
+    /// the exact same list to emit harness flags (such as Claude's `--add-dir`).
+    pub additional_mounts: Vec<ExtraMount>,
     pub rlimits: ResolvedRLimits,
-    /// Scrubbed against reserved proxy/loader variables (`SSL_CERT_FILE`,
-    /// `NODE_EXTRA_CA_CERTS`, `LD_PRELOAD`, `HTTPS_PROXY`, etc.).
+    /// Scrubbed against reserved proxy, TLS, loader, and harness-auth variables.
     pub env: BTreeMap<String, String>,
 }
 
@@ -86,15 +93,16 @@ pub struct ResolvedSandbox {
 // 1. EffectivePlannerConfig
 // ---------------------------------------------------------------------------
 
-/// Exhaustive allowlist of tools a Planner may invoke.
-/// Deliberately omits `Bash` and `Write` so those capabilities are unrepresentable.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PlannerTool {
-    Read,
-    Grep,
-    Glob,
-    Subagent,
+/// Harness-agnostic Planner policy intent.
+/// `swarm-harnesses` maps these flags to concrete CLI options per `HarnessKind`
+/// and fails loudly if a harness cannot enforce them.
+/// Deliberately omits `write_workspace` and `exec_shell` fields.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlannerCapabilities {
+    pub read_workspace: bool,
+    pub spawn_subagents: bool,
+    pub emit_tasks: bool,
+    pub message_user: bool,
 }
 
 /// Policy-filtered worker model entry surfaced to the Planner prompt/schema
@@ -107,7 +115,7 @@ pub struct AvailableWorkerModel {
 }
 
 /// Immutable snapshot persisted per Planner session/turn.
-/// Has NO `FsAccessMode` field because Planners always mount `project_dir` ReadOnly.
+/// Always mounts `project_dir` and all `additional_mounts` as `ReadOnly`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EffectivePlannerConfig {
     pub(crate) provenance: ConfigProvenance,
@@ -119,7 +127,7 @@ pub struct EffectivePlannerConfig {
     pub(crate) max_turns: u64,
     pub(crate) max_parallel_workers: u64,
     pub(crate) turn_timeout_secs: u64,
-    pub(crate) allowed_tools: BTreeSet<PlannerTool>,
+    pub(crate) capabilities: PlannerCapabilities,
     pub(crate) available_worker_models: Vec<AvailableWorkerModel>,
     pub(crate) audit_proposed_tasks: bool,
 }
@@ -152,8 +160,8 @@ impl EffectivePlannerConfig {
     pub fn turn_timeout_secs(&self) -> u64 {
         self.turn_timeout_secs
     }
-    pub fn allowed_tools(&self) -> &BTreeSet<PlannerTool> {
-        &self.allowed_tools
+    pub fn capabilities(&self) -> PlannerCapabilities {
+        self.capabilities
     }
     pub fn available_worker_models(&self) -> &[AvailableWorkerModel] {
         &self.available_worker_models
@@ -171,7 +179,7 @@ impl EffectivePlannerConfig {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResolvedWorkerAudit {
     pub enabled: bool,
-    pub reviewed_tools: BTreeSet<String>,
+    pub reviewed_tools: BTreeSet<ToolCategory>,
     pub fail_closed_on_error: bool,
 }
 
@@ -225,8 +233,7 @@ impl EffectiveWorkerConfig {
 // ---------------------------------------------------------------------------
 
 /// Immutable snapshot persisted for pre-task and runtime Worker audits.
-/// Always mounts `project_dir` ReadOnly (if mounted at all) so an Auditor can
-/// inspect repository context without ever modifying workspace files.
+/// Always mounts `project_dir` and all `additional_mounts` as `ReadOnly`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EffectiveAuditorConfig {
     pub(crate) provenance: ConfigProvenance,
@@ -236,7 +243,7 @@ pub struct EffectiveAuditorConfig {
     pub(crate) upstream: ResolvedUpstream,
     pub(crate) sandbox: ResolvedSandbox,
     pub(crate) timeout_secs: u64,
-    pub(crate) reviewed_tools: BTreeSet<String>,
+    pub(crate) reviewed_tools: BTreeSet<ToolCategory>,
     pub(crate) fail_closed_on_error: bool,
 }
 
@@ -262,29 +269,10 @@ impl EffectiveAuditorConfig {
     pub fn timeout_secs(&self) -> u64 {
         self.timeout_secs
     }
-    pub fn reviewed_tools(&self) -> &BTreeSet<String> {
+    pub fn reviewed_tools(&self) -> &BTreeSet<ToolCategory> {
         &self.reviewed_tools
     }
     pub fn fail_closed_on_error(&self) -> bool {
         self.fail_closed_on_error
     }
-}
-
-// ---------------------------------------------------------------------------
-// 4. Ephemeral Runtime Binding (In-Memory Only, Strictly IPv4)
-// ---------------------------------------------------------------------------
-
-/// Minted by `swarm-sandbox` immediately before spawning `bwrap` + `pasta -4`.
-/// Intentionally omits `Serialize`/`Deserialize` so ephemeral certs and bearer
-/// tokens can never be written to SQLite.
-#[derive(Debug)]
-pub struct EphemeralProxyBinding {
-    /// Strictly IPv4 (`127.0.0.1:<ephemeral_port>`) — eliminates IPv6 `::1` quirks.
-    pub loopback_addr: SocketAddrV4,
-    pub bearer_token: SecretString,
-    /// Ephemeral CA PEM mounted read-only into the sandbox via `SSL_CERT_FILE`
-    /// and `NODE_EXTRA_CA_CERTS`. Leaf cert includes `127.0.0.1` IP SAN.
-    pub ca_cert_pem: String,
-    pub leaf_cert_pem: String,
-    pub leaf_key_pem: SecretString,
 }

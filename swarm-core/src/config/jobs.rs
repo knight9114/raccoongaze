@@ -5,7 +5,7 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
-use crate::config::primitives::{FsAccessMode, HarnessKind, ModelId, RLimitOverride};
+use crate::config::primitives::{ExtraMount, FsAccessMode, HarnessKind, ModelId, RLimitOverride};
 
 /// Submitted by the analyst via the Web UI; immutable once accepted by the Control Plane.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -19,6 +19,8 @@ pub struct ProblemSpec {
     /// Overrides `HostProfile.sandbox.default_scratch_dir` when set.
     #[serde(default)]
     pub scratch_directory: Option<PathBuf>,
+    #[serde(default)]
+    pub additional_mounts: Vec<ExtraMount>,
 
     #[serde(default)]
     pub planner: Option<PlannerSpec>,

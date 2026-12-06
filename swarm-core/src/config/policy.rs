@@ -3,8 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 
 use crate::config::primitives::{
-    AgentRole, AllowedUpstream, FsAccessMode, ModelId, PolicyVersion, ScalarPolicy, SecretRef,
-    SetPolicy, TogglePolicy,
+    AgentRole, AllowedUpstream, FsAccessMode, ModelId, PolicyVersion, ScalarPolicy, SecretRef, SetPolicy, TogglePolicy, ToolCategory,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -53,7 +52,7 @@ pub struct ModelSpec {
 pub struct AuditPolicy {
     pub on_task_proposed: TogglePolicy,
     pub on_worker_tool: TogglePolicy,
-    pub reviewed_tools: SetPolicy<String>,
+    pub reviewed_tools: SetPolicy<ToolCategory>,
     /// Admin-only invariant: abort the task immediately if the auditor fails or times out.
     pub fail_closed_on_error: bool,
 }

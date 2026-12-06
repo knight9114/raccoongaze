@@ -79,7 +79,7 @@ pub struct SandboxCapabilities {
 pub struct HarnessHostConfig {
     pub bin: PathBuf,
     #[serde(default)]
-    pub extra_args: Vec<String>,
+    pub runtime_ro_dirs: Vec<PathBuf>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
