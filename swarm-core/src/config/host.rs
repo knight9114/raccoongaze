@@ -5,7 +5,9 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
-use crate::config::primitives::{FsAccessMode, HarnessKind, ModelId, RLimitOverride, SecretString};
+use crate::config::primitives::{
+    FsAccessMode, HarnessKind, McpAuthScheme, McpServerId, ModelId, RLimitOverride, SecretString,
+};
 
 /// Non-secret host configuration registered with the Control Plane at `swarm node` startup.
 /// Safe to serialize, persist, and SHA-256 hash into `HostProfileHash`.
@@ -30,6 +32,8 @@ pub struct HostProfile {
     /// Optional local resource ceiling tighter than the org-wide AdminPolicy.
     #[serde(default)]
     pub local_rlimits_cap: Option<RLimitOverride>,
+    #[serde(default)]
+    pub mcp_servers: BTreeMap<McpServerId, HostMcpServerConfig>,
 }
 
 /// Sensitive host-local credentials loaded alongside `HostProfile`.
@@ -39,6 +43,7 @@ pub struct HostProfile {
 pub struct HostSecrets {
     pub pfx_password: Option<SecretString>,
     pub model_api_keys: BTreeMap<ModelId, SecretString>,
+    pub mcp_auth_tokens: BTreeMap<McpServerId, SecretString>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -109,4 +114,28 @@ pub struct HostModelConfig {
     pub base_url: Option<String>,
     #[serde(default)]
     pub has_local_api_key: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "transport", rename_all = "snake_case", deny_unknown_fields)]
+pub enum HostMcpServerConfig {
+    /// External Streamable HTTP or legacy SSE MCP server (proxied on host).
+    Http {
+        /// Optional host override; inherits `McpServerPolicy.url` when `None`.
+        #[serde(default)]
+        url: Option<String>,
+        /// Optional host override; inherits `McpServerPolicy.auth_scheme` (or `Bearer`).
+        #[serde(default)]
+        auth_scheme: Option<McpAuthScheme>,
+        #[serde(default)]
+        has_local_token: bool,
+    },
+    /// Local stdio MCP server spawned inside `bwrap` (no network).
+    Stdio {
+        bin: PathBuf,
+        #[serde(default)]
+        args: Vec<String>,
+        #[serde(default)]
+        runtime_ro_dirs: Vec<PathBuf>,
+    },
 }

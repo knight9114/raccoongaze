@@ -5,7 +5,9 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
-use crate::config::primitives::{ExtraMount, FsAccessMode, HarnessKind, ModelId, RLimitOverride};
+use crate::config::primitives::{
+    ExtraMount, FsAccessMode, HarnessKind, McpServerId, ModelId, RLimitOverride,
+};
 
 /// Submitted by the analyst via the Web UI; immutable once accepted by the Control Plane.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -28,6 +30,8 @@ pub struct ProblemSpec {
     pub worker: Option<WorkerSpec>,
     #[serde(default)]
     pub auditor: Option<AuditorSpec>,
+    #[serde(default)]
+    pub mcp_servers: BTreeSet<McpServerId>,
 
     #[serde(default)]
     pub max_planner_turns: Option<u64>,
@@ -53,6 +57,8 @@ pub struct TaskSpec {
     pub instructions: String,
     pub model: ModelId,
     pub requested_fs_access_mode: FsAccessMode,
+    #[serde(default)]
+    pub mcp_servers: Option<BTreeSet<McpServerId>>,
     #[serde(default)]
     pub timeout_secs: Option<u64>,
 }

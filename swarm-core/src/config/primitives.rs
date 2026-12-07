@@ -64,8 +64,8 @@ pub enum AgentRole {
 )]
 #[serde(rename_all = "snake_case")]
 pub enum FsAccessMode {
-    ReadOnly,
     #[default]
+    ReadOnly,
     ReadWrite,
 }
 
@@ -172,6 +172,7 @@ pub enum ToolCategory {
     FileDelete,
     Network,
     Subagent,
+    McpTool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -179,4 +180,32 @@ pub enum ToolCategory {
 pub struct ExtraMount {
     pub path: PathBuf,
     pub access: FsAccessMode,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct McpServerId(pub String);
+
+impl fmt::Display for McpServerId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "scheme", rename_all = "snake_case", deny_unknown_fields)]
+pub enum McpAuthScheme {
+    /// Sends `Authorization: Bearer <token>`
+    Bearer,
+    /// Sends `<name>: <token>` (e.g., `X-Api-Key`)
+    RawHeader { name: String },
+}
+
+/// Analogous to `FsAccessMode` (`ReadOnly < Mutating`): prevents Planners and
+/// read-only Workers from calling external MCP servers that mutate external state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum McpAccessTier {
+    ReadOnly,
+    Mutating,
 }

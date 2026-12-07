@@ -3,7 +3,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 
 use crate::config::primitives::{
-    AgentRole, AllowedUpstream, FsAccessMode, ModelId, PolicyVersion, ScalarPolicy, SecretRef, SetPolicy, TogglePolicy, ToolCategory,
+    AgentRole, AllowedUpstream, FsAccessMode, McpAccessTier, McpAuthScheme, McpServerId, ModelId,
+    PolicyVersion, ScalarPolicy, SecretRef, SetPolicy, TogglePolicy, ToolCategory,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -14,6 +15,7 @@ pub struct AdminPolicy {
     pub audit: AuditPolicy,
     pub rlimits: RLimitPolicy,
     pub problems: ProblemPolicy,
+    pub mcp: McpPolicy,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -21,7 +23,7 @@ pub struct AdminPolicy {
 pub struct ModelsPolicy {
     pub default_base_url: String,
     /// Fail-closed allowlist of permitted upstream LLM hostnames or URL prefixes.
-    pub allowed_upstream_hosts: BTreeSet<AllowedUpstream>,
+    pub allowed_upstreams: BTreeSet<AllowedUpstream>,
     /// Admin-only invariant: require host proxy to present client mTLS certs upstream.
     pub require_upstream_mtls: bool,
 
@@ -73,4 +75,36 @@ pub struct ProblemPolicy {
     pub max_parallel_workers: ScalarPolicy<u64>,
     /// Wall-clock task deadline (complements `max_cpu_secs` for hung network I/O).
     pub task_timeout_secs: ScalarPolicy<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct McpPolicy {
+    pub allowed_upstreams: BTreeSet<AllowedUpstream>,
+    pub require_upstream_mtls: bool,
+    pub allow_stdio_servers: bool,
+    pub unlisted_allowed: bool,
+    /// Access tier assumed when `unlisted_allowed` is true (default `Mutating` = blocked from Planners/Auditors).
+    pub unlisted_access_tier: McpAccessTier,
+    /// Roles permitted to use unlisted servers when `unlisted_allowed` is true.
+    pub unlisted_allowed_roles: BTreeSet<AgentRole>,
+    pub servers: BTreeMap<McpServerId, McpServerPolicy>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct McpServerPolicy {
+    pub enabled: bool,
+    pub allowed_roles: BTreeSet<AgentRole>,
+    pub access_tier: McpAccessTier,
+    /// Optional centrally published URL for corporate HTTP/SSE MCP servers.
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub auth_scheme: Option<McpAuthScheme>,
+    /// Optional tool-name allowlist enforced by the host proxy on JSON-RPC `tools/call`.
+    #[serde(default)]
+    pub allowed_tools: Option<BTreeSet<String>>,
+    #[serde(default)]
+    pub api_key_ref: Option<SecretRef>,
 }

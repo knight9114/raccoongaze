@@ -69,6 +69,7 @@ mod tests {
             },
             models: BTreeMap::new(),
             local_rlimits_cap: None,
+            mcp_servers: BTreeMap::new(),
         };
 
         let h1 = hash_host_profile(&p1).unwrap();

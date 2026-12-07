@@ -994,5 +994,6 @@ fn tool_category_as_str(cat: ToolCategory) -> &'static str {
         ToolCategory::FileDelete => "file_delete",
         ToolCategory::Network => "network",
         ToolCategory::Subagent => "subagent",
+        ToolCategory::McpTool => "mcp_tool",
     }
 }

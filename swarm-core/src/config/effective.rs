@@ -6,10 +6,8 @@ use std::{
 use serde::{Deserialize, Serialize};
 
 use crate::config::{
-    host::{IdentityProfile, SandboxCapabilities},
-    primitives::{
-        ExtraMount, FsAccessMode, HarnessKind, HostProfileHash, ModelId, PolicyVersion, SecretRef,
-        ToolCategory,
+    host::{IdentityProfile, SandboxCapabilities}, primitives::{
+        ExtraMount, FsAccessMode, HarnessKind, HostProfileHash, McpAccessTier, McpAuthScheme, McpServerId, ModelId, PolicyVersion, SecretRef, ToolCategory,
     },
 };
 
@@ -69,6 +67,30 @@ pub struct ResolvedUpstream {
     pub api_key_source: ApiKeySource,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResolvedMcpServer {
+    pub id: McpServerId,
+    pub access_tier: McpAccessTier,
+    pub allowed_tools: Option<BTreeSet<String>>,
+    pub transport: ResolvedMcpTransport,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "transport", rename_all = "snake_case")]
+pub enum ResolvedMcpTransport {
+    Http {
+        url: String,
+        require_mtls: bool,
+        identity: Option<IdentityProfile>,
+        auth_scheme: McpAuthScheme,
+        api_key_source: ApiKeySource,
+    },
+    Stdio {
+        bin: PathBuf,
+        args: Vec<String>,
+    },
+}
+
 /// Machine-specific sandbox parameters ready for `swarm-sandbox` (`bwrap` + `pasta -4`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResolvedSandbox {
@@ -85,6 +107,7 @@ pub struct ResolvedSandbox {
     /// the exact same list to emit harness flags (such as Claude's `--add-dir`).
     pub additional_mounts: Vec<ExtraMount>,
     pub rlimits: ResolvedRLimits,
+    pub mcp_servers: Vec<ResolvedMcpServer>,
     /// Scrubbed against reserved proxy, TLS, loader, and harness-auth variables.
     pub env: BTreeMap<String, String>,
 }

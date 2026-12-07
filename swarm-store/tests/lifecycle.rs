@@ -100,6 +100,7 @@ fn test_host_profile() -> HostProfile {
             },
         )]),
         local_rlimits_cap: None,
+        mcp_servers: BTreeMap::new(),
     }
 }
 
@@ -118,6 +119,7 @@ fn test_problem_spec() -> ProblemSpec {
         task_timeout_secs: None,
         rlimits: RLimitOverride::default(),
         env: BTreeMap::new(),
+        mcp_servers: BTreeSet::new(),
     }
 }
 
@@ -184,6 +186,7 @@ async fn full_swarm_lifecycle_policy_tightening_and_outbox_replay() {
                             model: ModelId("claude-opus".into()),
                             requested_fs_access_mode: FsAccessMode::ReadWrite,
                             timeout_secs: None,
+                            mcp_servers: None,
                         },
                         TaskSpec {
                             role: "verifier".into(),
@@ -191,6 +194,7 @@ async fn full_swarm_lifecycle_policy_tightening_and_outbox_replay() {
                             model: ModelId("claude-opus".into()),
                             requested_fs_access_mode: FsAccessMode::ReadWrite,
                             timeout_secs: None,
+                            mcp_servers: None,
                         },
                     ],
                 },

@@ -1,10 +1,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::config::{
-    policy::{AdminPolicy, AuditPolicy, ModelsPolicy, ProblemPolicy, RLimitPolicy},
+    policy::{AdminPolicy, AuditPolicy, McpPolicy, ModelsPolicy, ProblemPolicy, RLimitPolicy},
     primitives::{
-        AllowedScheme, AllowedUpstream, FsAccessMode, PolicyVersion, PortRule, ScalarPolicy,
-        SetPolicy, TogglePolicy, ToolCategory,
+        AgentRole, AllowedScheme, AllowedUpstream, FsAccessMode, McpAccessTier, PolicyVersion,
+        PortRule, ScalarPolicy, SetPolicy, TogglePolicy, ToolCategory,
     },
 };
 
@@ -15,7 +15,7 @@ pub fn bootstrap_admin_policy(default_base_url: impl Into<String>) -> AdminPolic
         version: PolicyVersion(1),
         models: ModelsPolicy {
             default_base_url: default_base_url.into(),
-            allowed_upstream_hosts: BTreeSet::from([
+            allowed_upstreams: BTreeSet::from([
                 AllowedUpstream {
                     scheme: AllowedScheme::HttpOrHttps,
                     host: "127.0.0.1".into(),
@@ -69,9 +69,9 @@ pub fn bootstrap_admin_policy(default_base_url: impl Into<String>) -> AdminPolic
                 max: Some(4096),
             },
             max_processes: ScalarPolicy::Bounded {
-                default: 256,
-                min: Some(32),
-                max: Some(1024),
+                default: 2048,
+                min: Some(64),
+                max: Some(8192),
             },
         },
         problems: ProblemPolicy {
@@ -90,6 +90,15 @@ pub fn bootstrap_admin_policy(default_base_url: impl Into<String>) -> AdminPolic
                 min: Some(30),
                 max: Some(3600),
             },
+        },
+        mcp: McpPolicy {
+            allowed_upstreams: BTreeSet::new(),
+            require_upstream_mtls: true,
+            allow_stdio_servers: false,
+            unlisted_allowed: false,
+            unlisted_access_tier: McpAccessTier::Mutating,
+            unlisted_allowed_roles: BTreeSet::from([AgentRole::Worker]),
+            servers: BTreeMap::new(),
         },
     }
 }
