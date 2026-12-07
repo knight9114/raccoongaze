@@ -1,34 +1,42 @@
-use std::collections::{BTreeMap, BTreeSet};
-use std::convert::Infallible;
-use std::fmt::Write;
-use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
-use std::sync::Arc;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    convert::Infallible,
+    fmt::Write,
+    net::{Ipv4Addr, SocketAddr, SocketAddrV4},
+    sync::Arc,
+};
 
 use bytes::Bytes;
 use futures_util::TryStreamExt;
 use http_body_util::{BodyExt, Full, Limited, StreamBody};
-use hyper::body::{Frame, Incoming};
-use hyper::header::{HeaderName, HeaderValue, AUTHORIZATION, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, HOST};
-use hyper::server::conn::http1;
-use hyper::service::service_fn;
-use hyper::{Method, Request, Response, StatusCode};
+use hyper::{
+    Method, Request, Response, StatusCode,
+    body::{Frame, Incoming},
+    header::{
+        AUTHORIZATION, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, HOST, HeaderName,
+        HeaderValue,
+    },
+    server::conn::http1,
+    service::service_fn,
+};
 use hyper_util::rt::TokioIo;
 use rand::RngCore;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use subtle::ConstantTimeEq;
-use tokio::net::TcpListener;
-use tokio::task::JoinHandle;
+use tokio::{net::TcpListener, task::JoinHandle};
 use tokio_rustls::TlsAcceptor;
 use url::{Host, Url};
 
-use swarm_core::config::effective::{
-    ApiKeySource, ResolvedMcpServer, ResolvedMcpTransport, ResolvedUpstream,
+use swarm_core::config::{
+    effective::{ApiKeySource, ResolvedMcpServer, ResolvedMcpTransport, ResolvedUpstream},
+    host::HostSecrets,
+    primitives::{McpAuthScheme, McpServerId, ModelId, SecretString},
 };
-use swarm_core::config::host::HostSecrets;
-use swarm_core::config::primitives::{McpAuthScheme, McpServerId, ModelId, SecretString};
 
-use crate::errors::SandboxError;
-use crate::tls::{build_upstream_client_tls, generate_ephemeral_loopback_tls};
+use crate::{
+    errors::SandboxError,
+    tls::{build_upstream_client_tls, generate_ephemeral_loopback_tls},
+};
 
 type BoxBody = http_body_util::combinators::BoxBody<Bytes, std::io::Error>;
 
@@ -148,15 +156,9 @@ pub async fn start_sandbox_proxy(
             continue; // Stdio MCP runs inside bwrap with zero network access
         };
 
-        let mcp_url =
-            Url::parse(url).map_err(|_| SandboxError::InvalidBaseUrl(url.clone()))?;
+        let mcp_url = Url::parse(url).map_err(|_| SandboxError::InvalidBaseUrl(url.clone()))?;
         let mcp_token = resolve_mcp_token(&server.id, api_key_source, secrets)?;
-        let mcp_client = build_reqwest_client(
-            &mcp_url,
-            *require_mtls,
-            identity.as_ref(),
-            secrets,
-        )?;
+        let mcp_client = build_reqwest_client(&mcp_url, *require_mtls, identity.as_ref(), secrets)?;
 
         let (mcp_addr, mcp_task) = spawn_forwarder(
             acceptor.clone(),
@@ -192,11 +194,8 @@ async fn spawn_forwarder(
     acceptor: TlsAcceptor,
     state: Arc<ProxyState>,
 ) -> Result<(SocketAddrV4, JoinHandle<()>), SandboxError> {
-    let listener = TcpListener::bind(SocketAddr::V4(SocketAddrV4::new(
-        Ipv4Addr::LOCALHOST,
-        0,
-    )))
-    .await?;
+    let listener =
+        TcpListener::bind(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))).await?;
     let addr = match listener.local_addr()? {
         SocketAddr::V4(v4) => v4,
         SocketAddr::V6(_) => unreachable!("bound explicitly to IPv4 localhost"),
@@ -394,9 +393,9 @@ async fn handle_request(req: Request<Incoming>, state: Arc<ProxyState>) -> Respo
         .map_err(|e| std::io::Error::other(e.to_string()));
     let body = BodyExt::boxed(StreamBody::new(resp_stream));
 
-    builder
-        .body(body)
-        .unwrap_or_else(|_| text_response(StatusCode::INTERNAL_SERVER_ERROR, "response build error"))
+    builder.body(body).unwrap_or_else(|_| {
+        text_response(StatusCode::INTERNAL_SERVER_ERROR, "response build error")
+    })
 }
 
 /// Inspects a JSON-RPC 2.0 MCP payload (single object or batch array) and blocks any
@@ -489,11 +488,15 @@ fn verify_ephemeral_auth(req: &Request<Incoming>, expected: &SecretString) -> Op
         return None;
     }
 
-    if let Some(val) = req.headers().get(AUTHORIZATION).and_then(|v| v.to_str().ok())
+    if let Some(val) = req
+        .headers()
+        .get(AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
         && let Some(token) = val.strip_prefix("Bearer ")
-            && bool::from(token.as_bytes().ct_eq(expected_bytes)) {
-                return Some(AuthStyle::Bearer);
-            }
+        && bool::from(token.as_bytes().ct_eq(expected_bytes))
+    {
+        return Some(AuthStyle::Bearer);
+    }
 
     None
 }

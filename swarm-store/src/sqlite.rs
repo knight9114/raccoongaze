@@ -136,12 +136,13 @@ impl SwarmStore for SqliteStore {
         let loaded_rev = agg.revision;
 
         if let Some(expected) = expected_revision
-            && loaded_rev != expected {
-                return Err(StoreError::OptimisticLockConflict {
-                    problem_id: problem_id.clone(),
-                    expected_revision: expected,
-                });
-            }
+            && loaded_rev != expected
+        {
+            return Err(StoreError::OptimisticLockConflict {
+                problem_id: problem_id.clone(),
+                expected_revision: expected,
+            });
+        }
 
         let effects = agg.apply(event)?;
         save_problem_aggregate(&mut tx, &agg, loaded_rev).await?;
@@ -589,12 +590,13 @@ impl SwarmStore for SqliteStore {
         let loaded_rev = agg.revision;
 
         if let Some(expected) = expected_revision
-            && loaded_rev != expected {
-                return Err(StoreError::OptimisticLockConflict {
-                    problem_id: problem_id.clone(),
-                    expected_revision: expected,
-                });
-            }
+            && loaded_rev != expected
+        {
+            return Err(StoreError::OptimisticLockConflict {
+                problem_id: problem_id.clone(),
+                expected_revision: expected,
+            });
+        }
 
         // Compute refill tranche under latest AdminPolicy; if admin lowered max_planner_turns
         // below the problem's original request, fall back to the latest policy default.

@@ -1,34 +1,41 @@
-use std::collections::{BTreeMap, BTreeSet};
-use std::convert::Infallible;
-use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    convert::Infallible,
+    net::{Ipv4Addr, SocketAddr, SocketAddrV4},
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
 
 use bytes::Bytes;
 use futures_util::stream;
 use http_body_util::{BodyExt, Full, StreamBody};
-use hyper::body::{Frame, Incoming};
-use hyper::header::{AUTHORIZATION, CONTENT_ENCODING, CONTENT_TYPE};
-use hyper::server::conn::http1;
-use hyper::service::service_fn;
-use hyper::{Request, Response, StatusCode};
-use hyper_util::rt::TokioIo;
-use serde_json::{json, Value};
-use tokio::net::TcpListener;
-use tokio::task::JoinHandle;
-
-use swarm_core::config::effective::{
-    ApiKeySource, ResolvedMcpServer, ResolvedMcpTransport, ResolvedRLimits, ResolvedSandbox,
-    ResolvedUpstream,
+use hyper::{
+    Request, Response, StatusCode,
+    body::{Frame, Incoming},
+    header::{AUTHORIZATION, CONTENT_ENCODING, CONTENT_TYPE},
+    server::conn::http1,
+    service::service_fn,
 };
-use swarm_core::config::host::{HostSecrets, SandboxCapabilities};
-use swarm_core::config::primitives::{
-    ExtraMount, FsAccessMode, McpAccessTier, McpAuthScheme, McpServerId, ModelId, SecretString,
+use hyper_util::rt::TokioIo;
+use serde_json::{Value, json};
+use tokio::{net::TcpListener, task::JoinHandle};
+
+use swarm_core::config::{
+    effective::{
+        ApiKeySource, ResolvedMcpServer, ResolvedMcpTransport, ResolvedRLimits, ResolvedSandbox,
+        ResolvedUpstream,
+    },
+    host::{HostSecrets, SandboxCapabilities},
+    primitives::{
+        ExtraMount, FsAccessMode, McpAccessTier, McpAuthScheme, McpServerId, ModelId, SecretString,
+    },
 };
 use swarm_sandbox::{
-    build_sandbox_command, ensure_rustls_provider, start_sandbox_proxy, RunScratchPaths,
-    SandboxLaunchSpec, SandboxProxyBinding, SANDBOX_CA_PATH, SANDBOX_HOME_PATH,
+    RunScratchPaths, SANDBOX_CA_PATH, SANDBOX_HOME_PATH, SandboxLaunchSpec, SandboxProxyBinding,
+    build_sandbox_command, ensure_rustls_provider, start_sandbox_proxy,
 };
 
 struct MockServer {
@@ -423,20 +430,34 @@ fn cmd_builder_emits_multi_port_pasta_uid_bwrap_mounts_and_clean_env() {
 
     // bwrap UID/GID mapping + RO project + RO extra mount + RO standalone stdio MCP binary
     assert!(args.windows(2).any(|w| w == ["--uid", "1001"]));
-    assert!(args
-        .windows(3)
-        .any(|w| w == ["--ro-bind", "/home/analyst/repos/app", "/home/analyst/repos/app"]));
-    assert!(args
-        .windows(3)
-        .any(|w| w == ["--ro-bind", "/mnt/nfs/docs", "/mnt/nfs/docs"]));
-    assert!(args
-        .windows(3)
-        .any(|w| w == ["--ro-bind", "/opt/mcp/sqlite-mcp", "/opt/mcp/sqlite-mcp"]));
+    assert!(args.windows(3).any(|w| w
+        == [
+            "--ro-bind",
+            "/home/analyst/repos/app",
+            "/home/analyst/repos/app"
+        ]));
+    assert!(
+        args.windows(3)
+            .any(|w| w == ["--ro-bind", "/mnt/nfs/docs", "/mnt/nfs/docs"])
+    );
+    assert!(
+        args.windows(3)
+            .any(|w| w == ["--ro-bind", "/opt/mcp/sqlite-mcp", "/opt/mcp/sqlite-mcp"])
+    );
 
     // Clean allowlisted env (no proxy leaks, ephemeral CA trust roots set)
-    assert_eq!(built.env.get("HOME").map(String::as_str), Some(SANDBOX_HOME_PATH));
-    assert_eq!(built.env.get("SSL_CERT_FILE").map(String::as_str), Some(SANDBOX_CA_PATH));
-    assert_eq!(built.env.get("NODE_EXTRA_CA_CERTS").map(String::as_str), Some(SANDBOX_CA_PATH));
+    assert_eq!(
+        built.env.get("HOME").map(String::as_str),
+        Some(SANDBOX_HOME_PATH)
+    );
+    assert_eq!(
+        built.env.get("SSL_CERT_FILE").map(String::as_str),
+        Some(SANDBOX_CA_PATH)
+    );
+    assert_eq!(
+        built.env.get("NODE_EXTRA_CA_CERTS").map(String::as_str),
+        Some(SANDBOX_CA_PATH)
+    );
     assert_eq!(
         built.env.get("ANTHROPIC_BASE_URL").map(String::as_str),
         Some("https://127.0.0.1:18443")

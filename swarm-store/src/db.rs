@@ -1,6 +1,4 @@
-use std::path::Path;
-use std::str::FromStr;
-use std::time::Duration;
+use std::{path::Path, str::FromStr, time::Duration};
 
 use sqlx::sqlite::{
     SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePoolOptions, SqliteSynchronous,
@@ -30,8 +28,7 @@ pub async fn open_sqlite_pool(db_path: &Path) -> Result<SqlitePool, StoreError> 
 
 /// Opens an in-memory SQLite database with all migrations applied (for unit/integration tests).
 pub async fn open_in_memory_pool() -> Result<SqlitePool, StoreError> {
-    let opts = SqliteConnectOptions::from_str("sqlite::memory:")?
-        .foreign_keys(true);
+    let opts = SqliteConnectOptions::from_str("sqlite::memory:")?.foreign_keys(true);
 
     // Keep max_connections = 1 for `:memory:` so every query shares the same DB instance.
     let pool = SqlitePoolOptions::new()

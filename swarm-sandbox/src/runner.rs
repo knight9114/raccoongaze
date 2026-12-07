@@ -2,9 +2,7 @@ use std::path::PathBuf;
 
 use tokio::process::{Child, ChildStderr, ChildStdout};
 
-
-use crate::errors::SandboxError;
-use crate::proxy::ProxyHandle;
+use crate::{errors::SandboxError, proxy::ProxyHandle};
 
 pub struct RunningSandbox {
     child: Child,
@@ -65,7 +63,8 @@ where
     use std::os::unix::fs::PermissionsExt;
 
     // 1. Start the ephemeral loopback TLS -> upstream mTLS proxy
-    let (binding, proxy_handle) = start_sandbox_proxy(model, upstream, &sandbox.mcp_servers, secrets).await?;
+    let (binding, proxy_handle) =
+        start_sandbox_proxy(model, upstream, &sandbox.mcp_servers, secrets).await?;
 
     // 2. Prepare isolated per-run local EXT4 scratch directories (mode 0700)
     let run_dir = sandbox.scratch_dir.join(format!("run-{run_id}"));
@@ -116,7 +115,7 @@ where
     // SAFETY: rustix::process::setrlimit issues a raw syscall with zero heap allocations.
     unsafe {
         cmd.pre_exec(move || {
-            use rustix::process::{setrlimit, Resource, Rlimit};
+            use rustix::process::{Resource, Rlimit, setrlimit};
 
             let limits = [
                 (Resource::As, rlimits.max_memory_bytes),

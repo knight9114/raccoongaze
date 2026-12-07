@@ -1,23 +1,27 @@
-use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::PathBuf,
+};
 
 use serde_json::json;
 
-use swarm_core::config::defaults::bootstrap_admin_policy;
-use swarm_core::config::host::{
-    HarnessHostConfig, HostModelConfig, HostProfile, IdentityProfile, MultiModelAgentConfig,
-    SandboxCapabilities, SandboxProfile, SingleModelAgentConfig,
-};
-use swarm_core::config::jobs::{ProblemSpec, TaskSpec};
-use swarm_core::config::policy::{AdminPolicy, ModelSpec};
-use swarm_core::config::primitives::{
-    AgentRole, FsAccessMode, HarnessKind, ModelId, PolicyVersion, RLimitOverride, ScalarPolicy,
-    SetPolicy, ToolCategory,
-};
-use swarm_core::config::resolver::ConfigError;
-use swarm_core::protocol::{AuditDecision, NodeId, PlannerDecision, PlannerOutput, SseEvent};
-use swarm_core::state::{
-    PlannerInboxItem, ProblemStatus, TaskDenialReason, TaskFailureReason, TaskState,
+use swarm_core::{
+    config::{
+        defaults::bootstrap_admin_policy,
+        host::{
+            HarnessHostConfig, HostModelConfig, HostProfile, IdentityProfile,
+            MultiModelAgentConfig, SandboxCapabilities, SandboxProfile, SingleModelAgentConfig,
+        },
+        jobs::{ProblemSpec, TaskSpec},
+        policy::{AdminPolicy, ModelSpec},
+        primitives::{
+            AgentRole, FsAccessMode, HarnessKind, ModelId, PolicyVersion, RLimitOverride,
+            ScalarPolicy, SetPolicy, ToolCategory,
+        },
+        resolver::ConfigError,
+    },
+    protocol::{AuditDecision, NodeId, PlannerDecision, PlannerOutput, SseEvent},
+    state::{PlannerInboxItem, ProblemStatus, TaskDenialReason, TaskFailureReason, TaskState},
 };
 use swarm_store::{
     AuditPhase, NewAuditEvent, SqliteStore, StoreError, SwarmStore, WorkerClaimOutcome,

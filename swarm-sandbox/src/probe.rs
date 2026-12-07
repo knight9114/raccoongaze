@@ -1,8 +1,9 @@
 use std::path::{Path, PathBuf};
+
 use tokio::process::Command;
 
-use swarm_core::config::host::{SandboxCapabilities, SandboxProfile};
 use crate::errors::SandboxError;
+use swarm_core::config::host::{SandboxCapabilities, SandboxProfile};
 
 /// Runs on `swarm node` startup: captures raw `bwrap`/`pasta` versions and executes
 /// a 100ms live smoke test with our exact UID-mapped `pasta -4` + `bwrap` flags.
@@ -52,19 +53,52 @@ async fn smoke_test_linux(bwrap_bin: &Path, pasta_bin: &Path) -> Result<(), Sand
         .env_clear()
         .env("PATH", "/usr/bin:/bin")
         .args([
-            "-4", "-q", "-t", "none", "-u", "none", "-U", "none", "-T", "18443",
-            "--no-map-gw", "--no-udp", "--no-icmp", "--",
+            "-4",
+            "-q",
+            "-t",
+            "none",
+            "-u",
+            "none",
+            "-U",
+            "none",
+            "-T",
+            "18443",
+            "--no-map-gw",
+            "--no-udp",
+            "--no-icmp",
+            "--",
         ])
         .arg(bwrap_bin)
         .args([
-            "--unshare-user", "--uid", &uid, "--gid", &gid,
-            "--unshare-pid", "--unshare-uts", "--unshare-ipc", "--die-with-parent",
-            "--ro-bind", "/usr", "/usr",
-            "--ro-bind", "/lib", "/lib",
-            "--ro-bind-try", "/lib64", "/lib64",
-            "--ro-bind", "/bin", "/bin",
-            "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp",
-            "--", "true",
+            "--unshare-user",
+            "--uid",
+            &uid,
+            "--gid",
+            &gid,
+            "--unshare-pid",
+            "--unshare-uts",
+            "--unshare-ipc",
+            "--die-with-parent",
+            "--ro-bind",
+            "/usr",
+            "/usr",
+            "--ro-bind",
+            "/lib",
+            "/lib",
+            "--ro-bind-try",
+            "/lib64",
+            "/lib64",
+            "--ro-bind",
+            "/bin",
+            "/bin",
+            "--proc",
+            "/proc",
+            "--dev",
+            "/dev",
+            "--tmpfs",
+            "/tmp",
+            "--",
+            "true",
         ])
         .output()
         .await?;

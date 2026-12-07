@@ -1,15 +1,19 @@
-use std::fs::File;
-use std::io::BufReader;
-use std::net::{IpAddr, Ipv4Addr};
-use std::sync::{Arc, Once};
+use std::{
+    fs::File,
+    io::BufReader,
+    net::{IpAddr, Ipv4Addr},
+    sync::{Arc, Once},
+};
 
 use p12_keystore::KeyStore;
 use rcgen::{
     BasicConstraints, CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose, IsCa,
     KeyPair, KeyUsagePurpose, SanType,
 };
-use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
-use rustls::{ClientConfig, RootCertStore, ServerConfig};
+use rustls::{
+    ClientConfig, RootCertStore, ServerConfig,
+    pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer},
+};
 
 use swarm_core::config::host::HostSecrets;
 
@@ -121,12 +125,11 @@ pub fn build_upstream_client_tls(
         .map(|s| s.expose())
         .unwrap_or("");
 
-    let keystore = KeyStore::from_pkcs12(&pfx_bytes, password).map_err(|e| {
-        SandboxError::PfxLoad {
+    let keystore =
+        KeyStore::from_pkcs12(&pfx_bytes, password).map_err(|e| SandboxError::PfxLoad {
             path: identity.pfx_path.clone(),
             reason: e.to_string(),
-        }
-    })?;
+        })?;
 
     let (_, key_chain) = keystore
         .private_key_chain()
@@ -140,8 +143,7 @@ pub fn build_upstream_client_tls(
         .iter()
         .map(|c| CertificateDer::from(c.as_der().to_vec()))
         .collect();
-    let client_key =
-        PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_chain.key().to_vec()));
+    let client_key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_chain.key().to_vec()));
 
     let cfg = ClientConfig::builder()
         .with_root_certificates(root_store)

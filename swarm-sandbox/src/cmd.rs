@@ -1,9 +1,10 @@
-use std::collections::BTreeMap;
-use std::ffi::OsString;
-use std::path::{Path, PathBuf};
+use std::{
+    collections::BTreeMap,
+    ffi::OsString,
+    path::{Path, PathBuf},
+};
 
-use swarm_core::config::effective::ResolvedSandbox;
-use swarm_core::config::primitives::FsAccessMode;
+use swarm_core::config::{effective::ResolvedSandbox, primitives::FsAccessMode};
 
 use crate::proxy::SandboxProxyBinding;
 
@@ -106,7 +107,12 @@ pub fn build_sandbox_command(spec: &SandboxLaunchSpec<'_>) -> BuiltSandboxComman
     }
 
     // Per-run local EXT4 scratch mounts + ephemeral public CA cert
-    push_bind(&mut args, "--bind", &spec.scratch.tmp_dir, Path::new("/tmp"));
+    push_bind(
+        &mut args,
+        "--bind",
+        &spec.scratch.tmp_dir,
+        Path::new("/tmp"),
+    );
     push_bind(
         &mut args,
         "--bind",
@@ -128,9 +134,10 @@ pub fn build_sandbox_command(spec: &SandboxLaunchSpec<'_>) -> BuiltSandboxComman
     for mcp in &spec.sandbox.mcp_servers {
         if let swarm_core::config::effective::ResolvedMcpTransport::Stdio { bin, .. } =
             &mcp.transport
-            && !is_covered_by_ro_trees(bin, &spec.sandbox.runtime_ro_dirs) {
-                push_bind(&mut args, "--ro-bind", bin, bin);
-            }
+            && !is_covered_by_ro_trees(bin, &spec.sandbox.runtime_ro_dirs)
+        {
+            push_bind(&mut args, "--ro-bind", bin, bin);
+        }
     }
 
     // Optional persistent agent root directory (if configured on ProblemSpec)
@@ -205,8 +212,6 @@ fn push_bind(args: &mut Vec<OsString>, flag: &str, src: &Path, dst: &Path) {
 
 fn is_covered_by_ro_trees(path: &Path, runtime_ro_dirs: &[PathBuf]) -> bool {
     const STANDARD_RO_TREES: &[&str] = &["/usr", "/lib", "/lib64", "/bin", "/sbin"];
-    STANDARD_RO_TREES
-        .iter()
-        .any(|root| path.starts_with(root))
+    STANDARD_RO_TREES.iter().any(|root| path.starts_with(root))
         || runtime_ro_dirs.iter().any(|dir| path.starts_with(dir))
 }

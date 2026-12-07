@@ -2138,15 +2138,16 @@ mod tests {
         let policy = sample_policy();
         let host = sample_host();
         let mut problem = sample_problem();
-        problem.mcp_servers = BTreeSet::from([
-            McpServerId("docs-ro".into()),
-            McpServerId("jira-rw".into()),
-        ]);
+        problem.mcp_servers =
+            BTreeSet::from([McpServerId("docs-ro".into()), McpServerId("jira-rw".into())]);
 
         // Planner inherits only docs-ro (skips Worker-only Mutating jira-rw)
         let planner = resolve_planner_config(&policy, &host, hash(), &problem).unwrap();
         assert_eq!(planner.sandbox().mcp_servers.len(), 1);
-        assert_eq!(planner.sandbox().mcp_servers[0].id, McpServerId("docs-ro".into()));
+        assert_eq!(
+            planner.sandbox().mcp_servers[0].id,
+            McpServerId("docs-ro".into())
+        );
 
         // ReadWrite Worker gets both centrally published HTTP MCP servers
         let rw_task = TaskSpec {
@@ -2169,7 +2170,8 @@ mod tests {
             timeout_secs: None,
             mcp_servers: Some(BTreeSet::from([McpServerId("jira-rw".into())])),
         };
-        let err = resolve_worker_config(&policy, &host, hash(), &problem, &bad_ro_task).unwrap_err();
+        let err =
+            resolve_worker_config(&policy, &host, hash(), &problem, &bad_ro_task).unwrap_err();
         assert_eq!(
             err,
             ConfigError::McpAccessTierDisallowed {

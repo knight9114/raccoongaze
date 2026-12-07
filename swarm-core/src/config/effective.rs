@@ -6,8 +6,10 @@ use std::{
 use serde::{Deserialize, Serialize};
 
 use crate::config::{
-    host::{IdentityProfile, SandboxCapabilities}, primitives::{
-        ExtraMount, FsAccessMode, HarnessKind, HostProfileHash, McpAccessTier, McpAuthScheme, McpServerId, ModelId, PolicyVersion, SecretRef, ToolCategory,
+    host::{IdentityProfile, SandboxCapabilities},
+    primitives::{
+        ExtraMount, FsAccessMode, HarnessKind, HostProfileHash, McpAccessTier, McpAuthScheme,
+        McpServerId, ModelId, PolicyVersion, SecretRef, ToolCategory,
     },
 };
 
