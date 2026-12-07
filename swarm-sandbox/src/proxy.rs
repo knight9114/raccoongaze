@@ -1,0 +1,604 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::convert::Infallible;
+use std::fmt::Write;
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::sync::Arc;
+
+use bytes::Bytes;
+use futures_util::TryStreamExt;
+use http_body_util::{BodyExt, Full, Limited, StreamBody};
+use hyper::body::{Frame, Incoming};
+use hyper::header::{HeaderName, HeaderValue, AUTHORIZATION, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, HOST};
+use hyper::server::conn::http1;
+use hyper::service::service_fn;
+use hyper::{Method, Request, Response, StatusCode};
+use hyper_util::rt::TokioIo;
+use rand::RngCore;
+use serde_json::{json, Value};
+use subtle::ConstantTimeEq;
+use tokio::net::TcpListener;
+use tokio::task::JoinHandle;
+use tokio_rustls::TlsAcceptor;
+use url::{Host, Url};
+
+use swarm_core::config::effective::{
+    ApiKeySource, ResolvedMcpServer, ResolvedMcpTransport, ResolvedUpstream,
+};
+use swarm_core::config::host::HostSecrets;
+use swarm_core::config::primitives::{McpAuthScheme, McpServerId, ModelId, SecretString};
+
+use crate::errors::SandboxError;
+use crate::tls::{build_upstream_client_tls, generate_ephemeral_loopback_tls};
+
+type BoxBody = http_body_util::combinators::BoxBody<Bytes, std::io::Error>;
+
+/// Maximum buffered JSON-RPC request size when enforcing `allowed_tools` on MCP `POST`s.
+const MAX_MCP_RPC_BODY_BYTES: usize = 4 * 1024 * 1024;
+
+/// Minimal binding handed to `cmd.rs` and `swarm-harnesses`.
+/// Holds NO leaf private key and NO upstream credentials.
+#[derive(Debug)]
+pub struct SandboxProxyBinding {
+    pub loopback_addr: SocketAddrV4,
+    pub mcp_endpoints: BTreeMap<McpServerId, SocketAddrV4>,
+    pub bearer_token: SecretString,
+    pub ca_cert_pem: String,
+}
+
+impl SandboxProxyBinding {
+    pub fn base_url(&self) -> String {
+        format!("https://127.0.0.1:{}", self.loopback_addr.port())
+    }
+
+    pub fn mcp_url(&self, id: &McpServerId) -> Option<String> {
+        self.mcp_endpoints
+            .get(id)
+            .map(|addr| format!("https://127.0.0.1:{}", addr.port()))
+    }
+
+    /// All IPv4 loopback ports that `pasta -4` must splice into the sandbox.
+    pub fn all_ports(&self) -> Vec<u16> {
+        let mut ports = Vec::with_capacity(1 + self.mcp_endpoints.len());
+        ports.push(self.loopback_addr.port());
+        ports.extend(self.mcp_endpoints.values().map(SocketAddrV4::port));
+        ports
+    }
+}
+
+/// Owns all background loopback proxy listener tasks; aborts cleanly on `Drop`.
+pub struct ProxyHandle {
+    tasks: Vec<JoinHandle<()>>,
+}
+
+impl Drop for ProxyHandle {
+    fn drop(&mut self) {
+        for task in &self.tasks {
+            task.abort();
+        }
+    }
+}
+
+enum ForwardTarget {
+    Llm,
+    Mcp {
+        server_id: McpServerId,
+        auth_scheme: McpAuthScheme,
+        allowed_tools: Option<BTreeSet<String>>,
+    },
+}
+
+struct ProxyState {
+    ephemeral_token: SecretString,
+    upstream_base: Url,
+    upstream_api_key: Option<SecretString>,
+    client: reqwest::Client,
+    target: ForwardTarget,
+}
+
+/// Starts a per-task IPv4 loopback TLS proxy for the LLM endpoint plus one additional
+/// loopback TLS listener for each `ResolvedMcpTransport::Http` server, all sharing a
+/// single ephemeral CA and bearer token.
+pub async fn start_sandbox_proxy(
+    model: &ModelId,
+    upstream: &ResolvedUpstream,
+    mcp_servers: &[ResolvedMcpServer],
+    secrets: &HostSecrets,
+) -> Result<(SandboxProxyBinding, ProxyHandle), SandboxError> {
+    let ephemeral_tls = generate_ephemeral_loopback_tls()?;
+    let acceptor = TlsAcceptor::from(ephemeral_tls.server_config);
+    let ephemeral_token = generate_random_token();
+
+    let mut tasks = Vec::with_capacity(1 + mcp_servers.len());
+
+    // 1. Primary LLM forwarder
+    let llm_url = Url::parse(&upstream.base_url)
+        .map_err(|_| SandboxError::InvalidBaseUrl(upstream.base_url.clone()))?;
+    let llm_key = resolve_model_api_key(model, &upstream.api_key_source, secrets)?;
+    let llm_client = build_reqwest_client(
+        &llm_url,
+        upstream.require_mtls,
+        upstream.identity.as_ref(),
+        secrets,
+    )?;
+
+    let (loopback_addr, llm_task) = spawn_forwarder(
+        acceptor.clone(),
+        Arc::new(ProxyState {
+            ephemeral_token: ephemeral_token.clone(),
+            upstream_base: llm_url,
+            upstream_api_key: llm_key,
+            client: llm_client,
+            target: ForwardTarget::Llm,
+        }),
+    )
+    .await?;
+    tasks.push(llm_task);
+
+    // 2. One dedicated loopback listener per external HTTP/SSE MCP server
+    let mut mcp_endpoints = BTreeMap::new();
+    for server in mcp_servers {
+        let ResolvedMcpTransport::Http {
+            url,
+            require_mtls,
+            identity,
+            auth_scheme,
+            api_key_source,
+        } = &server.transport
+        else {
+            continue; // Stdio MCP runs inside bwrap with zero network access
+        };
+
+        let mcp_url =
+            Url::parse(url).map_err(|_| SandboxError::InvalidBaseUrl(url.clone()))?;
+        let mcp_token = resolve_mcp_token(&server.id, api_key_source, secrets)?;
+        let mcp_client = build_reqwest_client(
+            &mcp_url,
+            *require_mtls,
+            identity.as_ref(),
+            secrets,
+        )?;
+
+        let (mcp_addr, mcp_task) = spawn_forwarder(
+            acceptor.clone(),
+            Arc::new(ProxyState {
+                ephemeral_token: ephemeral_token.clone(),
+                upstream_base: mcp_url,
+                upstream_api_key: mcp_token,
+                client: mcp_client,
+                target: ForwardTarget::Mcp {
+                    server_id: server.id.clone(),
+                    auth_scheme: auth_scheme.clone(),
+                    allowed_tools: server.allowed_tools.clone(),
+                },
+            }),
+        )
+        .await?;
+
+        mcp_endpoints.insert(server.id.clone(), mcp_addr);
+        tasks.push(mcp_task);
+    }
+
+    let binding = SandboxProxyBinding {
+        loopback_addr,
+        mcp_endpoints,
+        bearer_token: ephemeral_token,
+        ca_cert_pem: ephemeral_tls.ca_cert_pem,
+    };
+
+    Ok((binding, ProxyHandle { tasks }))
+}
+
+async fn spawn_forwarder(
+    acceptor: TlsAcceptor,
+    state: Arc<ProxyState>,
+) -> Result<(SocketAddrV4, JoinHandle<()>), SandboxError> {
+    let listener = TcpListener::bind(SocketAddr::V4(SocketAddrV4::new(
+        Ipv4Addr::LOCALHOST,
+        0,
+    )))
+    .await?;
+    let addr = match listener.local_addr()? {
+        SocketAddr::V4(v4) => v4,
+        SocketAddr::V6(_) => unreachable!("bound explicitly to IPv4 localhost"),
+    };
+
+    let handle = tokio::spawn(async move {
+        loop {
+            let Ok((tcp, _peer)) = listener.accept().await else {
+                break;
+            };
+            let acceptor = acceptor.clone();
+            let state = state.clone();
+
+            tokio::spawn(async move {
+                let Ok(tls_stream) = acceptor.accept(tcp).await else {
+                    return;
+                };
+                let io = TokioIo::new(tls_stream);
+                let svc = service_fn(move |req| {
+                    let state = state.clone();
+                    async move { Ok::<_, Infallible>(handle_request(req, state).await) }
+                });
+                let _ = http1::Builder::new().serve_connection(io, svc).await;
+            });
+        }
+    });
+
+    Ok((addr, handle))
+}
+
+fn build_reqwest_client(
+    upstream_url: &Url,
+    require_mtls: bool,
+    identity: Option<&swarm_core::config::host::IdentityProfile>,
+    secrets: &HostSecrets,
+) -> Result<reqwest::Client, SandboxError> {
+    let mut builder = reqwest::Client::builder();
+    if is_loopback_url(upstream_url) {
+        builder = builder.no_proxy();
+    }
+    if let Some(tls_cfg) = build_upstream_client_tls(require_mtls, identity, secrets)? {
+        builder = builder.tls_backend_preconfigured(tls_cfg);
+    }
+    Ok(builder.build()?)
+}
+
+async fn handle_request(req: Request<Incoming>, state: Arc<ProxyState>) -> Response<BoxBody> {
+    let auth_style = match verify_ephemeral_auth(&req, &state.ephemeral_token) {
+        Some(style) => style,
+        None => return text_response(StatusCode::UNAUTHORIZED, "invalid sandbox token"),
+    };
+
+    let target_url = match join_upstream_url(&state.upstream_base, req.uri()) {
+        Ok(u) => u,
+        Err(msg) => return text_response(StatusCode::BAD_REQUEST, &msg),
+    };
+
+    let (parts, incoming_body) = req.into_parts();
+
+    // Fail-closed JSON-RPC `tools/call` inspection when MCP `allowed_tools` is configured.
+    let forward_body = if let ForwardTarget::Mcp {
+        server_id,
+        allowed_tools: Some(allowed_set),
+        ..
+    } = &state.target
+    {
+        if parts.method == Method::POST {
+            if parts.headers.contains_key(CONTENT_ENCODING) {
+                return json_rpc_error_response(
+                    StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                    Value::Null,
+                    -32600,
+                    "compressed MCP POST bodies are disallowed when tool filtering is active",
+                );
+            }
+
+            let collected = match Limited::new(incoming_body, MAX_MCP_RPC_BODY_BYTES)
+                .collect()
+                .await
+            {
+                Ok(c) => c.to_bytes(),
+                Err(_) => {
+                    return json_rpc_error_response(
+                        StatusCode::PAYLOAD_TOO_LARGE,
+                        Value::Null,
+                        -32600,
+                        "MCP JSON-RPC payload exceeds proxy inspection limit",
+                    );
+                }
+            };
+
+            if let Err(rejection) = check_mcp_rpc_allowed_tools(server_id, &collected, allowed_set)
+            {
+                return rejection;
+            }
+
+            reqwest::Body::from(collected)
+        } else {
+            let req_stream = incoming_body
+                .into_data_stream()
+                .map_err(|e| std::io::Error::other(e.to_string()));
+            reqwest::Body::wrap_stream(req_stream)
+        }
+    } else {
+        let req_stream = incoming_body
+            .into_data_stream()
+            .map_err(|e| std::io::Error::other(e.to_string()));
+        reqwest::Body::wrap_stream(req_stream)
+    };
+
+    let method = match reqwest::Method::from_bytes(parts.method.as_str().as_bytes()) {
+        Ok(m) => m,
+        Err(_) => return text_response(StatusCode::BAD_REQUEST, "invalid HTTP method"),
+    };
+
+    let raw_mcp_header_name = match &state.target {
+        ForwardTarget::Mcp {
+            auth_scheme: McpAuthScheme::RawHeader { name },
+            ..
+        } => Some(name.as_str()),
+        _ => None,
+    };
+
+    let mut out_req = state.client.request(method, target_url);
+
+    // Strip Host, hop-by-hop, Content-Length (recomputed by reqwest), and auth headers.
+    for (name, value) in &parts.headers {
+        let lower = name.as_str();
+        if *name == HOST
+            || *name == AUTHORIZATION
+            || *name == CONTENT_LENGTH
+            || lower.eq_ignore_ascii_case("x-api-key")
+            || lower.eq_ignore_ascii_case("connection")
+            || lower.eq_ignore_ascii_case("transfer-encoding")
+            || raw_mcp_header_name.is_some_and(|h| lower.eq_ignore_ascii_case(h))
+        {
+            continue;
+        }
+        out_req = out_req.header(name.as_str(), value.as_bytes());
+    }
+
+    // Inject real upstream credentials strictly outside the sandbox.
+    if let Some(real_key) = &state.upstream_api_key {
+        match &state.target {
+            ForwardTarget::Llm => match auth_style {
+                AuthStyle::XApiKey => {
+                    out_req = out_req.header("x-api-key", real_key.expose());
+                }
+                AuthStyle::Bearer => {
+                    out_req =
+                        out_req.header("authorization", format!("Bearer {}", real_key.expose()));
+                }
+            },
+            ForwardTarget::Mcp { auth_scheme, .. } => match auth_scheme {
+                McpAuthScheme::Bearer => {
+                    out_req =
+                        out_req.header("authorization", format!("Bearer {}", real_key.expose()));
+                }
+                McpAuthScheme::RawHeader { name } => {
+                    out_req = out_req.header(name.as_str(), real_key.expose());
+                }
+            },
+        }
+    }
+
+    let upstream_resp = match out_req.body(forward_body).send().await {
+        Ok(r) => r,
+        Err(e) => {
+            tracing::warn!(error = %e, "upstream proxy request failed");
+            return text_response(StatusCode::BAD_GATEWAY, "upstream request failed");
+        }
+    };
+
+    let status =
+        StatusCode::from_u16(upstream_resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+    let mut builder = Response::builder().status(status);
+    for (name, value) in upstream_resp.headers() {
+        let lower = name.as_str();
+        if lower.eq_ignore_ascii_case("transfer-encoding")
+            || lower.eq_ignore_ascii_case("connection")
+        {
+            continue;
+        }
+        if let (Ok(hn), Ok(hv)) = (
+            HeaderName::from_bytes(name.as_str().as_bytes()),
+            HeaderValue::from_bytes(value.as_bytes()),
+        ) {
+            builder = builder.header(hn, hv);
+        }
+    }
+
+    let resp_stream = upstream_resp
+        .bytes_stream()
+        .map_ok(Frame::data)
+        .map_err(|e| std::io::Error::other(e.to_string()));
+    let body = BodyExt::boxed(StreamBody::new(resp_stream));
+
+    builder
+        .body(body)
+        .unwrap_or_else(|_| text_response(StatusCode::INTERNAL_SERVER_ERROR, "response build error"))
+}
+
+/// Inspects a JSON-RPC 2.0 MCP payload (single object or batch array) and blocks any
+/// `tools/call` whose `params.name` is missing or absent from `allowed_tools`.
+fn check_mcp_rpc_allowed_tools(
+    server_id: &McpServerId,
+    body: &[u8],
+    allowed_tools: &BTreeSet<String>,
+) -> Result<(), Response<BoxBody>> {
+    let parsed: Value = serde_json::from_slice(body).map_err(|_| {
+        json_rpc_error_response(
+            StatusCode::BAD_REQUEST,
+            Value::Null,
+            -32700,
+            "invalid JSON-RPC payload",
+        )
+    })?;
+
+    match &parsed {
+        Value::Object(_) => check_single_rpc_object(server_id, &parsed, allowed_tools),
+        Value::Array(items) => {
+            for item in items {
+                check_single_rpc_object(server_id, item, allowed_tools)?;
+            }
+            Ok(())
+        }
+        _ => Err(json_rpc_error_response(
+            StatusCode::BAD_REQUEST,
+            Value::Null,
+            -32600,
+            "JSON-RPC payload must be an object or batch array",
+        )),
+    }
+}
+
+fn check_single_rpc_object(
+    server_id: &McpServerId,
+    obj: &Value,
+    allowed_tools: &BTreeSet<String>,
+) -> Result<(), Response<BoxBody>> {
+    let Some(map) = obj.as_object() else {
+        return Err(json_rpc_error_response(
+            StatusCode::BAD_REQUEST,
+            Value::Null,
+            -32600,
+            "JSON-RPC batch item must be an object",
+        ));
+    };
+
+    if map.get("method").and_then(Value::as_str) != Some("tools/call") {
+        return Ok(());
+    }
+
+    let rpc_id = map.get("id").cloned().unwrap_or(Value::Null);
+    let tool_name = map
+        .get("params")
+        .and_then(Value::as_object)
+        .and_then(|p| p.get("name"))
+        .and_then(Value::as_str);
+
+    match tool_name {
+        Some(name) if allowed_tools.contains(name) => Ok(()),
+        Some(name) => Err(json_rpc_error_response(
+            StatusCode::FORBIDDEN,
+            rpc_id,
+            -32001,
+            &format!("MCP tool '{name}' on server '{server_id}' is not permitted by swarm policy"),
+        )),
+        None => Err(json_rpc_error_response(
+            StatusCode::BAD_REQUEST,
+            rpc_id,
+            -32602,
+            "tools/call request is missing params.name",
+        )),
+    }
+}
+
+enum AuthStyle {
+    Bearer,
+    XApiKey,
+}
+
+fn verify_ephemeral_auth(req: &Request<Incoming>, expected: &SecretString) -> Option<AuthStyle> {
+    let expected_bytes = expected.expose().as_bytes();
+
+    if let Some(val) = req.headers().get("x-api-key").and_then(|v| v.to_str().ok()) {
+        if bool::from(val.as_bytes().ct_eq(expected_bytes)) {
+            return Some(AuthStyle::XApiKey);
+        }
+        return None;
+    }
+
+    if let Some(val) = req.headers().get(AUTHORIZATION).and_then(|v| v.to_str().ok())
+        && let Some(token) = val.strip_prefix("Bearer ")
+            && bool::from(token.as_bytes().ct_eq(expected_bytes)) {
+                return Some(AuthStyle::Bearer);
+            }
+
+    None
+}
+
+fn join_upstream_url(base: &Url, uri: &hyper::Uri) -> Result<Url, String> {
+    let mut target = base.clone();
+    let base_path = base.path().trim_end_matches('/');
+    let req_path = uri.path();
+    let combined = if req_path.starts_with('/') {
+        format!("{base_path}{req_path}")
+    } else {
+        format!("{base_path}/{req_path}")
+    };
+    target.set_path(&combined);
+    target.set_query(uri.query());
+    Ok(target)
+}
+
+fn resolve_model_api_key(
+    model: &ModelId,
+    source: &ApiKeySource,
+    secrets: &HostSecrets,
+) -> Result<Option<SecretString>, SandboxError> {
+    match source {
+        ApiKeySource::None => Ok(None),
+        ApiKeySource::HostLocal => secrets
+            .model_api_keys
+            .get(model)
+            .cloned()
+            .map(Some)
+            .ok_or_else(|| SandboxError::MissingHostApiKey(model.0.clone())),
+        ApiKeySource::AdminSecretRef { key_ref } => std::env::var(&key_ref.0)
+            .map(|v| Some(SecretString::new(v)))
+            .map_err(|_| SandboxError::MissingAdminSecret(key_ref.0.clone())),
+    }
+}
+
+fn resolve_mcp_token(
+    server_id: &McpServerId,
+    source: &ApiKeySource,
+    secrets: &HostSecrets,
+) -> Result<Option<SecretString>, SandboxError> {
+    match source {
+        ApiKeySource::None => Ok(None),
+        ApiKeySource::HostLocal => secrets
+            .mcp_auth_tokens
+            .get(server_id)
+            .cloned()
+            .map(Some)
+            .ok_or_else(|| SandboxError::MissingHostMcpToken(server_id.0.clone())),
+        ApiKeySource::AdminSecretRef { key_ref } => std::env::var(&key_ref.0)
+            .map(|v| Some(SecretString::new(v)))
+            .map_err(|_| SandboxError::MissingAdminSecret(key_ref.0.clone())),
+    }
+}
+
+fn is_loopback_url(url: &Url) -> bool {
+    match url.host() {
+        Some(Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(Host::Domain(d)) => d.eq_ignore_ascii_case("localhost"),
+        _ => false,
+    }
+}
+
+fn generate_random_token() -> SecretString {
+    let mut bytes = [0u8; 32];
+    rand::rng().fill_bytes(&mut bytes);
+    let mut hex = String::with_capacity(64);
+    for b in bytes {
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    SecretString::new(hex)
+}
+
+fn text_response(status: StatusCode, msg: &str) -> Response<BoxBody> {
+    let body = Full::new(Bytes::from(msg.to_string()))
+        .map_err(|never: Infallible| match never {})
+        .boxed();
+    Response::builder()
+        .status(status)
+        .body(body)
+        .expect("static error response")
+}
+
+fn json_rpc_error_response(
+    status: StatusCode,
+    id: Value,
+    code: i64,
+    message: &str,
+) -> Response<BoxBody> {
+    let payload = json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": {
+            "code": code,
+            "message": message,
+        }
+    })
+    .to_string();
+    let body = Full::new(Bytes::from(payload))
+        .map_err(|never: Infallible| match never {})
+        .boxed();
+    Response::builder()
+        .status(status)
+        .header(CONTENT_TYPE, "application/json")
+        .body(body)
+        .expect("static json-rpc error response")
+}
