@@ -1,0 +1,785 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::net::{Ipv4Addr, SocketAddrV4};
+use std::path::{Path, PathBuf};
+
+use serde_json::{Value, json};
+
+use swarm_core::config::effective::{ApiKeySource, ResolvedMcpServer, ResolvedMcpTransport};
+use swarm_core::config::primitives::{
+    AgentRole, ExtraMount, FsAccessMode, HarnessKind, McpAccessTier, McpAuthScheme, McpServerId,
+    ModelId, SecretString, ToolCategory,
+};
+use swarm_harnesses::{
+    FinalHarnessResult, HarnessError, HarnessEvent, HarnessRunRequest, OutputAccumulator,
+    ToolClassification, adapter_for, classify_tool_name, requires_runtime_audit,
+};
+use swarm_sandbox::{SANDBOX_HOME_PATH, SandboxProxyBinding};
+
+fn sample_proxy() -> SandboxProxyBinding {
+    SandboxProxyBinding {
+        loopback_addr: SocketAddrV4::new(Ipv4Addr::LOCALHOST, 18443),
+        mcp_endpoints: BTreeMap::from([(
+            McpServerId("docs-ro".into()),
+            SocketAddrV4::new(Ipv4Addr::LOCALHOST, 18444),
+        )]),
+        bearer_token: SecretString::new("ephemeral-test-token"),
+        ca_cert_pem: "-----BEGIN CERTIFICATE-----\nTEST\n-----END CERTIFICATE-----\n".into(),
+    }
+}
+
+fn sample_mcp_servers() -> Vec<ResolvedMcpServer> {
+    vec![
+        ResolvedMcpServer {
+            id: McpServerId("docs-ro".into()),
+            access_tier: McpAccessTier::ReadOnly,
+            allowed_tools: Some(BTreeSet::from(["search_docs".into()])),
+            transport: ResolvedMcpTransport::Http {
+                url: "https://mcp.corp.internal/docs".into(),
+                require_mtls: true,
+                identity: None,
+                auth_scheme: McpAuthScheme::Bearer,
+                api_key_source: ApiKeySource::None,
+            },
+        },
+        ResolvedMcpServer {
+            id: McpServerId("local-sqlite".into()),
+            access_tier: McpAccessTier::ReadOnly,
+            allowed_tools: None,
+            transport: ResolvedMcpTransport::Stdio {
+                bin: PathBuf::from("/opt/mcp/sqlite-mcp"),
+                args: vec!["--readonly".into()],
+            },
+        },
+    ]
+}
+
+fn sample_mounts() -> Vec<ExtraMount> {
+    vec![ExtraMount {
+        path: PathBuf::from("/mnt/nfs/reference"),
+        access: FsAccessMode::ReadOnly,
+    }]
+}
+
+// ---------------------------------------------------------------------------
+// 1. prepare() & MCP JSON/TOML Config Generation
+// ---------------------------------------------------------------------------
+
+#[test]
+fn claude_prepare_stages_strict_mcp_config_and_enforces_fs_modes() {
+    let adapter = adapter_for(HarnessKind::Claude);
+    let model = ModelId("claude-opus".into());
+    let proxy = sample_proxy();
+    let mcps = sample_mcp_servers();
+    let mounts = sample_mounts();
+    let schema = json!({ "type": "object", "required": ["decision"] });
+    let extra_path = vec![PathBuf::from("/opt/nvm/node22/bin")];
+
+    // ReadOnly run with MCP + schema + extra mount + extra PATH
+    let ro = adapter
+        .prepare(&HarnessRunRequest {
+            role: AgentRole::Planner,
+            model: &model,
+            fs_access: FsAccessMode::ReadOnly,
+            output_schema: Some(&schema),
+            planner_capabilities: None,
+            additional_mounts: &mounts,
+            mcp_servers: &mcps,
+            proxy: &proxy,
+            system_prompt: Some("You are the Swarm Planner."),
+            prompt: "Inspect the repo.",
+            extra_path_dirs: &extra_path,
+            sandbox_home: Path::new(SANDBOX_HOME_PATH),
+        })
+        .unwrap();
+
+    assert!(ro.args.contains(&"--strict-mcp-config".to_string()));
+    assert!(ro.args.contains(&"--no-session-persistence".to_string()));
+    assert!(
+        ro.args
+            .windows(2)
+            .any(|w| w == ["--permission-mode", "dontAsk"])
+    );
+    assert!(ro.args.windows(2).any(|w| w
+        == [
+            "--disallowedTools",
+            "Bash,Edit,Write,NotebookEdit,WebFetch,WebSearch,Task"
+        ]));
+    assert!(
+        ro.args
+            .windows(2)
+            .any(|w| w == ["--add-dir", "/mnt/nfs/reference"])
+    );
+    assert!(
+        ro.args
+            .windows(2)
+            .any(|w| w == ["--append-system-prompt", "You are the Swarm Planner."])
+    );
+    assert!(ro.args.iter().any(|a| a == "--json-schema"));
+
+    assert_eq!(
+        ro.env.get("ANTHROPIC_BASE_URL").map(String::as_str),
+        Some("https://127.0.0.1:18443")
+    );
+    assert_eq!(
+        ro.env.get("ANTHROPIC_API_KEY").map(String::as_str),
+        Some("ephemeral-test-token")
+    );
+    assert_eq!(
+        ro.env
+            .get("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC")
+            .map(String::as_str),
+        Some("1")
+    );
+    assert_eq!(
+        ro.env.get("PATH").map(String::as_str),
+        Some("/opt/nvm/node22/bin:/usr/local/bin:/usr/bin:/bin")
+    );
+
+    // Verify staged .swarm/mcp.json points HTTP server to loopback proxy (never corp URL)
+    let mcp_raw = ro
+        .staged_home_files
+        .get(Path::new(".swarm/mcp.json"))
+        .expect("Claude must stage .swarm/mcp.json");
+    let mcp_json: Value = serde_json::from_str(mcp_raw).unwrap();
+    assert_eq!(
+        mcp_json["mcpServers"]["docs-ro"]["url"],
+        "https://127.0.0.1:18444"
+    );
+    assert_eq!(
+        mcp_json["mcpServers"]["docs-ro"]["headers"]["Authorization"],
+        "Bearer ephemeral-test-token"
+    );
+    assert_eq!(mcp_json["mcpServers"]["local-sqlite"]["type"], "stdio");
+    assert_eq!(
+        mcp_json["mcpServers"]["local-sqlite"]["command"],
+        "/opt/mcp/sqlite-mcp"
+    );
+    assert_eq!(
+        mcp_json["mcpServers"]["local-sqlite"]["args"],
+        json!(["--readonly"])
+    );
+
+    // ReadWrite run with empty MCP list still writes strict empty mcp.json
+    let rw = adapter
+        .prepare(&HarnessRunRequest {
+            role: AgentRole::Worker,
+            model: &model,
+            fs_access: FsAccessMode::ReadWrite,
+            output_schema: None,
+            planner_capabilities: None,
+            additional_mounts: &[],
+            mcp_servers: &[],
+            proxy: &proxy,
+            system_prompt: None,
+            prompt: "Fix tests.",
+            extra_path_dirs: &[],
+            sandbox_home: Path::new(SANDBOX_HOME_PATH),
+        })
+        .unwrap();
+
+    assert!(
+        rw.args
+            .windows(2)
+            .any(|w| w == ["--permission-mode", "bypassPermissions"])
+    );
+    assert!(!rw.args.iter().any(|a| a == "--disallowedTools"));
+    let empty_mcp: Value = serde_json::from_str(
+        rw.staged_home_files
+            .get(Path::new(".swarm/mcp.json"))
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(empty_mcp, json!({ "mcpServers": {} }));
+}
+
+#[test]
+fn codex_prepare_stages_config_toml_approval_policy_and_output_schema() {
+    let adapter = adapter_for(HarnessKind::Codex);
+    let model = ModelId("gpt-5-codex".into());
+    let proxy = sample_proxy();
+    let mcps = sample_mcp_servers();
+    let mounts = sample_mounts();
+    let schema = json!({ "type": "object", "properties": { "verdict": { "type": "string" } } });
+
+    let prepared = adapter
+        .prepare(&HarnessRunRequest {
+            role: AgentRole::Worker,
+            model: &model,
+            fs_access: FsAccessMode::ReadWrite,
+            output_schema: Some(&schema),
+            planner_capabilities: None,
+            additional_mounts: &mounts,
+            mcp_servers: &mcps,
+            proxy: &proxy,
+            system_prompt: Some("Follow policy."),
+            prompt: "Patch parser.",
+            extra_path_dirs: &[],
+            sandbox_home: Path::new(SANDBOX_HOME_PATH),
+        })
+        .unwrap();
+
+    assert_eq!(prepared.args[0], "exec");
+    assert!(prepared.args.contains(&"--json".to_string()));
+    assert!(
+        prepared
+            .args
+            .windows(2)
+            .any(|w| w == ["--sandbox", "workspace-write"])
+    );
+    assert!(
+        prepared
+            .args
+            .windows(2)
+            .any(|w| w == ["--add-dir", "/mnt/nfs/reference"])
+    );
+    assert!(
+        prepared
+            .args
+            .windows(2)
+            .any(|w| w == ["--output-schema", "/home/swarm/.swarm/output-schema.json"])
+    );
+    assert_eq!(
+        prepared.args.last().map(String::as_str),
+        Some("Follow policy.\n\nPatch parser.")
+    );
+
+    assert_eq!(
+        prepared.env.get("CODEX_HOME").map(String::as_str),
+        Some("/home/swarm/.codex")
+    );
+    assert_eq!(
+        prepared.env.get("SWARM_OPENAI_API_KEY").map(String::as_str),
+        Some("ephemeral-test-token")
+    );
+    assert_eq!(
+        prepared.env.get("SWARM_MCP_TOKEN").map(String::as_str),
+        Some("ephemeral-test-token")
+    );
+
+    // Verify staged TOML parses cleanly and keeps the raw token out of config.toml
+    let raw_toml = prepared
+        .staged_home_files
+        .get(Path::new(".codex/config.toml"))
+        .expect("Codex must stage .codex/config.toml");
+    assert!(
+        !raw_toml.contains("ephemeral-test-token"),
+        "Codex config.toml should reference env var rather than embedding raw token"
+    );
+
+    let cfg: toml::Value = toml::from_str(raw_toml).unwrap();
+    assert_eq!(cfg["model"].as_str(), Some("gpt-5-codex"));
+    assert_eq!(cfg["model_provider"].as_str(), Some("swarm"));
+    assert_eq!(cfg["approval_policy"].as_str(), Some("never"));
+    assert_eq!(
+        cfg["model_providers"]["swarm"]["base_url"].as_str(),
+        Some("https://127.0.0.1:18443")
+    );
+    assert_eq!(
+        cfg["model_providers"]["swarm"]["wire_api"].as_str(),
+        Some("responses")
+    );
+    assert_eq!(
+        cfg["mcp_servers"]["docs-ro"]["url"].as_str(),
+        Some("https://127.0.0.1:18444")
+    );
+    assert_eq!(
+        cfg["mcp_servers"]["docs-ro"]["bearer_token_env_var"].as_str(),
+        Some("SWARM_MCP_TOKEN")
+    );
+    assert_eq!(
+        cfg["mcp_servers"]["local-sqlite"]["command"].as_str(),
+        Some("/opt/mcp/sqlite-mcp")
+    );
+
+    // Output schema staged to .swarm/output-schema.json
+    let staged_schema: Value = serde_json::from_str(
+        prepared
+            .staged_home_files
+            .get(Path::new(".swarm/output-schema.json"))
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(staged_schema, schema);
+}
+
+#[test]
+fn pi_prepare_stages_models_json_optional_mcp_and_readonly_tools() {
+    let adapter = adapter_for(HarnessKind::Pi);
+    let model = ModelId("qwen-3.8-27b".into());
+    let proxy = sample_proxy();
+    let mcps = sample_mcp_servers();
+    let schema = json!({ "type": "object" });
+
+    // ReadOnly with MCP + schema
+    let ro = adapter
+        .prepare(&HarnessRunRequest {
+            role: AgentRole::Auditor,
+            model: &model,
+            fs_access: FsAccessMode::ReadOnly,
+            output_schema: Some(&schema),
+            planner_capabilities: None,
+            additional_mounts: &[],
+            mcp_servers: &mcps,
+            proxy: &proxy,
+            system_prompt: Some("Audit strictly."),
+            prompt: "Review command.",
+            extra_path_dirs: &[],
+            sandbox_home: Path::new(SANDBOX_HOME_PATH),
+        })
+        .unwrap();
+
+    assert!(ro.args.windows(2).any(|w| w == ["--mode", "json"]));
+    assert!(ro.args.contains(&"--no-session".to_string()));
+    assert!(
+        ro.args
+            .windows(2)
+            .any(|w| w == ["--tools", "read,grep,find,ls"])
+    );
+    assert!(
+        ro.args
+            .windows(2)
+            .any(|w| w == ["--append-system-prompt", "Audit strictly."])
+    );
+
+    // Pi appends schema instructions to the -p prompt
+    let prompt_arg = ro
+        .args
+        .windows(2)
+        .find_map(|w| (w[0] == "-p").then(|| w[1].as_str()))
+        .unwrap();
+    assert!(prompt_arg.contains("Review command."));
+    assert!(prompt_arg.contains("Respond ONLY with valid JSON"));
+
+    assert_eq!(
+        ro.env.get("PI_CODING_AGENT_DIR").map(String::as_str),
+        Some("/home/swarm/.pi/agent")
+    );
+    assert_eq!(
+        ro.env.get("SWARM_PI_API_KEY").map(String::as_str),
+        Some("ephemeral-test-token")
+    );
+
+    let models_json: Value = serde_json::from_str(
+        ro.staged_home_files
+            .get(Path::new(".pi/agent/models.json"))
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        models_json["providers"]["swarm"]["baseUrl"],
+        "https://127.0.0.1:18443"
+    );
+    assert_eq!(
+        models_json["providers"]["swarm"]["apiKey"],
+        "$SWARM_PI_API_KEY"
+    );
+    assert!(
+        ro.staged_home_files
+            .contains_key(Path::new(".pi/agent/mcp.json"))
+    );
+
+    // ReadWrite without MCP omits --tools restriction and omits mcp.json
+    let rw = adapter
+        .prepare(&HarnessRunRequest {
+            role: AgentRole::Worker,
+            model: &model,
+            fs_access: FsAccessMode::ReadWrite,
+            output_schema: None,
+            planner_capabilities: None,
+            additional_mounts: &[],
+            mcp_servers: &[],
+            proxy: &proxy,
+            system_prompt: None,
+            prompt: "Run build.",
+            extra_path_dirs: &[],
+            sandbox_home: Path::new(SANDBOX_HOME_PATH),
+        })
+        .unwrap();
+
+    assert!(!rw.args.iter().any(|a| a == "--tools"));
+    assert!(
+        !rw.staged_home_files
+            .contains_key(Path::new(".pi/agent/mcp.json"))
+    );
+}
+
+#[test]
+fn all_adapters_fail_closed_when_http_mcp_endpoint_is_missing_from_proxy() {
+    let model = ModelId("local-model".into());
+    let mcps = sample_mcp_servers(); // includes HTTP server "docs-ro"
+    let empty_proxy = SandboxProxyBinding {
+        loopback_addr: SocketAddrV4::new(Ipv4Addr::LOCALHOST, 18443),
+        mcp_endpoints: BTreeMap::new(), // missing "docs-ro"!
+        bearer_token: SecretString::new("tok"),
+        ca_cert_pem: String::new(),
+    };
+
+    for kind in [HarnessKind::Claude, HarnessKind::Codex, HarnessKind::Pi] {
+        let err = adapter_for(kind)
+            .prepare(&HarnessRunRequest {
+                role: AgentRole::Worker,
+                model: &model,
+                fs_access: FsAccessMode::ReadOnly,
+                output_schema: None,
+                planner_capabilities: None,
+                additional_mounts: &[],
+                mcp_servers: &mcps,
+                proxy: &empty_proxy,
+                system_prompt: None,
+                prompt: "hi",
+                extra_path_dirs: &[],
+                sandbox_home: Path::new(SANDBOX_HOME_PATH),
+            })
+            .unwrap_err();
+
+        assert!(
+            matches!(err, HarnessError::MissingMcpProxyEndpoint(ref id) if id.0 == "docs-ro"),
+            "expected MissingMcpProxyEndpoint for {kind:?}, got {err:?}"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. JSONL Event Parsing & OutputAccumulator
+// ---------------------------------------------------------------------------
+
+#[test]
+fn claude_jsonl_parsing_and_output_accumulator() {
+    let adapter = adapter_for(HarnessKind::Claude);
+    let mut acc = OutputAccumulator::default();
+
+    // Non-JSON line returns empty Vec
+    assert!(adapter.parse_stdout_line("not json").is_empty());
+
+    // Thinking-only assistant frame maps to Ignored (not unparsed)
+    let thinking_line = json!({
+        "type": "assistant",
+        "message": { "content": [{ "type": "thinking", "thinking": "hmm" }] }
+    })
+    .to_string();
+    assert_eq!(
+        adapter.parse_stdout_line(&thinking_line),
+        vec![HarnessEvent::Ignored]
+    );
+
+    // Multi-block assistant frame emits both ToolCall and AssistantText
+    let multi_line = json!({
+        "type": "assistant",
+        "message": {
+            "content": [
+                {
+                    "type": "tool_use",
+                    "id": "toolu_1",
+                    "name": "Bash",
+                    "input": { "command": "cargo test" }
+                },
+                {
+                    "type": "text",
+                    "text": "Running tests now."
+                }
+            ]
+        }
+    })
+    .to_string();
+    let events = adapter.parse_stdout_line(&multi_line);
+    assert_eq!(events.len(), 2);
+    match &events[0] {
+        HarnessEvent::ToolCall(tc) => {
+            assert_eq!(tc.call_id.as_deref(), Some("toolu_1"));
+            assert_eq!(tc.raw_tool_name, "Bash");
+            assert_eq!(
+                tc.classification,
+                ToolClassification::Category(ToolCategory::ShellExec)
+            );
+            assert_eq!(tc.summary, "Bash: cargo test");
+        }
+        other => panic!("expected ToolCall, got {other:?}"),
+    }
+    for ev in &events {
+        acc.push(ev);
+    }
+
+    // Final result frame overrides AssistantText and carries structured_output
+    let result_line = json!({
+        "type": "result",
+        "result": "All tests passed.",
+        "structured_output": { "decision": { "action": "finish", "summary": "done" } },
+        "is_error": false
+    })
+    .to_string();
+    for ev in adapter.parse_stdout_line(&result_line) {
+        acc.push(&ev);
+    }
+
+    assert_eq!(
+        acc.finish(),
+        Some(FinalHarnessResult {
+            text: "All tests passed.".into(),
+            structured: Some(json!({ "decision": { "action": "finish", "summary": "done" } })),
+            is_error: false,
+        })
+    );
+}
+
+#[test]
+fn codex_jsonl_parsing_drops_preamble_and_classifies_delete_vs_write() {
+    let adapter = adapter_for(HarnessKind::Codex);
+    let mut acc = OutputAccumulator::default();
+
+    let lines = [
+        // Preamble message before tool execution
+        json!({
+            "type": "item.completed",
+            "item": { "type": "agent_message", "text": "Let me inspect and update files." }
+        }),
+        // Shell command
+        json!({
+            "type": "item.started",
+            "item": { "id": "c1", "type": "command_execution", "command": "ls -la" }
+        }),
+        // File write (update)
+        json!({
+            "type": "item.started",
+            "item": {
+                "id": "f1",
+                "type": "file_change",
+                "changes": [{ "path": "src/lib.rs", "kind": "update" }]
+            }
+        }),
+        // File delete
+        json!({
+            "type": "item.started",
+            "item": {
+                "id": "f2",
+                "type": "file_change",
+                "changes": [{ "path": "old.rs", "kind": "delete" }]
+            }
+        }),
+        // MCP tool call
+        json!({
+            "type": "item.started",
+            "item": { "id": "m1", "type": "mcp_tool_call", "server": "docs-ro", "tool": "search" }
+        }),
+        // Final structured JSON answer
+        json!({
+            "type": "item.completed",
+            "item": { "type": "agent_message", "text": "{\"verdict\":\"approved\"}" }
+        }),
+        json!({ "type": "turn.completed" }),
+    ];
+
+    let mut seen_classes = Vec::new();
+    let mut saw_turn_complete = false;
+    for line in lines {
+        for ev in adapter.parse_stdout_line(&line.to_string()) {
+            match &ev {
+                HarnessEvent::ToolCall(tc) => {
+                    seen_classes.push((tc.raw_tool_name.clone(), tc.classification))
+                }
+                HarnessEvent::TurnComplete => saw_turn_complete = true,
+                _ => {}
+            }
+            acc.push(&ev);
+        }
+    }
+
+    assert!(saw_turn_complete);
+    assert_eq!(
+        seen_classes,
+        vec![
+            (
+                "command_execution".into(),
+                ToolClassification::Category(ToolCategory::ShellExec)
+            ),
+            (
+                "file_change".into(),
+                ToolClassification::Category(ToolCategory::FileWrite)
+            ),
+            (
+                "file_change".into(),
+                ToolClassification::Category(ToolCategory::FileDelete)
+            ),
+            (
+                "mcp__docs-ro__search".into(),
+                ToolClassification::Category(ToolCategory::McpTool)
+            ),
+        ]
+    );
+
+    // OutputAccumulator promotes only the post-tool agent_message and parses its JSON
+    assert_eq!(
+        acc.finish(),
+        Some(FinalHarnessResult {
+            text: "{\"verdict\":\"approved\"}".into(),
+            structured: Some(json!({ "verdict": "approved" })),
+            is_error: false,
+        })
+    );
+
+    // Error event surfaces is_error = true
+    let mut err_acc = OutputAccumulator::default();
+    let fail_line = json!({
+        "type": "turn.failed",
+        "error": { "message": "context limit exceeded" }
+    })
+    .to_string();
+    for ev in adapter.parse_stdout_line(&fail_line) {
+        err_acc.push(&ev);
+    }
+    let err_res = err_acc.finish().unwrap();
+    assert!(err_res.is_error);
+    assert_eq!(err_res.text, "context limit exceeded");
+}
+
+#[test]
+fn pi_jsonl_parsing_separates_tool_use_preamble_from_final_output() {
+    let adapter = adapter_for(HarnessKind::Pi);
+    let mut acc = OutputAccumulator::default();
+
+    let lines = [
+        // Preamble assistant message with stopReason == "toolUse" -> AssistantText (not FinalOutput)
+        json!({
+            "type": "message_end",
+            "message": {
+                "role": "assistant",
+                "stopReason": "toolUse",
+                "content": [{ "type": "text", "text": "Checking directory..." }]
+            }
+        }),
+        // Read-only ls tool call
+        json!({
+            "type": "tool_execution_start",
+            "toolCallId": "tc_1",
+            "toolName": "ls",
+            "args": { "path": "." }
+        }),
+        // Terminal assistant message with stopReason == "stop" -> FinalOutput
+        json!({
+            "type": "message_end",
+            "message": {
+                "role": "assistant",
+                "stopReason": "stop",
+                "content": [
+                    { "type": "text", "text": "{\"verdict\":\"denied\",\"reason\":\"unsafe\"}" }
+                ]
+            }
+        }),
+        json!({ "type": "agent_end" }),
+    ];
+
+    let mut saw_final_event = false;
+    let mut saw_tool_call = false;
+    for line in lines {
+        for ev in adapter.parse_stdout_line(&line.to_string()) {
+            match &ev {
+                HarnessEvent::FinalOutput { .. } => saw_final_event = true,
+                HarnessEvent::ToolCall(tc) => {
+                    saw_tool_call = true;
+                    assert_eq!(tc.raw_tool_name, "ls");
+                    assert_eq!(tc.classification, ToolClassification::ReadOnlySafe);
+                }
+                _ => {}
+            }
+            acc.push(&ev);
+        }
+    }
+
+    assert!(saw_tool_call);
+    assert!(saw_final_event);
+    assert_eq!(
+        acc.finish(),
+        Some(FinalHarnessResult {
+            text: "{\"verdict\":\"denied\",\"reason\":\"unsafe\"}".into(),
+            structured: Some(json!({ "verdict": "denied", "reason": "unsafe" })),
+            is_error: false,
+        })
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 3. Fail-Closed ToolCategory Normalization
+// ---------------------------------------------------------------------------
+
+#[test]
+fn tool_classification_and_runtime_audit_fail_closed_on_unknown_tools() {
+    let empty_input = Value::Null;
+
+    // Known ReadOnlySafe tools
+    for tool in [
+        "Read",
+        "read_file",
+        "Grep",
+        "Glob",
+        "ls",
+        "find",
+        "list_dir",
+    ] {
+        assert_eq!(
+            classify_tool_name(tool, &empty_input),
+            ToolClassification::ReadOnlySafe,
+            "tool '{tool}' should be ReadOnlySafe"
+        );
+    }
+
+    // Known auditable categories
+    assert_eq!(
+        classify_tool_name("Bash", &empty_input),
+        ToolClassification::Category(ToolCategory::ShellExec)
+    );
+    assert_eq!(
+        classify_tool_name("Edit", &empty_input),
+        ToolClassification::Category(ToolCategory::FileWrite)
+    );
+    assert_eq!(
+        classify_tool_name("delete_file", &empty_input),
+        ToolClassification::Category(ToolCategory::FileDelete)
+    );
+    assert_eq!(
+        classify_tool_name("WebFetch", &empty_input),
+        ToolClassification::Category(ToolCategory::Network)
+    );
+    assert_eq!(
+        classify_tool_name("Task", &empty_input),
+        ToolClassification::Category(ToolCategory::Subagent)
+    );
+    for mcp_name in [
+        "mcp__jira__create_issue",
+        "mcp_tool_call",
+        "mcp_docs_search",
+    ] {
+        assert_eq!(
+            classify_tool_name(mcp_name, &empty_input),
+            ToolClassification::Category(ToolCategory::McpTool)
+        );
+    }
+
+    // Unknown tool fails closed -> always requires audit even if reviewed_tools is empty
+    let unknown = classify_tool_name("ExperimentalSuperTool", &empty_input);
+    assert_eq!(unknown, ToolClassification::UnknownFailClosed);
+    assert!(requires_runtime_audit(unknown, &BTreeSet::new()));
+
+    // ReadOnlySafe never requires audit even if all categories are reviewed
+    let all_reviewed = BTreeSet::from([
+        ToolCategory::ShellExec,
+        ToolCategory::FileWrite,
+        ToolCategory::FileDelete,
+        ToolCategory::Network,
+        ToolCategory::Subagent,
+        ToolCategory::McpTool,
+    ]);
+    assert!(!requires_runtime_audit(
+        ToolClassification::ReadOnlySafe,
+        &all_reviewed
+    ));
+
+    // Category respects reviewed_tools membership
+    let shell_only = BTreeSet::from([ToolCategory::ShellExec]);
+    assert!(requires_runtime_audit(
+        ToolClassification::Category(ToolCategory::ShellExec),
+        &shell_only
+    ));
+    assert!(!requires_runtime_audit(
+        ToolClassification::Category(ToolCategory::FileWrite),
+        &shell_only
+    ));
+}
