@@ -425,8 +425,10 @@ fn cmd_builder_emits_multi_port_pasta_uid_bwrap_mounts_and_clean_env() {
 
     // Multi-port pasta -4 splice (both LLM 18443 and MCP 18444, no --config-net)
     assert!(!args.contains(&"--config-net".to_string()));
-    assert!(args.windows(2).any(|w| w == ["-T", "18443"]));
-    assert!(args.windows(2).any(|w| w == ["-T", "18444"]));
+    assert!(
+        args.windows(2).any(|w| w == ["-T", "18443,18444"]),
+        "expected -T 18443,18444 in args: {args:?}"
+    );
 
     // bwrap UID/GID mapping + RO project + RO extra mount + RO standalone stdio MCP binary
     assert!(args.windows(2).any(|w| w == ["--uid", "1001"]));

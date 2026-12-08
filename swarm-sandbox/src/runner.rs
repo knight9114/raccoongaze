@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::{collections::BTreeMap, path::PathBuf};
 
 use tokio::process::{Child, ChildStderr, ChildStdout};
 
@@ -44,6 +44,15 @@ impl Drop for RunningSandbox {
     }
 }
 
+/// Decouples `swarm-sandbox` from `swarm-harnesses`: `swarm-agent` maps
+/// `PreparedHarnessRun` directly into this struct inside the closure.
+#[derive(Debug, Clone, Default)]
+pub struct HarnessPlan {
+    pub args: Vec<String>,
+    pub env: BTreeMap<String, String>,
+    pub staged_home_files: BTreeMap<PathBuf, String>,
+}
+
 #[cfg(target_os = "linux")]
 pub async fn spawn_sandbox<F>(
     run_id: &str,
@@ -77,6 +86,8 @@ where
     tokio::fs::set_permissions(&run_dir, std::fs::Permissions::from_mode(0o700)).await?;
     tokio::fs::write(&ca_pem_file, binding.ca_cert_pem.as_bytes()).await?;
     tokio::fs::set_permissions(&ca_pem_file, std::fs::Permissions::from_mode(0o400)).await?;
+
+    write_staged_home_files(&home_dir, &plan.staged_home_files).await?;
 
     let scratch = RunScratchPaths {
         tmp_dir,
@@ -144,4 +155,33 @@ where
         _proxy: proxy_handle,
         run_dir,
     })
+}
+
+#[cfg(target_os = "linux")]
+async fn write_staged_home_files(
+    home_dir: &Path,
+    files: &BTreeMap<PathBuf, String>,
+) -> Result<(), SandboxError> {
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::Component;
+
+    for (rel_path, content) in files {
+        if rel_path.is_absolute()
+            || rel_path
+                .components()
+                .any(|c| matches!(c, Component::ParentDir | Component::RootDir))
+        {
+            return Err(SandboxError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("unsafe staged file path: {}", rel_path.display()),
+            )));
+        }
+        let dest = home_dir.join(rel_path);
+        if let Some(parent) = dest.parent() {
+            tokio::fs::create_dir_all(parent).await?;
+        }
+        tokio::fs::write(&dest, content.as_bytes()).await?;
+        tokio::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o600)).await?;
+    }
+    Ok(())
 }

@@ -63,10 +63,15 @@ pub fn build_sandbox_command(spec: &SandboxLaunchSpec<'_>) -> BuiltSandboxComman
         OsString::from("-U"),
         OsString::from("none"),
     ]);
-    for port in spec.proxy.all_ports() {
-        args.push(OsString::from("-T"));
-        args.push(OsString::from(port.to_string()));
-    }
+    let ports = spec
+        .proxy
+        .all_ports()
+        .into_iter()
+        .map(|p| p.to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+    args.push(OsString::from("-T"));
+    args.push(OsString::from(ports));
     args.extend([
         OsString::from("--no-map-gw"),
         OsString::from("--no-udp"),

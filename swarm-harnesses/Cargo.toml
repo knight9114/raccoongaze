@@ -1,0 +1,16 @@
+[package]
+name = "swarm-harnesses"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+swarm-core = { path = "../swarm-core" }
+swarm-sandbox = { path = "../swarm-sandbox" }
+
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+toml = "0.8"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "process", "io-util", "fs"] }
