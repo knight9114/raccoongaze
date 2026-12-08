@@ -1,5 +1,5 @@
-use thiserror::Error;
 use swarm_core::config::primitives::McpServerId;
+use thiserror::Error;
 
 #[derive(Debug, Error)]
 pub enum HarnessError {

@@ -132,16 +132,17 @@ impl HarnessAdapter for PiAdapter {
             Some("message_end") => {
                 let msg = val.get("message").unwrap_or(&Value::Null);
                 if msg.get("role").and_then(Value::as_str) == Some("assistant")
-                    && let Some(text) = extract_pi_assistant_text(msg) {
-                        if msg.get("stopReason").and_then(Value::as_str) == Some("toolUse") {
-                            return vec![HarnessEvent::AssistantText(text)];
-                        }
-                        return vec![HarnessEvent::FinalOutput {
-                            structured: serde_json::from_str::<Value>(&text).ok(),
-                            text,
-                            is_error: false,
-                        }];
+                    && let Some(text) = extract_pi_assistant_text(msg)
+                {
+                    if msg.get("stopReason").and_then(Value::as_str) == Some("toolUse") {
+                        return vec![HarnessEvent::AssistantText(text)];
                     }
+                    return vec![HarnessEvent::FinalOutput {
+                        structured: serde_json::from_str::<Value>(&text).ok(),
+                        text,
+                        is_error: false,
+                    }];
+                }
                 vec![HarnessEvent::Ignored]
             }
             Some("agent_end") => vec![HarnessEvent::TurnComplete],

@@ -59,7 +59,10 @@ pub fn classify_tool_name(raw_name: &str, input: &Value) -> ToolClassification {
     }
 
     // 6. Subagent spawning
-    if matches!(lower.as_str(), "task" | "agent" | "subagent" | "dispatch_agent") {
+    if matches!(
+        lower.as_str(),
+        "task" | "agent" | "subagent" | "dispatch_agent"
+    ) {
         return ToolClassification::Category(ToolCategory::Subagent);
     }
 

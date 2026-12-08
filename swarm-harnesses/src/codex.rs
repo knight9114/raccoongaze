@@ -162,9 +162,10 @@ impl HarnessAdapter for CodexAdapter {
                     return vec![HarnessEvent::Ignored];
                 };
                 if item.get("type").and_then(Value::as_str) == Some("agent_message")
-                    && let Some(text) = item.get("text").and_then(Value::as_str) {
-                        return vec![HarnessEvent::AssistantText(text.to_string())];
-                    }
+                    && let Some(text) = item.get("text").and_then(Value::as_str)
+                {
+                    return vec![HarnessEvent::AssistantText(text.to_string())];
+                }
                 vec![HarnessEvent::Ignored]
             }
             Some("turn.completed") => vec![HarnessEvent::TurnComplete],

@@ -1,4 +1,4 @@
-use serde_json::{json, Map};
+use serde_json::{Map, json};
 
 use swarm_core::config::effective::{ResolvedMcpServer, ResolvedMcpTransport};
 use swarm_sandbox::SandboxProxyBinding;
