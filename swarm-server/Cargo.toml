@@ -1,0 +1,26 @@
+[package]
+name = "swarm-server"
+version.workspace = true
+edition.workspace = true
+
+[features]
+default = ["topcoat-ui"]
+topcoat-ui = ["dep:topcoat"]
+
+[dependencies]
+swarm-core = { path = "../swarm-core" }
+swarm-store = { path = "../swarm-store" }
+
+async-stream = "0.3"
+axum = { version = "0.8", features = ["json", "macros"] }
+futures-util = "0.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+topcoat = { version = "0.9", optional = true }
+tower-http = { version = "0.6", features = ["trace"] }
+tracing = "0.1"
+
+[dev-dependencies]
+reqwest = { version = "0.13", default-features = false, features = ["json", "stream"] }

@@ -1,0 +1,283 @@
+use axum::extract::{Path, Query, State};
+use axum::http::StatusCode;
+use axum::routing::{get, post, put};
+use axum::{Json, Router};
+use serde::{Deserialize, Serialize};
+
+use swarm_core::config::host::HostProfile;
+use swarm_core::config::jobs::{ProblemSpec, TaskSpec};
+use swarm_core::config::policy::AdminPolicy;
+use swarm_core::config::primitives::HostProfileHash;
+use swarm_core::protocol::{MessageId, NodeId, PlannerOutput, ProblemId, TaskId};
+use swarm_core::state::{ProblemAggregate, ProblemEvent};
+use swarm_store::store::{AuditEventResult, ClaimedPlannerTurn, PlannerTurnResult};
+use swarm_store::{NewAuditEvent, NodeSummary, ProblemDetailView, ProblemSummary, SwarmStore, WorkerClaimOutcome, WorkerCompletion};
+
+use crate::errors::ApiError;
+use crate::sse::node_events_sse;
+use crate::state::AppState;
+
+pub fn api_router<S: SwarmStore + Clone + 'static>() -> Router<AppState<S>> {
+    Router::new()
+        .route("/health", get(|| async { StatusCode::OK }))
+        .route("/policy/latest", get(get_latest_policy::<S>))
+        .route("/policy", post(publish_policy::<S>))
+        .route("/nodes", get(list_nodes::<S>))
+        .route("/nodes/{node_id}", put(register_node::<S>))
+        .route("/nodes/{node_id}/events", get(node_events_sse::<S>))
+        .route("/problems", get(list_problems::<S>).post(create_problem::<S>))
+        .route("/problems/{problem_id}", get(get_problem_view::<S>))
+        .route("/problems/{problem_id}/messages", post(submit_message::<S>))
+        .route("/problems/{problem_id}/cancel", post(cancel_problem::<S>))
+        .route(
+            "/problems/{problem_id}/planner/claim",
+            post(claim_planner_turn::<S>),
+        )
+        .route(
+            "/problems/{problem_id}/planner/turns/{turn}/complete",
+            post(complete_planner_turn::<S>),
+        )
+        .route(
+            "/problems/{problem_id}/planner/turns/{turn}/fail",
+            post(fail_planner_turn::<S>),
+        )
+        .route(
+            "/problems/{problem_id}/tasks/{task_id}/spec",
+            get(get_task_spec::<S>),
+        )
+        .route(
+            "/problems/{problem_id}/tasks/{task_id}/claim",
+            post(claim_worker_task::<S>),
+        )
+        .route(
+            "/problems/{problem_id}/tasks/{task_id}/complete",
+            post(complete_worker_task::<S>),
+        )
+        .route(
+            "/problems/{problem_id}/tasks/{task_id}/audit",
+            post(record_audit_event::<S>),
+        )
+}
+
+#[derive(Deserialize)]
+pub struct ListProblemsQuery {
+    pub limit: Option<i64>,
+}
+
+async fn list_nodes<S: SwarmStore>(
+    State(state): State<AppState<S>>,
+) -> Result<Json<Vec<NodeSummary>>, ApiError> {
+    Ok(Json(state.store.list_nodes().await?))
+}
+
+async fn list_problems<S: SwarmStore>(
+    State(state): State<AppState<S>>,
+    Query(query): Query<ListProblemsQuery>,
+) -> Result<Json<Vec<ProblemSummary>>, ApiError> {
+    let limit = query.limit.unwrap_or(50);
+    Ok(Json(state.store.list_problems(limit).await?))
+}
+
+async fn get_problem_view<S: SwarmStore>(
+    State(state): State<AppState<S>>,
+    Path(problem_id): Path<ProblemId>,
+) -> Result<Json<ProblemDetailView>, ApiError> {
+    Ok(Json(state.store.get_problem_view(&problem_id).await?))
+}
+
+async fn get_task_spec<S: SwarmStore>(
+    State(state): State<AppState<S>>,
+    Path((_problem_id, task_id)): Path<(ProblemId, TaskId)>,
+) -> Result<Json<TaskSpec>, ApiError> {
+    Ok(Json(state.store.get_task_spec(&task_id).await?))
+}
+
+#[derive(Deserialize)]
+pub struct PublishPolicyRequest {
+    pub policy: AdminPolicy,
+    pub created_by: String,
+}
+
+#[derive(Serialize)]
+pub struct RegisterNodeResponse {
+    pub node_id: NodeId,
+    pub profile_hash: HostProfileHash,
+}
+
+#[derive(Deserialize)]
+pub struct CreateProblemRequest {
+    pub target_node_id: NodeId,
+    pub created_by: String,
+    pub spec: ProblemSpec,
+}
+
+#[derive(Deserialize)]
+pub struct SubmitMessageRequest {
+    pub body: String,
+    pub expected_revision: Option<u64>,
+}
+
+#[derive(Serialize)]
+pub struct SubmitMessageResponse {
+    pub message_id: MessageId,
+    pub aggregate: ProblemAggregate,
+}
+
+#[derive(Deserialize)]
+pub struct CancelProblemRequest {
+    pub expected_revision: Option<u64>,
+}
+
+#[derive(Deserialize)]
+pub struct FailPlannerTurnRequest {
+    pub error: String,
+}
+
+async fn get_latest_policy<S: SwarmStore>(
+    State(state): State<AppState<S>>,
+) -> Result<Json<AdminPolicy>, ApiError> {
+    Ok(Json(state.store.latest_policy().await?))
+}
+
+async fn publish_policy<S: SwarmStore>(
+    State(state): State<AppState<S>>,
+    Json(req): Json<PublishPolicyRequest>,
+) -> Result<(StatusCode, Json<AdminPolicy>), ApiError> {
+    let (policy, envelope) = state
+        .store
+        .publish_policy(req.policy, &req.created_by)
+        .await?;
+    state.hub.publish(envelope);
+    Ok((StatusCode::CREATED, Json(policy)))
+}
+
+async fn register_node<S: SwarmStore>(
+    State(state): State<AppState<S>>,
+    Path(node_id): Path<NodeId>,
+    Json(profile): Json<HostProfile>,
+) -> Result<Json<RegisterNodeResponse>, ApiError> {
+    let profile_hash = state.store.register_node(&node_id, &profile).await?;
+    Ok(Json(RegisterNodeResponse {
+        node_id,
+        profile_hash,
+    }))
+}
+
+async fn create_problem<S: SwarmStore>(
+    State(state): State<AppState<S>>,
+    Json(req): Json<CreateProblemRequest>,
+) -> Result<(StatusCode, Json<ProblemAggregate>), ApiError> {
+    let (agg, outbox) = state
+        .store
+        .create_problem(&req.target_node_id, &req.created_by, req.spec)
+        .await?;
+    state.hub.publish_all(outbox);
+    Ok((StatusCode::CREATED, Json(agg)))
+}
+
+async fn submit_message<S: SwarmStore>(
+    State(state): State<AppState<S>>,
+    Path(problem_id): Path<ProblemId>,
+    Json(req): Json<SubmitMessageRequest>,
+) -> Result<Json<SubmitMessageResponse>, ApiError> {
+    let (message_id, aggregate, outbox) = state
+        .store
+        .submit_user_message(&problem_id, req.body, req.expected_revision)
+        .await?;
+    state.hub.publish_all(outbox);
+    Ok(Json(SubmitMessageResponse {
+        message_id,
+        aggregate,
+    }))
+}
+
+async fn cancel_problem<S: SwarmStore>(
+    State(state): State<AppState<S>>,
+    Path(problem_id): Path<ProblemId>,
+    Json(req): Json<CancelProblemRequest>,
+) -> Result<Json<ProblemAggregate>, ApiError> {
+    let (agg, outbox) = state
+        .store
+        .apply_problem_event(
+            &problem_id,
+            req.expected_revision,
+            ProblemEvent::UserCancelledProblem,
+        )
+        .await?;
+    state.hub.publish_all(outbox);
+    Ok(Json(agg))
+}
+
+async fn claim_planner_turn<S: SwarmStore>(
+    State(state): State<AppState<S>>,
+    Path(problem_id): Path<ProblemId>,
+) -> Result<Json<ClaimedPlannerTurn>, ApiError> {
+    Ok(Json(state.store.claim_planner_turn(&problem_id).await?))
+}
+
+async fn complete_planner_turn<S: SwarmStore>(
+    State(state): State<AppState<S>>,
+    Path((problem_id, turn)): Path<(ProblemId, u64)>,
+    Json(output): Json<PlannerOutput>,
+) -> Result<Json<PlannerTurnResult>, ApiError> {
+    let res = state
+        .store
+        .complete_planner_turn(&problem_id, turn, output)
+        .await?;
+    state.hub.publish_all(res.outbox.clone());
+    Ok(Json(res))
+}
+
+async fn fail_planner_turn<S: SwarmStore>(
+    State(state): State<AppState<S>>,
+    Path((problem_id, _turn)): Path<(ProblemId, u64)>,
+    Json(req): Json<FailPlannerTurnRequest>,
+) -> Result<Json<ProblemAggregate>, ApiError> {
+    let (agg, outbox) = state
+        .store
+        .apply_problem_event(
+            &problem_id,
+            None,
+            ProblemEvent::PlannerTurnFailed { error: req.error },
+        )
+        .await?;
+    state.hub.publish_all(outbox);
+    Ok(Json(agg))
+}
+
+async fn claim_worker_task<S: SwarmStore>(
+    State(state): State<AppState<S>>,
+    Path((problem_id, task_id)): Path<(ProblemId, TaskId)>,
+) -> Result<Json<WorkerClaimOutcome>, ApiError> {
+    let outcome = state.store.claim_worker_task(&problem_id, &task_id).await?;
+    match &outcome {
+        WorkerClaimOutcome::Claimed { outbox, .. }
+        | WorkerClaimOutcome::RejectedByPolicy { outbox, .. } => {
+            state.hub.publish_all(outbox.clone());
+        }
+    }
+    Ok(Json(outcome))
+}
+
+async fn complete_worker_task<S: SwarmStore>(
+    State(state): State<AppState<S>>,
+    Path((problem_id, task_id)): Path<(ProblemId, TaskId)>,
+    Json(completion): Json<WorkerCompletion>,
+) -> Result<Json<ProblemAggregate>, ApiError> {
+    let (agg, outbox) = state
+        .store
+        .complete_worker_task(&problem_id, &task_id, completion)
+        .await?;
+    state.hub.publish_all(outbox);
+    Ok(Json(agg))
+}
+
+async fn record_audit_event<S: SwarmStore>(
+    State(state): State<AppState<S>>,
+    Path((_problem_id, _task_id)): Path<(ProblemId, TaskId)>,
+    Json(event): Json<NewAuditEvent>,
+) -> Result<Json<AuditEventResult>, ApiError> {
+    let res = state.store.record_audit_event(event).await?;
+    state.hub.publish_all(res.outbox.clone());
+    Ok(Json(res))
+}

@@ -1,15 +1,15 @@
 use std::future::Future;
 
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use swarm_core::{
     config::{
         effective::{EffectivePlannerConfig, EffectiveWorkerConfig},
         host::HostProfile,
-        jobs::ProblemSpec,
+        jobs::{ProblemSpec, TaskSpec},
         policy::AdminPolicy,
         primitives::{HostProfileHash, PolicyVersion, ToolCategory},
-        resolver::ConfigError,
     },
     protocol::{AuditDecision, MessageId, NodeId, PlannerOutput, ProblemId, SseEvent, TaskId},
     state::{PlannerInboxItem, ProblemAggregate, ProblemEvent, TaskFailureReason},
@@ -17,13 +17,13 @@ use swarm_core::{
 
 use crate::errors::StoreError;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OutboxEnvelope {
     pub seq: i64,
     pub event: SseEvent,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct ClaimedPlannerTurn {
     pub problem_id: ProblemId,
     pub turn_number: u64,
@@ -32,26 +32,26 @@ pub struct ClaimedPlannerTurn {
     pub inbox_batch: Vec<PlannerInboxItem>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct PlannerTurnResult {
     pub aggregate: ProblemAggregate,
     pub created_task_ids: Vec<TaskId>,
     pub outbox: Vec<OutboxEnvelope>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Serialize, Deserialize)]
 pub enum WorkerClaimOutcome {
     Claimed {
         effective_config: Box<EffectiveWorkerConfig>,
         outbox: Vec<OutboxEnvelope>,
     },
     RejectedByPolicy {
-        error: ConfigError,
+        error: String,
         outbox: Vec<OutboxEnvelope>,
     },
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum WorkerCompletion {
     Completed {
         output_text: String,
@@ -66,13 +66,13 @@ pub enum WorkerCompletion {
     },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AuditPhase {
     PreTask,
     RuntimeTool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NewAuditEvent {
     pub problem_id: ProblemId,
     pub task_id: TaskId,
@@ -84,7 +84,7 @@ pub struct NewAuditEvent {
     pub trace: Option<Value>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct AuditEventResult {
     pub audit_event_id: i64,
     /// Populated for `AuditPhase::PreTask` because pre-task audits atomically advance
@@ -166,4 +166,89 @@ pub trait SwarmStore: Send + Sync {
         last_seq: i64,
         limit: i64,
     ) -> impl Future<Output = Result<Vec<OutboxEnvelope>, StoreError>> + Send;
+
+    fn list_nodes(
+        &self,
+    ) -> impl Future<Output = Result<Vec<NodeSummary>, StoreError>> + Send;
+
+    fn list_problems(
+        &self,
+        limit: i64,
+    ) -> impl Future<Output = Result<Vec<ProblemSummary>, StoreError>> + Send;
+
+    fn get_problem_view(
+        &self,
+        problem_id: &ProblemId,
+    ) -> impl Future<Output = Result<ProblemDetailView, StoreError>> + Send;
+
+    fn get_task_spec(
+        &self,
+        task_id: &TaskId,
+    ) -> impl Future<Output = Result<TaskSpec, StoreError>> + Send;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeSummary {
+    pub node_id: NodeId,
+    pub username: String,
+    pub hostname: String,
+    pub profile_hash: HostProfileHash,
+    /// Non-secret host profile (harnesses, MCP servers, local models) for UI forms & routing.
+    pub profile: HostProfile,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProblemSummary {
+    pub problem_id: ProblemId,
+    pub target_node_id: NodeId,
+    pub created_by: String,
+    pub status: String,
+    pub planner_status: String,
+    pub revision: u64,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProblemMessageRecord {
+    pub message_id: MessageId,
+    pub sender: String,
+    pub body: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskRecord {
+    pub task_id: TaskId,
+    pub spec: TaskSpec,
+    pub state: String,
+    pub output: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuditEventRecord {
+    pub id: i64,
+    pub task_id: TaskId,
+    pub phase: AuditPhase,
+    pub tool_category: Option<ToolCategory>,
+    pub approved: bool,
+    pub reason: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProblemDetailView {
+    pub problem_id: ProblemId,
+    pub target_node_id: NodeId,
+    pub created_by: String,
+    pub spec: ProblemSpec,
+    pub aggregate: ProblemAggregate,
+    pub messages: Vec<ProblemMessageRecord>,
+    pub tasks: Vec<TaskRecord>,
+    pub audit_events: Vec<AuditEventRecord>,
+    pub created_at: String,
+    pub updated_at: String,
 }

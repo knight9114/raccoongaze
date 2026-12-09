@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["swarm-core", "swarm-harnesses", "swarm-sandbox", "swarm-store"]
+members = ["swarm-core", "swarm-harnesses", "swarm-sandbox", "swarm-server", "swarm-store"]
 
 [workspace.package]
 version = "0.1.0"

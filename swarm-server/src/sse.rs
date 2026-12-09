@@ -1,0 +1,160 @@
+use std::convert::Infallible;
+use std::time::Duration;
+
+use async_stream::stream;
+use axum::extract::{Path, Query, State};
+use axum::http::{HeaderMap, HeaderValue};
+use axum::response::sse::{Event, KeepAlive, Sse};
+use axum::response::IntoResponse;
+use serde::Deserialize;
+use tokio::sync::broadcast::error::RecvError;
+
+use swarm_core::protocol::{NodeId, SseEvent};
+use swarm_store::{OutboxEnvelope, SwarmStore};
+
+use crate::state::AppState;
+
+const REPLAY_PAGE_SIZE: i64 = 500;
+
+#[derive(Deserialize)]
+pub struct SseQuery {
+    /// Optional fallback for curl/debug clients; standard clients send `Last-Event-ID`.
+    pub last_event_id: Option<i64>,
+}
+
+pub async fn node_events_sse<S: SwarmStore + Clone + 'static>(
+    State(state): State<AppState<S>>,
+    Path(node_id): Path<NodeId>,
+    Query(query): Query<SseQuery>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    // 1. Parse Last-Event-ID header (standard SSE reconnect), fallback to query param, default 0.
+    let initial_last_seq = headers
+        .get("last-event-id")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<i64>().ok())
+        .or(query.last_event_id)
+        .unwrap_or(0);
+
+    // 2. CRITICAL: Subscribe to broadcast BEFORE reading SQLite so nothing is lost in the gap.
+    let mut rx = state.hub.subscribe();
+    let mut shutdown = state.shutdown.clone();
+    let store = state.store.clone();
+
+    let event_stream = stream! {
+        let mut high_water = initial_last_seq;
+        let mut needs_replay = true;
+
+        loop {
+            if needs_replay {
+                loop {
+                    if *shutdown.borrow() {
+                        return;
+                    }
+                    match store
+                        .outbox_since_for_node(&node_id, high_water, REPLAY_PAGE_SIZE)
+                        .await
+                    {
+                        Ok(page) => {
+                            let count = page.len() as i64;
+                            for env in page {
+                                if env.seq <= high_water {
+                                    continue;
+                                }
+                                if let Some(sse_ev) = to_axum_event(&env) {
+                                    high_water = env.seq;
+                                    yield Ok::<Event, Infallible>(sse_ev);
+                                }
+                            }
+                            if count < REPLAY_PAGE_SIZE {
+                                needs_replay = false;
+                                break;
+                            }
+                        }
+                        Err(err) => {
+                            tracing::error!(
+                                node = %node_id,
+                                error = %err,
+                                "SSE outbox replay failed"
+                            );
+                            return;
+                        }
+                    }
+                }
+            }
+
+            tokio::select! {
+                _ = shutdown.changed() => {
+                    if *shutdown.borrow() {
+                        break;
+                    }
+                }
+                recv = rx.recv() => {
+                    match recv {
+                        Ok(env) => {
+                            if env.seq <= high_water || !is_targeted_to_node(&env.event, &node_id) {
+                                continue;
+                            }
+                            if let Some(sse_ev) = to_axum_event(&env) {
+                                high_water = env.seq;
+                                yield Ok::<Event, Infallible>(sse_ev);
+                            }
+                        }
+                        Err(RecvError::Lagged(skipped)) => {
+                            tracing::warn!(
+                                node = %node_id,
+                                skipped,
+                                high_water,
+                                "SSE subscriber lagged; replaying gap from SQLite outbox"
+                            );
+                            needs_replay = true;
+                        }
+                        Err(RecvError::Closed) => break,
+                    }
+                }
+            }
+        }
+    };
+
+    let sse = Sse::new(event_stream).keep_alive(
+        KeepAlive::new()
+            .interval(Duration::from_secs(15))
+            .text("keep-alive"),
+    );
+
+    let mut resp = sse.into_response();
+    resp.headers_mut()
+        .insert("x-accel-buffering", HeaderValue::from_static("no"));
+    resp.headers_mut()
+        .insert("cache-control", HeaderValue::from_static("no-cache"));
+    resp
+}
+
+fn is_targeted_to_node(event: &SseEvent, node_id: &NodeId) -> bool {
+    match event {
+        SseEvent::PolicyUpdated { .. } | SseEvent::ProblemUpdated { .. } => true,
+        SseEvent::WakePlanner { target_node_id, .. }
+        | SseEvent::AuditTaskProposal { target_node_id, .. }
+        | SseEvent::DispatchWorker { target_node_id, .. }
+        | SseEvent::KillWorker { target_node_id, .. } => target_node_id == node_id,
+    }
+}
+
+fn event_name(event: &SseEvent) -> &'static str {
+    match event {
+        SseEvent::PolicyUpdated { .. } => "policy_updated",
+        SseEvent::WakePlanner { .. } => "wake_planner",
+        SseEvent::AuditTaskProposal { .. } => "audit_task_proposal",
+        SseEvent::DispatchWorker { .. } => "dispatch_worker",
+        SseEvent::KillWorker { .. } => "kill_worker",
+        SseEvent::ProblemUpdated { .. } => "problem_updated",
+    }
+}
+
+fn to_axum_event(env: &OutboxEnvelope) -> Option<Event> {
+    Event::default()
+        .id(env.seq.to_string())
+        .event(event_name(&env.event))
+        .json_data(&env.event)
+        .ok()
+}

@@ -267,13 +267,10 @@ async fn full_swarm_lifecycle_policy_tightening_and_outbox_replay() {
     let t2_claim = store.claim_worker_task(&problem_id, &t2).await.unwrap();
     match t2_claim {
         WorkerClaimOutcome::RejectedByPolicy { error, outbox } => {
-            assert!(matches!(
-                error,
-                ConfigError::FsAccessExceedsLimit {
-                    policy_version: 2,
-                    ..
-                }
-            ));
+            assert!(
+                error.contains("v2") && error.to_ascii_lowercase().contains("access"),
+                "expected policy v2 fs access rejection, got: {error}"
+            );
             assert!(
                 outbox
                     .iter()

@@ -22,8 +22,7 @@ use swarm_core::{
 use uuid::Uuid;
 
 use crate::{
-    errors::StoreError,
-    store::{
+    AuditEventRecord, NodeSummary, ProblemDetailView, ProblemMessageRecord, ProblemSummary, TaskRecord, errors::StoreError, store::{
         AuditEventResult, AuditPhase, ClaimedPlannerTurn, NewAuditEvent, OutboxEnvelope,
         PlannerTurnResult, SwarmStore, WorkerClaimOutcome, WorkerCompletion,
     },
@@ -215,7 +214,7 @@ impl SwarmStore for SqliteStore {
 
                 tx.commit().await?;
                 Ok(WorkerClaimOutcome::RejectedByPolicy {
-                    error: config_err,
+                    error: config_err.to_string(),
                     outbox,
                 })
             }
@@ -694,6 +693,209 @@ impl SwarmStore for SqliteStore {
             outbox,
         })
     }
+
+    async fn list_nodes(&self) -> Result<Vec<NodeSummary>, StoreError> {
+        let rows = sqlx::query(
+            r#"
+            SELECT n.node_id, n.username, n.hostname, n.current_profile_hash,
+                   hp.profile_json, n.last_seen_at
+            FROM nodes n
+            JOIN host_profiles hp ON hp.profile_hash = n.current_profile_hash
+            ORDER BY n.last_seen_at DESC, n.node_id ASC
+            "#,
+        )
+        .fetch_all(&self.pool)
+        .await?;
+
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            let profile_json: String = row.try_get("profile_json")?;
+            let profile: HostProfile = serde_json::from_str(&profile_json)?;
+            out.push(NodeSummary {
+                node_id: NodeId(row.try_get("node_id")?),
+                username: row.try_get("username")?,
+                hostname: row.try_get("hostname")?,
+                profile_hash: HostProfileHash(row.try_get("current_profile_hash")?),
+                profile,
+                updated_at: row.try_get("last_seen_at")?,
+            });
+        }
+        Ok(out)
+    }
+
+    async fn list_problems(&self, limit: i64) -> Result<Vec<ProblemSummary>, StoreError> {
+        let clamped = limit.clamp(1, 500);
+        let rows = sqlx::query(
+            r#"
+            SELECT id, target_node_id, created_by, status, planner_status,
+                   revision, created_at, updated_at
+            FROM problems
+            ORDER BY updated_at DESC, id DESC
+            LIMIT ?1
+            "#,
+        )
+        .bind(clamped)
+        .fetch_all(&self.pool)
+        .await?;
+
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            out.push(ProblemSummary {
+                problem_id: ProblemId(row.try_get("id")?),
+                target_node_id: NodeId(row.try_get("target_node_id")?),
+                created_by: row.try_get("created_by")?,
+                status: row.try_get("status")?,
+                planner_status: row.try_get("planner_status")?,
+                revision: row.try_get::<i64, _>("revision")? as u64,
+                created_at: row.try_get("created_at")?,
+                updated_at: row.try_get("updated_at")?,
+            });
+        }
+        Ok(out)
+    }
+
+    async fn get_problem_view(
+        &self,
+        problem_id: &ProblemId,
+    ) -> Result<ProblemDetailView, StoreError> {
+        let prob_row = sqlx::query(
+            r#"
+            SELECT target_node_id, created_by, spec_json, aggregate_json, created_at, updated_at
+            FROM problems
+            WHERE id = ?1
+            "#,
+        )
+        .bind(&problem_id.0)
+        .fetch_optional(&self.pool)
+        .await?
+        .ok_or_else(|| StoreError::NotFound(format!("problem '{}'", problem_id.0)))?;
+
+        let spec: ProblemSpec =
+            serde_json::from_str(&prob_row.try_get::<String, _>("spec_json")?)?;
+        let aggregate: ProblemAggregate =
+            serde_json::from_str(&prob_row.try_get::<String, _>("aggregate_json")?)?;
+
+        let msg_rows = sqlx::query(
+            r#"
+            SELECT id, sender, body, created_at
+            FROM messages
+            WHERE problem_id = ?1
+            ORDER BY rowid ASC
+            "#,
+        )
+        .bind(&problem_id.0)
+        .fetch_all(&self.pool)
+        .await?;
+
+        let mut messages = Vec::with_capacity(msg_rows.len());
+        for row in msg_rows {
+            messages.push(ProblemMessageRecord {
+                message_id: MessageId(row.try_get("id")?),
+                sender: row.try_get("sender")?,
+                body: row.try_get("body")?,
+                created_at: row.try_get("created_at")?,
+            });
+        }
+
+        let task_rows = sqlx::query(
+            r#"
+            SELECT t.id, t.spec_json, tr.output_text, t.created_at,
+                   COALESCE(tr.finished_at, tr.started_at, t.created_at) AS updated_at,
+                   CASE
+                       WHEN tr.task_id IS NULL THEN 'pending'
+                       WHEN tr.finished_at IS NULL THEN 'running'
+                       WHEN tr.audit_failed = 1 THEN 'audit_failed'
+                       ELSE 'finished'
+                   END AS run_state
+            FROM tasks t
+            LEFT JOIN task_runs tr ON tr.task_id = t.id
+            WHERE t.problem_id = ?1
+            ORDER BY t.rowid ASC
+            "#,
+        )
+        .bind(&problem_id.0)
+        .fetch_all(&self.pool)
+        .await?;
+
+        let mut tasks = Vec::with_capacity(task_rows.len());
+        for row in task_rows {
+            let task_spec: TaskSpec =
+                serde_json::from_str(&row.try_get::<String, _>("spec_json")?)?;
+            tasks.push(TaskRecord {
+                task_id: TaskId(row.try_get("id")?),
+                spec: task_spec,
+                state: row.try_get("run_state")?,
+                output: row.try_get("output_text")?,
+                created_at: row.try_get("created_at")?,
+                updated_at: row.try_get("updated_at")?,
+            });
+        }
+
+        let audit_rows = sqlx::query(
+            r#"
+            SELECT id, task_id, phase, tool_category, decision_json, created_at
+            FROM audit_events
+            WHERE problem_id = ?1
+            ORDER BY id ASC
+            "#,
+        )
+        .bind(&problem_id.0)
+        .fetch_all(&self.pool)
+        .await?;
+
+        let mut audit_events = Vec::with_capacity(audit_rows.len());
+        for row in audit_rows {
+            let phase_str: String = row.try_get("phase")?;
+            let phase = match phase_str.as_str() {
+                "pre_task" => AuditPhase::PreTask,
+                _ => AuditPhase::RuntimeTool,
+            };
+            let tool_category = row
+                .try_get::<Option<String>, _>("tool_category")?
+                .as_deref()
+                .and_then(parse_tool_category);
+            let decision: AuditDecision =
+                serde_json::from_str(&row.try_get::<String, _>("decision_json")?)?;
+            let (approved, reason) = match decision {
+                AuditDecision::Approved => (true, String::new()),
+                AuditDecision::Denied { reason, .. } => (false, reason),
+            };
+
+            audit_events.push(AuditEventRecord {
+                id: row.try_get("id")?,
+                task_id: TaskId(row.try_get("task_id")?),
+                phase,
+                tool_category,
+                approved,
+                reason,
+                created_at: row.try_get("created_at")?,
+            });
+        }
+
+        Ok(ProblemDetailView {
+            problem_id: problem_id.clone(),
+            target_node_id: NodeId(prob_row.try_get("target_node_id")?),
+            created_by: prob_row.try_get("created_by")?,
+            spec,
+            aggregate,
+            messages,
+            tasks,
+            audit_events,
+            created_at: prob_row.try_get("created_at")?,
+            updated_at: prob_row.try_get("updated_at")?,
+        })
+    }
+
+    async fn get_task_spec(&self, task_id: &TaskId) -> Result<TaskSpec, StoreError> {
+        let mut conn = self.pool.acquire().await?;
+        let json: Option<String> = sqlx::query_scalar("SELECT spec_json FROM tasks WHERE id = ?1")
+            .bind(&task_id.0)
+            .fetch_optional(&mut *conn)
+            .await?;
+
+        let json = json.ok_or_else(|| StoreError::NotFound(format!("task '{}'", task_id.0)))?;
+        Ok(serde_json::from_str(&json)?)
+    }
 }
 
 // Keep your existing private helper functions (`load_latest_policy`,
@@ -809,6 +1011,21 @@ async fn persist_effects_to_outbox(
             // turn-claim call rather than broadcast over SSE.
             Effect::DeliverPlannerBatch { .. } => {}
         }
+    }
+
+    if !emitted_ui_update {
+        envelopes.push(
+            insert_outbox(
+                tx,
+                Some(&agg.id),
+                None,
+                SseEvent::ProblemUpdated {
+                    problem_id: agg.id.clone(),
+                    revision: agg.revision,
+                },
+            )
+            .await?,
+        );
     }
 
     Ok(envelopes)
@@ -997,5 +1214,17 @@ fn tool_category_as_str(cat: ToolCategory) -> &'static str {
         ToolCategory::Network => "network",
         ToolCategory::Subagent => "subagent",
         ToolCategory::McpTool => "mcp_tool",
+    }
+}
+
+fn parse_tool_category(s: &str) -> Option<ToolCategory> {
+    match s {
+        "shell_exec" => Some(ToolCategory::ShellExec),
+        "file_write" => Some(ToolCategory::FileWrite),
+        "file_delete" => Some(ToolCategory::FileDelete),
+        "network" => Some(ToolCategory::Network),
+        "subagent" => Some(ToolCategory::Subagent),
+        "mcp_tool" => Some(ToolCategory::McpTool),
+        _ => None,
     }
 }

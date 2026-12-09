@@ -4,6 +4,7 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use url::{Host, Url};
 
@@ -61,7 +62,7 @@ const FORBIDDEN_SYSTEM_DIRS: &[&str] = &[
     "/run", "/sbin", "/srv", "/sys", "/tmp", "/usr", "/var",
 ];
 
-#[derive(Debug, Error, PartialEq, Eq)]
+#[derive(Debug, Error, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ConfigError {
     #[error("field '{field}' is locked by admin policy v{policy_version}")]
     FieldLocked {
