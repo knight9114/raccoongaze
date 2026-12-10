@@ -338,14 +338,13 @@ async fn rest_read_and_write_endpoints_round_trip() {
     assert_eq!(turn_res.status(), StatusCode::OK);
 
     // 4. Verify GET /problems/{id} contains the new task + message, and GET /tasks/{id}/spec matches
-    let view: ProblemDetailView = client
+    let view_resp = client
         .get(format!("{}/problems/{}", server.base_url, problem_id.0))
         .send()
         .await
-        .unwrap()
-        .json()
-        .await
         .unwrap();
+    assert_eq!(view_resp.status(), StatusCode::OK);
+    let view: ProblemDetailView = view_resp.json().await.unwrap();
     assert_eq!(view.tasks.len(), 1);
     let task_id = view.tasks[0].task_id.clone();
 

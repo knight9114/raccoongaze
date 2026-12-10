@@ -14,7 +14,7 @@ use swarm_sandbox::start_sandbox_proxy;
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Usage:
-    //   cargo run -p swarm-harnesses --example smoke_harness -- \
+    //   cargo run -p swarm-harnesses --example smoke -- \
     //     <claude|codex|pi> <path-to-bin> <model-name> <llama-base-url>
     let mut args = std::env::args().skip(1);
     let kind_str = args.next().expect("arg 1: claude | codex | pi");
@@ -37,7 +37,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         api_key_source: ApiKeySource::None,
     };
     let (binding, _proxy) =
-        start_sandbox_proxy(&model, &upstream, &[], &HostSecrets::default()).await?;
+        start_sandbox_proxy(&model, &upstream, &[], &HostSecrets::default(), None).await?;
     println!("[proxy] listening at {}", binding.base_url());
 
     // 2. Stage synthetic HOME + ephemeral CA PEM into a temp directory

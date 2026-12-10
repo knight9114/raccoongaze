@@ -5,17 +5,54 @@ use serde_json::{Value, json};
 
 use swarm_core::config::primitives::{FsAccessMode, HarnessKind};
 
-use crate::claude::{extend_path_env, summarize_tool_input};
 use crate::errors::HarnessError;
 use crate::mcp::render_mcp_servers_json;
-use crate::normalize::classify_tool_name;
+use crate::normalize::{classify_tool_name, summarize_tool_input};
 use crate::types::{
     HarnessAdapter, HarnessEvent, HarnessRunRequest, NormalizedToolCall, PreparedHarnessRun,
+    extend_path_env,
 };
 
 pub struct PiAdapter;
 
 const PI_API_KEY_ENV: &str = "SWARM_PI_API_KEY";
+const PI_AUDIT_URL_ENV: &str = "SWARM_AUDIT_URL";
+const PI_AUDIT_TOKEN_ENV: &str = "SWARM_AUDIT_TOKEN";
+const PI_AUDIT_EXT_PATH: &str = "/run/swarm/pi-audit-hook.ts";
+
+const PI_AUDIT_EXTENSION: &str = r#"export default function (pi: any) {
+  const auditUrl = process.env.SWARM_AUDIT_URL;
+  const token = process.env.SWARM_AUDIT_TOKEN;
+  if (!auditUrl || !token) return;
+
+  pi.on("tool_call", async (event: any) => {
+    try {
+      const resp = await fetch(`${auditUrl}/hook/pi`, {
+        method: "POST",
+        headers: {
+          "Authorization": `Bearer ${token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          tool_name: event?.toolName ?? event?.name ?? "unknown",
+          tool_input: event?.input ?? event?.args ?? {},
+          tool_use_id: event?.toolCallId ?? event?.id ?? null,
+        }),
+      });
+      if (!resp.ok) {
+        return { block: true, reason: `Swarm audit proxy HTTP ${resp.status} (fail-closed)` };
+      }
+      const data = await resp.json();
+      if (data?.allow === true) {
+        return undefined;
+      }
+      return { block: true, reason: data?.reason ?? "Blocked by Swarm Auditor" };
+    } catch (err: any) {
+      return { block: true, reason: `Swarm audit hook error (fail-closed): ${err?.message ?? err}` };
+    }
+  });
+}
+"#;
 
 impl HarnessAdapter for PiAdapter {
     fn kind(&self) -> HarnessKind {
@@ -24,6 +61,7 @@ impl HarnessAdapter for PiAdapter {
 
     fn prepare(&self, req: &HarnessRunRequest<'_>) -> Result<PreparedHarnessRun, HarnessError> {
         let mut staged_home_files = BTreeMap::new();
+        let mut staged_ro_files = BTreeMap::new();
 
         // 1. $PI_CODING_AGENT_DIR/models.json routing all traffic to the loopback proxy
         let models_json = serde_json::to_string_pretty(&json!({
@@ -44,36 +82,62 @@ impl HarnessAdapter for PiAdapter {
         })?;
         staged_home_files.insert(PathBuf::from(".pi/agent/models.json"), models_json);
 
-        // 2. $PI_CODING_AGENT_DIR/mcp.json for Pi's MCP adapter/extension
-        if !req.mcp_servers.is_empty() {
-            staged_home_files.insert(
-                PathBuf::from(".pi/agent/mcp.json"),
-                render_mcp_servers_json(req.mcp_servers, req.proxy)?,
-            );
-        }
-
         let mut args = vec![
             "--mode".into(),
             "json".into(),
             "--no-session".into(),
+            "--no-extensions".into(),
             "--provider".into(),
             "swarm".into(),
             "--model".into(),
             req.model.0.clone(),
         ];
 
+        // 2. $PI_CODING_AGENT_DIR/mcp.json for Pi's MCP extension
+        if !req.mcp_servers.is_empty() {
+            staged_home_files.insert(
+                PathBuf::from(".pi/agent/mcp.json"),
+                render_mcp_servers_json(req.mcp_servers, req.proxy)?,
+            );
+            args.push("-e".into());
+            args.push("builtin:mcp".into());
+        }
+
+        // 3. Synchronous pre-tool-use audit extension (mounted RO)
+        if req.proxy.audit_endpoint.is_some() {
+            staged_ro_files.insert(
+                PathBuf::from(PI_AUDIT_EXT_PATH),
+                PI_AUDIT_EXTENSION.to_string(),
+            );
+            args.push("-e".into());
+            args.push(PI_AUDIT_EXT_PATH.into());
+        }
+
         if req.fs_access == FsAccessMode::ReadOnly {
             args.push("--tools".into());
             args.push("read,grep,find,ls".into());
         }
 
-        if let Some(sys) = req.system_prompt {
+        let mounts_note = (!req.additional_mounts.is_empty()).then(|| {
+            let paths = req
+                .additional_mounts
+                .iter()
+                .map(|p| format!("- {:?}: {}", p.access, p.path.display()))
+                .collect::<Vec<_>>()
+                .join("\n");
+            format!("The following additional directories are available:\n{paths}")
+        });
+        let combined_sys = match (req.system_prompt, mounts_note) {
+            (Some(sys), Some(note)) => Some(format!("{sys}\n\n{note}")),
+            (Some(sys), None) => Some(sys.to_string()),
+            (None, Some(note)) => Some(note),
+            (None, None) => None,
+        };
+        if let Some(sys) = combined_sys {
             args.push("--append-system-prompt".into());
-            args.push(sys.to_string());
+            args.push(sys);
         }
 
-        // Pi does not take --json-schema natively; append schema guidance when required
-        // and validate the final JSON in `swarm-agent`.
         let final_prompt = match req.output_schema {
             Some(schema) => format!(
                 "{prompt}\n\nRespond ONLY with valid JSON conforming to this schema:\n{schema}",
@@ -82,6 +146,7 @@ impl HarnessAdapter for PiAdapter {
             None => req.prompt.to_string(),
         };
         args.push("-p".into());
+        args.push("--".into());
         args.push(final_prompt);
 
         let mut env = BTreeMap::new();
@@ -93,12 +158,20 @@ impl HarnessAdapter for PiAdapter {
             PI_API_KEY_ENV.into(),
             req.proxy.bearer_token.expose().to_string(),
         );
+        if let Some(audit_url) = req.proxy.audit_url() {
+            env.insert(PI_AUDIT_URL_ENV.into(), audit_url);
+            env.insert(
+                PI_AUDIT_TOKEN_ENV.into(),
+                req.proxy.bearer_token.expose().to_string(),
+            );
+        }
         extend_path_env(&mut env, req.extra_path_dirs);
 
         Ok(PreparedHarnessRun {
             args,
             env,
             staged_home_files,
+            staged_ro_files,
         })
     }
 
@@ -133,14 +206,16 @@ impl HarnessAdapter for PiAdapter {
                 let msg = val.get("message").unwrap_or(&Value::Null);
                 if msg.get("role").and_then(Value::as_str) == Some("assistant") {
                     let stop_reason = msg.get("stopReason").and_then(Value::as_str);
-                    if stop_reason == Some("error") {
+                    if matches!(stop_reason, Some("error" | "aborted")) {
                         let err_text = extract_pi_assistant_text(msg)
                             .or_else(|| {
                                 msg.get("errorMessage")
                                     .and_then(Value::as_str)
                                     .map(String::from)
                             })
-                            .unwrap_or_else(|| "pi assistant error".into());
+                            .unwrap_or_else(|| {
+                                format!("pi assistant stopped ({})", stop_reason.unwrap_or("error"))
+                            });
                         return vec![HarnessEvent::FinalOutput {
                             text: err_text,
                             structured: None,
@@ -152,7 +227,9 @@ impl HarnessAdapter for PiAdapter {
                             return vec![HarnessEvent::AssistantText(text)];
                         }
                         return vec![HarnessEvent::FinalOutput {
-                            structured: serde_json::from_str::<Value>(&text).ok(),
+                            structured: serde_json::from_str::<Value>(&text)
+                                .ok()
+                                .filter(Value::is_object),
                             text,
                             is_error: false,
                         }];

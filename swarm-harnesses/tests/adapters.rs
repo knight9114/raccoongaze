@@ -24,6 +24,7 @@ fn sample_proxy() -> SandboxProxyBinding {
         )]),
         bearer_token: SecretString::new("ephemeral-test-token"),
         ca_cert_pem: "-----BEGIN CERTIFICATE-----\nTEST\n-----END CERTIFICATE-----\n".into(),
+        audit_endpoint: None,
     }
 }
 
@@ -102,7 +103,7 @@ fn claude_prepare_stages_strict_mcp_config_and_enforces_fs_modes() {
     assert!(ro.args.windows(2).any(|w| w
         == [
             "--disallowedTools",
-            "Bash,Edit,Write,NotebookEdit,WebFetch,WebSearch,Task"
+            "Bash,Edit,MultiEdit,Write,NotebookEdit,WebFetch,WebSearch,Task,Agent"
         ]));
     assert!(
         ro.args
@@ -224,7 +225,7 @@ fn codex_prepare_stages_config_toml_approval_policy_and_output_schema() {
         prepared
             .args
             .windows(2)
-            .any(|w| w == ["--sandbox", "workspace-write"])
+            .any(|w| w == ["--sandbox", "danger-full-access"])
     );
     assert!(
         prepared
@@ -344,8 +345,7 @@ fn pi_prepare_stages_models_json_optional_mcp_and_readonly_tools() {
     // Pi appends schema instructions to the -p prompt
     let prompt_arg = ro
         .args
-        .windows(2)
-        .find_map(|w| (w[0] == "-p").then(|| w[1].as_str()))
+        .last()
         .unwrap();
     assert!(prompt_arg.contains("Review command."));
     assert!(prompt_arg.contains("Respond ONLY with valid JSON"));
@@ -412,6 +412,7 @@ fn all_adapters_fail_closed_when_http_mcp_endpoint_is_missing_from_proxy() {
         mcp_endpoints: BTreeMap::new(), // missing "docs-ro"!
         bearer_token: SecretString::new("tok"),
         ca_cert_pem: String::new(),
+        audit_endpoint: None,
     };
 
     for kind in [HarnessKind::Claude, HarnessKind::Codex, HarnessKind::Pi] {

@@ -37,6 +37,7 @@ pub struct PreparedHarnessRun {
     pub env: BTreeMap<String, String>,
     /// Files written into `scratch.home_dir` before spawning `bwrap` (visible under `/home/swarm/...`).
     pub staged_home_files: BTreeMap<PathBuf, String>,
+    pub staged_ro_files: BTreeMap<PathBuf, String>,
 }
 
 /// Normalized event stream emitted line-by-line from harness stdout.
@@ -97,7 +98,9 @@ impl OutputAccumulator {
             return Some(final_out);
         }
         self.last_assistant_text.map(|text| {
-            let structured = serde_json::from_str::<Value>(&text).ok();
+            let structured = serde_json::from_str::<Value>(&text)
+                .ok()
+                .filter(Value::is_object);
             FinalHarnessResult {
                 text,
                 structured,
@@ -137,4 +140,16 @@ pub trait HarnessAdapter: Send + Sync {
     /// Parses one JSONL line from harness stdout into zero or more normalized events
     /// (a single Claude `assistant` message can contain multiple `tool_use` blocks).
     fn parse_stdout_line(&self, line: &str) -> Vec<HarnessEvent>;
+}
+
+pub(crate) fn extend_path_env(env: &mut BTreeMap<String, String>, extra_dirs: &[PathBuf]) {
+    if extra_dirs.is_empty() {
+        return;
+    }
+    let mut parts: Vec<String> = extra_dirs
+        .iter()
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect();
+    parts.push("/usr/local/bin:/usr/bin:/bin".into());
+    env.insert("PATH".into(), parts.join(":"));
 }

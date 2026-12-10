@@ -11,7 +11,7 @@ use swarm_store::{AuditPhase, NewAuditEvent};
 
 use crate::client::ControlPlaneClient;
 use crate::errors::AgentError;
-use crate::exec::{run_sandboxed_harness, ExecOutcome, SandboxRunParams, ToolHookAction};
+use crate::exec::{run_sandboxed_harness, ExecOutcome, SandboxRunParams};
 use crate::prompts::{
     audit_decision_schema, auditor_system_prompt, parse_structured_output, pre_task_audit_prompt,
     runtime_tool_audit_prompt,
@@ -166,7 +166,7 @@ async fn invoke_auditor(
             timeout_secs: cfg.timeout_secs().min(AUDITOR_TIMEOUT_SECS),
         },
         None,
-        |_| async { ToolHookAction::Continue },
+        None,
     )
     .await?;
 

@@ -13,7 +13,9 @@ use swarm_store::{WorkerClaimOutcome, WorkerCompletion};
 use crate::auditor::{RuntimeAuditParams, audit_runtime_tool_call};
 use crate::client::ControlPlaneClient;
 use crate::errors::AgentError;
-use crate::exec::{run_sandboxed_harness, ExecOutcome, SandboxRunParams, ToolHookAction};
+use crate::exec::{
+    ExecOutcome, SandboxRunParams, ToolAuditHook, ToolHookAction, run_sandboxed_harness,
+};
 use crate::prompts::{worker_system_prompt, worker_task_prompt};
 
 /// Handles `SseEvent::DispatchWorker`: claims the task (receiving frozen `EffectiveWorkerConfig`),
@@ -87,39 +89,28 @@ pub async fn run_worker_task(
     let task_prompt = worker_task_prompt(&view.spec, &task_spec);
     let run_id = format!("work-{}-{}", task_id.0, Uuid::now_v7());
 
-    let exec_result = run_sandboxed_harness(
-        SandboxRunParams {
-            run_id: &run_id,
-            role: AgentRole::Worker,
-            model: cfg.model(),
-            upstream: cfg.upstream(),
-            harness: cfg.harness(),
-            sandbox: cfg.sandbox(),
-            secrets,
-            project_dir: cfg.project_dir(),
-            project_access: cfg.fs_access_mode(),
-            output_schema: None,
-            planner_capabilities: None,
-            system_prompt: Some(&sys_prompt),
-            prompt: &task_prompt,
-            timeout_secs: cfg.timeout_secs(),
-        },
-        Some(kill_rx),
-        |tool_call| {
+    let tool_audit_hook: Option<ToolAuditHook> = auditor_cfg.map(|auditor| {
+        let client = client.clone();
+        let secrets = secrets_arc.clone();
+        let problem_id = problem_id.clone();
+        let task_id = task_id.clone();
+        let problem_spec = problem_spec.clone();
+        let task_spec = task_spec_arc.clone();
+        let reviewed_tools = reviewed_tools.clone();
+
+        Arc::new(
+            move |tool_call: swarm_harnesses::NormalizedToolCall|
+                  -> std::pin::Pin<Box<dyn std::future::Future<Output = ToolHookAction> + Send>> {
             let client = client.clone();
             let secrets = secrets.clone();
-            let auditor_cfg = auditor_cfg.clone();
+            let auditor = auditor.clone();
             let problem_id = problem_id.clone();
             let task_id = task_id.clone();
-            let problem_spec = view.spec.clone();
+            let problem_spec = problem_spec.clone();
             let task_spec = task_spec.clone();
-            let reviewed_tools = audit_cfg.reviewed_tools.clone();
-            let fail_closed = audit_cfg.fail_closed_on_error;
+            let reviewed_tools = reviewed_tools.clone();
 
-            async move {
-                let Some(auditor) = auditor_cfg else {
-                    return ToolHookAction::Continue;
-                };
+            Box::pin(async move {
                 if !requires_runtime_audit(tool_call.classification, &reviewed_tools) {
                     return ToolHookAction::Continue;
                 }
@@ -127,7 +118,7 @@ pub async fn run_worker_task(
                 tracing::info!(
                     task = %task_id.0,
                     tool = %tool_call.raw_tool_name,
-                    "auditing live worker tool call"
+                    "auditing worker tool call via synchronous pre-execution hook"
                 );
 
                 match audit_runtime_tool_call(RuntimeAuditParams {
@@ -165,8 +156,29 @@ pub async fn run_worker_task(
                         ToolHookAction::Continue
                     }
                 }
-            }
+            })
+        }) as ToolAuditHook
+    });
+
+    let exec_result = run_sandboxed_harness(
+        SandboxRunParams {
+            run_id: &run_id,
+            role: AgentRole::Worker,
+            model: cfg.model(),
+            upstream: cfg.upstream(),
+            harness: cfg.harness(),
+            sandbox: cfg.sandbox(),
+            secrets,
+            project_dir: cfg.project_dir(),
+            project_access: cfg.fs_access_mode(),
+            output_schema: None,
+            planner_capabilities: None,
+            system_prompt: Some(&sys_prompt),
+            prompt: &task_prompt,
+            timeout_secs: cfg.timeout_secs(),
         },
+        Some(kill_rx),
+        tool_audit_hook,
     )
     .await;
 

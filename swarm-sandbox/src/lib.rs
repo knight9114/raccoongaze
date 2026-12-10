@@ -11,6 +11,9 @@ pub use cmd::{
 };
 pub use errors::SandboxError;
 pub use probe::probe_host_sandbox;
-pub use proxy::{ProxyHandle, SandboxProxyBinding, start_sandbox_proxy};
+pub use proxy::{
+    AuditHookDecision, AuditHookHandler, AuditHookRequest, ProxyHandle, SandboxProxyBinding,
+    start_sandbox_proxy,
+};
 pub use runner::{HarnessPlan, RunningSandbox, SpawnSandboxParams, spawn_sandbox};
 pub use tls::ensure_rustls_provider;

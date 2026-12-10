@@ -11,7 +11,10 @@ use swarm_core::config::{
     primitives::{FsAccessMode, ModelId},
 };
 
-use crate::{errors::SandboxError, proxy::ProxyHandle, proxy::SandboxProxyBinding};
+use crate::{
+    errors::SandboxError,
+    proxy::{AuditHookHandler, ProxyHandle, SandboxProxyBinding},
+};
 
 pub struct RunningSandbox {
     child: Child,
@@ -65,6 +68,7 @@ pub struct HarnessPlan {
     pub args: Vec<String>,
     pub env: BTreeMap<String, String>,
     pub staged_home_files: BTreeMap<PathBuf, String>,
+    pub staged_ro_files: BTreeMap<PathBuf, String>,
 }
 
 /// Inputs required to start the loopback proxy and launch a sandboxed harness process.
@@ -77,6 +81,7 @@ pub struct SpawnSandboxParams<'a> {
     pub project_dir: &'a Path,
     pub project_access: FsAccessMode,
     pub harness_bin: &'a Path,
+    pub audit_handler: Option<AuditHookHandler>,
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -100,8 +105,8 @@ where
 {
     use std::os::unix::fs::PermissionsExt;
     use std::process::Stdio;
-    use tokio::process::Command;
     use tokio::fs::DirBuilder;
+    use tokio::process::Command;
 
     use crate::{
         cmd::{RunScratchPaths, SandboxLaunchSpec, build_sandbox_command},
@@ -126,6 +131,7 @@ where
         params.upstream,
         &params.sandbox.mcp_servers,
         params.secrets,
+        params.audit_handler,
     )
     .await?;
 
@@ -133,7 +139,10 @@ where
     let plan = build_plan(&binding)?;
 
     // 3. Prepare isolated per-run local EXT4 scratch directories (mode 0700)
-    let run_dir = params.sandbox.scratch_dir.join(format!("run-{}", params.run_id));
+    let run_dir = params
+        .sandbox
+        .scratch_dir
+        .join(format!("run-{}", params.run_id));
     let setup_and_spawn = async {
         let tmp_dir = run_dir.join("tmp");
         let home_dir = run_dir.join("home");
@@ -152,10 +161,13 @@ where
 
         write_staged_home_files(&home_dir, &plan.staged_home_files).await?;
 
+        let staged_ro_mounts = write_staged_ro_files(&run_dir, &plan.staged_ro_files).await?;
+
         let scratch = RunScratchPaths {
             tmp_dir,
             home_dir,
             ca_pem_file,
+            staged_ro_mounts,
         };
 
         let host_uid = rustix::process::getuid().as_raw();
@@ -259,4 +271,40 @@ async fn write_staged_home_files(
         tokio::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o600)).await?;
     }
     Ok(())
+}
+
+#[cfg(target_os = "linux")]
+async fn write_staged_ro_files(
+    run_dir: &Path,
+    files: &BTreeMap<PathBuf, String>,
+) -> Result<Vec<(PathBuf, PathBuf)>, SandboxError> {
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::Component;
+
+    if files.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let ro_dir = run_dir.join("ro");
+    tokio::fs::create_dir(&ro_dir).await?;
+
+    let mut mounts = Vec::with_capacity(files.len());
+    for (idx, (dst_path, content)) in files.iter().enumerate() {
+        if !dst_path.is_absolute()
+            || dst_path == Path::new("/")
+            || dst_path
+                .components()
+                .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
+        {
+            return Err(SandboxError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("unsafe staged_ro_files path: {}", dst_path.display()),
+            )));
+        }
+        let src = ro_dir.join(format!("file-{idx}"));
+        tokio::fs::write(&src, content.as_bytes()).await?;
+        tokio::fs::set_permissions(&src, std::fs::Permissions::from_mode(0o400)).await?;
+        mounts.push((src, dst_path.clone()));
+    }
+    Ok(mounts)
 }

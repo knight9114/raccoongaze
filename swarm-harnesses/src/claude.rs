@@ -1,16 +1,19 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use swarm_core::config::primitives::{FsAccessMode, HarnessKind};
 
 use crate::errors::HarnessError;
 use crate::mcp::render_mcp_servers_json;
-use crate::normalize::classify_tool_name;
+use crate::normalize::{classify_tool_name, summarize_tool_input};
 use crate::types::{
     HarnessAdapter, HarnessEvent, HarnessRunRequest, NormalizedToolCall, PreparedHarnessRun,
+    extend_path_env,
 };
+
+const CLAUDE_AUDIT_TOKEN_ENV: &str = "SWARM_AUDIT_TOKEN";
 
 pub struct ClaudeAdapter;
 
@@ -21,6 +24,46 @@ impl HarnessAdapter for ClaudeAdapter {
 
     fn prepare(&self, req: &HarnessRunRequest<'_>) -> Result<PreparedHarnessRun, HarnessError> {
         let mut staged_home_files = BTreeMap::new();
+        let mut staged_ro_files = BTreeMap::new();
+        let managed_settings = match req.proxy.audit_url() {
+            Some(audit_url) => json!({
+                "allowManagedHooksOnly": true,
+                "allowedHttpHookUrls": [format!("{audit_url}/*")],
+                "httpHookAllowedEnvVars": [CLAUDE_AUDIT_TOKEN_ENV],
+                "hooks": {
+                    "PreToolUse": [
+                        {
+                            "matcher": "*",
+                            "hooks": [
+                                {
+                                    "type": "http",
+                                    "url": format!("{audit_url}/hook/claude"),
+                                    "headers": {
+                                        "Authorization": format!("Bearer ${CLAUDE_AUDIT_TOKEN_ENV}")
+                                    },
+                                    "allowedEnvVars": [CLAUDE_AUDIT_TOKEN_ENV],
+                                    "timeout": 120
+                                }
+                            ]
+                        }
+                    ]
+                }
+            }),
+            None => json!({
+                "disableAllHooks": true
+            }),
+        };
+        let managed_settings_json = serde_json::to_string_pretty(&managed_settings).map_err(|e| {
+            HarnessError::ConfigSerialize {
+                file: "/etc/claude-code/managed-settings.json",
+                reason: e.to_string(),
+            }
+        })?;
+        staged_ro_files.insert(
+            PathBuf::from("/etc/claude-code/managed-settings.json"),
+            managed_settings_json,
+        );
+
         let mcp_rel = PathBuf::from(".swarm/mcp.json");
         let mcp_abs = format!("{}/.swarm/mcp.json", req.sandbox_home.display());
         staged_home_files.insert(
@@ -30,7 +73,6 @@ impl HarnessAdapter for ClaudeAdapter {
 
         let mut args = vec![
             "-p".into(),
-            req.prompt.to_string(),
             "--output-format".into(),
             "stream-json".into(),
             "--verbose".into(),
@@ -59,6 +101,7 @@ impl HarnessAdapter for ClaudeAdapter {
                 let mut disallowed = vec![
                     "Bash",
                     "Edit",
+                    "MultiEdit",
                     "Write",
                     "NotebookEdit",
                     "WebFetch",
@@ -69,6 +112,7 @@ impl HarnessAdapter for ClaudeAdapter {
                     .is_some_and(|caps| caps.spawn_subagents);
                 if !allow_subagents {
                     disallowed.push("Task");
+                    disallowed.push("Agent");
                 }
                 args.push("--disallowedTools".into());
                 args.push(disallowed.join(","));
@@ -85,6 +129,9 @@ impl HarnessAdapter for ClaudeAdapter {
             args.push(mount.path.to_string_lossy().into_owned());
         }
 
+        args.push("--".into());
+        args.push(req.prompt.to_string());
+
         let mut env = BTreeMap::new();
         env.insert("ANTHROPIC_BASE_URL".into(), req.proxy.base_url());
         env.insert(
@@ -95,12 +142,19 @@ impl HarnessAdapter for ClaudeAdapter {
             "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC".into(),
             "1".into(),
         );
+        if req.proxy.audit_endpoint.is_some() {
+            env.insert(
+                CLAUDE_AUDIT_TOKEN_ENV.into(),
+                req.proxy.bearer_token.expose().to_string(),
+            );
+        }
         extend_path_env(&mut env, req.extra_path_dirs);
 
         Ok(PreparedHarnessRun {
             args,
             env,
             staged_home_files,
+            staged_ro_files,
         })
     }
 
@@ -177,33 +231,4 @@ impl HarnessAdapter for ClaudeAdapter {
             _ => vec![HarnessEvent::Ignored],
         }
     }
-}
-
-pub(crate) fn extend_path_env(env: &mut BTreeMap<String, String>, extra_dirs: &[PathBuf]) {
-    if extra_dirs.is_empty() {
-        return;
-    }
-    let mut parts: Vec<String> = extra_dirs
-        .iter()
-        .map(|p| p.to_string_lossy().into_owned())
-        .collect();
-    parts.push("/usr/local/bin:/usr/bin:/bin".into());
-    env.insert("PATH".into(), parts.join(":"));
-}
-
-pub(crate) fn summarize_tool_input(name: &str, input: &Value) -> String {
-    if let Some(cmd) = input.get("command").and_then(Value::as_str) {
-        return format!("{name}: {cmd}");
-    }
-    if let Some(path) = input
-        .get("file_path")
-        .or_else(|| input.get("path"))
-        .and_then(Value::as_str)
-    {
-        return format!("{name}: {path}");
-    }
-    if let Some(pattern) = input.get("pattern").and_then(Value::as_str) {
-        return format!("{name}: {pattern}");
-    }
-    name.to_string()
 }

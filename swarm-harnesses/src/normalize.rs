@@ -101,3 +101,20 @@ pub fn requires_runtime_audit(
         ToolClassification::UnknownFailClosed => true,
     }
 }
+
+pub fn summarize_tool_input(name: &str, input: &Value) -> String {
+    if let Some(cmd) = input.get("command").and_then(Value::as_str) {
+        return format!("{name}: {cmd}");
+    }
+    if let Some(path) = input
+        .get("file_path")
+        .or_else(|| input.get("path"))
+        .and_then(Value::as_str)
+    {
+        return format!("{name}: {path}");
+    }
+    if let Some(pattern) = input.get("pattern").and_then(Value::as_str) {
+        return format!("{name}: {pattern}");
+    }
+    name.to_string()
+}

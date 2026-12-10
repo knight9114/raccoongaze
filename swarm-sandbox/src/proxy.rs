@@ -2,7 +2,9 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     convert::Infallible,
     fmt::Write,
+    future::Future,
     net::{Ipv4Addr, SocketAddr, SocketAddrV4},
+    pin::Pin,
     sync::Arc,
 };
 
@@ -43,12 +45,35 @@ type BoxBody = http_body_util::combinators::BoxBody<Bytes, std::io::Error>;
 /// Maximum buffered JSON-RPC request size when enforcing `allowed_tools` on MCP `POST`s.
 const MAX_MCP_RPC_BODY_BYTES: usize = 4 * 1024 * 1024;
 
+#[derive(Debug, Clone)]
+pub struct AuditHookRequest {
+    /// Request path distinguishing harness wire formats: `/hook/claude`, `/hook/codex`, `/hook/pi`.
+    pub path: String,
+    pub tool_name: String,
+    pub tool_input: Value,
+    pub tool_use_id: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub enum AuditHookDecision {
+    Allow,
+    Deny { reason: String },
+}
+
+pub type AuditHookHandler = Arc<
+    dyn Fn(AuditHookRequest) -> Pin<Box<dyn Future<Output = AuditHookDecision> + Send>>
+        + Send
+        + Sync,
+>;
+
 /// Minimal binding handed to `cmd.rs` and `swarm-harnesses`.
 /// Holds NO leaf private key and NO upstream credentials.
 #[derive(Debug)]
 pub struct SandboxProxyBinding {
     pub loopback_addr: SocketAddrV4,
     pub mcp_endpoints: BTreeMap<McpServerId, SocketAddrV4>,
+    /// Optional loopback listener for synchronous pre-tool-use audit hooks.
+    pub audit_endpoint: Option<SocketAddrV4>,
     pub bearer_token: SecretString,
     pub ca_cert_pem: String,
 }
@@ -64,11 +89,21 @@ impl SandboxProxyBinding {
             .map(|addr| format!("https://127.0.0.1:{}", addr.port()))
     }
 
+    pub fn audit_url(&self) -> Option<String> {
+        self.audit_endpoint
+            .map(|addr| format!("https://127.0.0.1:{}", addr.port()))
+    }
+
     /// All IPv4 loopback ports that `pasta -4` must splice into the sandbox.
     pub fn all_ports(&self) -> Vec<u16> {
-        let mut ports = Vec::with_capacity(1 + self.mcp_endpoints.len());
+        let mut ports = Vec::with_capacity(
+            1 + self.mcp_endpoints.len() + usize::from(self.audit_endpoint.is_some()),
+        );
         ports.push(self.loopback_addr.port());
         ports.extend(self.mcp_endpoints.values().map(SocketAddrV4::port));
+        if let Some(addr) = self.audit_endpoint {
+            ports.push(addr.port());
+        }
         ports
     }
 }
@@ -113,6 +148,7 @@ pub async fn start_sandbox_proxy(
     upstream: &ResolvedUpstream,
     mcp_servers: &[ResolvedMcpServer],
     secrets: &HostSecrets,
+    audit_handler: Option<AuditHookHandler>,
 ) -> Result<(SandboxProxyBinding, ProxyHandle), SandboxError> {
     let ephemeral_tls = generate_ephemeral_loopback_tls()?;
     let acceptor = TlsAcceptor::from(ephemeral_tls.server_config);
@@ -188,9 +224,24 @@ pub async fn start_sandbox_proxy(
         handle.tasks.push(mcp_task);
     }
 
+    let audit_endpoint = if let Some(handler) = audit_handler {
+        let (audit_addr, audit_task) = spawn_audit_listener(
+            acceptor.clone(),
+            ephemeral_token.clone(),
+            handler,
+            shutdown_rx.clone(),
+        )
+        .await?;
+        handle.tasks.push(audit_task);
+        Some(audit_addr)
+    } else {
+        None
+    };
+
     let binding = SandboxProxyBinding {
         loopback_addr,
         mcp_endpoints,
+        audit_endpoint,
         bearer_token: ephemeral_token,
         ca_cert_pem: ephemeral_tls.ca_cert_pem,
     };
@@ -257,6 +308,179 @@ async fn spawn_forwarder(
     });
 
     Ok((addr, handle))
+}
+
+async fn spawn_audit_listener(
+    acceptor: TlsAcceptor,
+    ephemeral_token: SecretString,
+    handler: AuditHookHandler,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+) -> Result<(SocketAddrV4, JoinHandle<()>), SandboxError> {
+    let listener =
+        TcpListener::bind(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))).await?;
+    let addr = match listener.local_addr()? {
+        SocketAddr::V4(v4) => v4,
+        SocketAddr::V6(_) => unreachable!("bound explicitly to IPv4 localhost"),
+    };
+
+    let handle = tokio::spawn(async move {
+        loop {
+            let accept_res = tokio::select! {
+                _ = shutdown.changed() => break,
+                res = listener.accept() => res,
+            };
+            let (tcp, _peer) = match accept_res {
+                Ok(conn) => conn,
+                Err(err) => {
+                    tracing::warn!(error = %err, "audit hook listener accept error");
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                    continue;
+                }
+            };
+
+            let acceptor = acceptor.clone();
+            let token = ephemeral_token.clone();
+            let handler = handler.clone();
+            let mut conn_shutdown = shutdown.clone();
+
+            tokio::spawn(async move {
+                if *conn_shutdown.borrow() {
+                    return;
+                }
+                let tls_stream = match tokio::time::timeout(
+                    std::time::Duration::from_secs(10),
+                    acceptor.accept(tcp),
+                )
+                .await
+                {
+                    Ok(Ok(s)) => s,
+                    _ => return,
+                };
+                let io = TokioIo::new(tls_stream);
+                let svc = service_fn(move |req| {
+                    let token = token.clone();
+                    let handler = handler.clone();
+                    async move {
+                        Ok::<_, Infallible>(handle_audit_request(req, &token, handler).await)
+                    }
+                });
+                let conn = http1::Builder::new().serve_connection(io, svc);
+                tokio::select! {
+                    _ = conn_shutdown.changed() => {}
+                    _ = conn => {}
+                }
+            });
+        }
+    });
+
+    Ok((addr, handle))
+}
+
+async fn handle_audit_request(
+    req: Request<Incoming>,
+    expected_token: &SecretString,
+    handler: AuditHookHandler,
+) -> Response<BoxBody> {
+    if verify_ephemeral_auth(&req, expected_token).is_none() {
+        return text_response(StatusCode::UNAUTHORIZED, "invalid sandbox token");
+    }
+    if req.method() != Method::POST {
+        return text_response(StatusCode::METHOD_NOT_ALLOWED, "POST required");
+    }
+
+    let path = req.uri().path().to_string();
+    let collected = match Limited::new(req.into_body(), MAX_MCP_RPC_BODY_BYTES)
+        .collect()
+        .await
+    {
+        Ok(c) => c.to_bytes(),
+        Err(_) => {
+            return format_audit_hook_response(
+                &path,
+                AuditHookDecision::Deny {
+                    reason: "audit hook payload exceeded size limit (fail-closed)".into(),
+                },
+            );
+        }
+    };
+
+    let parsed: Value = match serde_json::from_slice(&collected) {
+        Ok(v) => v,
+        Err(_) => {
+            return format_audit_hook_response(
+                &path,
+                AuditHookDecision::Deny {
+                    reason: "malformed audit hook JSON payload (fail-closed)".into(),
+                },
+            );
+        }
+    };
+
+    let tool_name = parsed
+        .get("tool_name")
+        .or_else(|| parsed.get("toolName"))
+        .and_then(Value::as_str)
+        .unwrap_or("unknown")
+        .to_string();
+    let tool_input = parsed
+        .get("tool_input")
+        .or_else(|| parsed.get("input"))
+        .or_else(|| parsed.get("args"))
+        .cloned()
+        .unwrap_or(Value::Null);
+    let tool_use_id = parsed
+        .get("tool_use_id")
+        .or_else(|| parsed.get("toolCallId"))
+        .and_then(Value::as_str)
+        .map(String::from);
+
+    let decision = handler(AuditHookRequest {
+        path: path.clone(),
+        tool_name,
+        tool_input,
+        tool_use_id,
+    })
+    .await;
+
+    // Always return HTTP 200 with structured decision JSON so harnesses reliably block on deny.
+    format_audit_hook_response(&path, decision)
+}
+
+fn format_audit_hook_response(path: &str, decision: AuditHookDecision) -> Response<BoxBody> {
+    let payload = if path.ends_with("/pi") {
+        match decision {
+            AuditHookDecision::Allow => json!({ "allow": true }),
+            AuditHookDecision::Deny { reason } => json!({ "allow": false, "reason": reason }),
+        }
+    } else {
+        // Claude Code & Codex PreToolUse wire format
+        match decision {
+            AuditHookDecision::Allow => json!({
+                "hookSpecificOutput": {
+                    "hookEventName": "PreToolUse",
+                    "permissionDecision": "allow"
+                }
+            }),
+            AuditHookDecision::Deny { reason } => json!({
+                "continue": false,
+                "stopReason": format!("Blocked by Swarm Auditor: {reason}"),
+                "hookSpecificOutput": {
+                    "hookEventName": "PreToolUse",
+                    "permissionDecision": "deny",
+                    "permissionDecisionReason": reason
+                }
+            }),
+        }
+    };
+
+    let body = Full::new(Bytes::from(payload.to_string()))
+        .map_err(|never: Infallible| match never {})
+        .boxed();
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(CONTENT_TYPE, "application/json")
+        .body(body)
+        .expect("static audit hook response")
 }
 
 fn build_reqwest_client(

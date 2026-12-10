@@ -2,11 +2,13 @@ use std::collections::VecDeque;
 use std::ffi::OsStr;
 use std::future::Future;
 use std::path::Path;
+use std::pin::Pin;
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, BufReader};
-use tokio::sync::oneshot;
+use tokio::sync::{mpsc, oneshot};
 
 use swarm_core::config::effective::{
     PlannerCapabilities, ResolvedHarness, ResolvedSandbox, ResolvedUpstream,
@@ -14,11 +16,13 @@ use swarm_core::config::effective::{
 use swarm_core::config::host::HostSecrets;
 use swarm_core::config::primitives::{AgentRole, FsAccessMode, ModelId};
 use swarm_harnesses::{
-    adapter_for, FinalHarnessResult, HarnessEvent, HarnessRunRequest, NormalizedToolCall,
-    OutputAccumulator,
+    FinalHarnessResult, HarnessRunRequest, NormalizedToolCall, OutputAccumulator, adapter_for,
+    classify_tool_name, summarize_tool_input,
 };
 use swarm_sandbox::runner::{HarnessPlan, SpawnSandboxParams, spawn_sandbox};
-use swarm_sandbox::{SANDBOX_HOME_PATH, SandboxError};
+use swarm_sandbox::{
+    AuditHookDecision, AuditHookHandler, AuditHookRequest, SANDBOX_HOME_PATH, SandboxError,
+};
 
 use crate::errors::AgentError;
 
@@ -39,7 +43,7 @@ pub struct SandboxRunParams<'a> {
     pub timeout_secs: u64,
 }
 
-/// Signal returned by the live `on_tool_call` hook.
+/// Signal returned by the synchronous pre-tool-use audit hook.
 pub enum ToolHookAction {
     Continue,
     Abort {
@@ -47,6 +51,18 @@ pub enum ToolHookAction {
         audit_trace: Option<Value>,
         is_auditor_error: bool,
     },
+}
+
+pub type ToolAuditHook = Arc<
+    dyn Fn(NormalizedToolCall) -> Pin<Box<dyn Future<Output = ToolHookAction> + Send>>
+        + Send
+        + Sync,
+>;
+
+struct HookAbortSignal {
+    reason: String,
+    audit_trace: Option<Value>,
+    is_auditor_error: bool,
 }
 
 pub enum ExecOutcome {
@@ -71,15 +87,11 @@ pub enum ExecOutcome {
     },
 }
 
-pub async fn run_sandboxed_harness<F, Fut>(
+pub async fn run_sandboxed_harness(
     params: SandboxRunParams<'_>,
     mut kill_rx: Option<oneshot::Receiver<String>>,
-    mut on_tool_call: F,
-) -> Result<ExecOutcome, AgentError>
-where
-    F: FnMut(NormalizedToolCall) -> Fut,
-    Fut: Future<Output = ToolHookAction>,
-{
+    tool_audit_hook: Option<ToolAuditHook>,
+) -> Result<ExecOutcome, AgentError> {
     let adapter = adapter_for(params.harness.kind);
     let extra_path_dirs: Vec<_> = params
         .sandbox
@@ -94,6 +106,43 @@ where
         })
         .collect();
 
+    let (abort_tx, mut abort_rx) = mpsc::channel::<HookAbortSignal>(1);
+    let audit_handler: Option<AuditHookHandler> = tool_audit_hook.map(|hook| {
+        let abort_tx = abort_tx.clone();
+        Arc::new(move |req: AuditHookRequest| {
+            let hook = hook.clone();
+            let abort_tx = abort_tx.clone();
+            Box::pin(async move {
+                let classification = classify_tool_name(&req.tool_name, &req.tool_input);
+                let summary = summarize_tool_input(&req.tool_name, &req.tool_input);
+                let tc = NormalizedToolCall {
+                    call_id: req.tool_use_id,
+                    raw_tool_name: req.tool_name,
+                    classification,
+                    summary,
+                    raw_input: req.tool_input,
+                };
+
+                match hook(tc).await {
+                    ToolHookAction::Continue => AuditHookDecision::Allow,
+                    ToolHookAction::Abort {
+                        reason,
+                        audit_trace,
+                        is_auditor_error,
+                    } => {
+                        let _ = abort_tx.try_send(HookAbortSignal {
+                            reason: reason.clone(),
+                            audit_trace,
+                            is_auditor_error,
+                        });
+                        AuditHookDecision::Deny { reason }
+                    }
+                }
+            }) as Pin<Box<dyn Future<Output = AuditHookDecision> + Send>>
+        }) as AuditHookHandler
+    });
+    drop(abort_tx);
+
     let mut running = spawn_sandbox(
         SpawnSandboxParams {
             run_id: params.run_id,
@@ -104,6 +153,7 @@ where
             project_dir: params.project_dir,
             project_access: params.project_access,
             harness_bin: &params.harness.bin,
+            audit_handler,
         },
         |binding| {
             let prepared = adapter
@@ -127,6 +177,7 @@ where
                 args: prepared.args,
                 env: prepared.env,
                 staged_home_files: prepared.staged_home_files,
+                staged_ro_files: prepared.staged_ro_files,
             })
         },
     )
@@ -165,8 +216,19 @@ where
     let deadline = tokio::time::sleep(Duration::from_secs(params.timeout_secs));
     tokio::pin!(deadline);
 
-    let early_exit: Result<Option<ExecOutcome>, AgentError> = 'abort_hook: loop {
+    let early_exit: Result<Option<ExecOutcome>, AgentError> = loop {
         tokio::select! {
+            biased;
+            Some(sig) = abort_rx.recv() => {
+                running.kill_process_group();
+                let partial = acc.clone().finish().map(|r| r.text);
+                break Ok(Some(ExecOutcome::AbortedByToolHook {
+                    reason: sig.reason,
+                    partial_output: partial,
+                    audit_trace: sig.audit_trace,
+                    is_auditor_error: sig.is_auditor_error,
+                }));
+            }
             _ = &mut deadline => {
                 running.kill_process_group();
                 let partial = acc.clone().finish().map(|r| r.text);
@@ -193,54 +255,8 @@ where
                     Err(e) => break Err(AgentError::Io(e)),
                 };
 
-                let events = adapter.parse_stdout_line(&line);
-                for ev in events {
+                for ev in adapter.parse_stdout_line(&line) {
                     acc.push(&ev);
-                    if let HarnessEvent::ToolCall(tc) = ev {
-                        let hook_fut = on_tool_call(tc);
-                        tokio::pin!(hook_fut);
-
-                        let action = loop {
-                            tokio::select! {
-                                _ = &mut deadline => {
-                                    running.kill_process_group();
-                                    let partial = acc.clone().finish().map(|r| r.text);
-                                    break 'abort_hook Ok(Some(ExecOutcome::TimedOut {
-                                        timeout_secs: params.timeout_secs,
-                                        partial_output: partial,
-                                    }));
-                                }
-                                kill_res = recv_kill(&mut kill_rx) => {
-                                    if let Some(reason) = kill_res {
-                                        running.kill_process_group();
-                                        let partial = acc.clone().finish().map(|r| r.text);
-                                        break 'abort_hook Ok(Some(ExecOutcome::Cancelled {
-                                            reason,
-                                            partial_output: partial,
-                                        }));
-                                    }
-                                    kill_rx = None;
-                                }
-                                act = &mut hook_fut => break act,
-                            }
-                        };
-
-                        if let ToolHookAction::Abort {
-                            reason,
-                            audit_trace,
-                            is_auditor_error,
-                        } = action
-                        {
-                            running.kill_process_group();
-                            let partial = acc.clone().finish().map(|r| r.text);
-                            break 'abort_hook Ok(Some(ExecOutcome::AbortedByToolHook {
-                                reason,
-                                partial_output: partial,
-                                audit_trace,
-                                is_auditor_error,
-                            }));
-                        }
-                    }
                 }
             }
         }

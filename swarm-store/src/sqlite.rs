@@ -870,7 +870,7 @@ impl SwarmStore for SqliteStore {
             "#,
         )
         .bind(&problem_id.0)
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *tx)
         .await?;
 
         let mut tasks = Vec::with_capacity(task_rows.len());
@@ -928,7 +928,7 @@ impl SwarmStore for SqliteStore {
             "#,
         )
         .bind(&problem_id.0)
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *tx)
         .await?;
 
         let mut audit_events = Vec::with_capacity(audit_rows.len());

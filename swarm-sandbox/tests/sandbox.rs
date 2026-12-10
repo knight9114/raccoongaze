@@ -162,7 +162,7 @@ async fn proxy_enforces_ephemeral_auth_swaps_llm_keys_and_streams_sse() {
         .model_api_keys
         .insert(model.clone(), SecretString::new("real-corp-llm-secret"));
 
-    let (binding, _proxy) = start_sandbox_proxy(&model, &upstream, &[], &secrets)
+    let (binding, _proxy) = start_sandbox_proxy(&model, &upstream, &[], &secrets, None)
         .await
         .unwrap();
     let client = sandbox_tls_client(&binding.ca_cert_pem);
@@ -253,7 +253,7 @@ async fn proxy_routes_mcp_injects_raw_header_and_blocks_disallowed_tools() {
         .mcp_auth_tokens
         .insert(jira_id.clone(), SecretString::new("real-jira-secret"));
 
-    let (binding, _proxy) = start_sandbox_proxy(&model, &upstream, &mcp_servers, &secrets)
+    let (binding, _proxy) = start_sandbox_proxy(&model, &upstream, &mcp_servers, &secrets, None)
         .await
         .unwrap();
     let mcp_url = binding.mcp_url(&jira_id).expect("jira endpoint bound");
@@ -390,12 +390,14 @@ fn cmd_builder_emits_multi_port_pasta_uid_bwrap_mounts_and_clean_env() {
         )]),
         bearer_token: SecretString::new("ephemeral-tok"),
         ca_cert_pem: "-----BEGIN CERTIFICATE-----\nFAKE\n-----END CERTIFICATE-----\n".into(),
+        audit_endpoint: None,
     };
 
     let scratch = RunScratchPaths {
         tmp_dir: PathBuf::from("/var/tmp/swarm/run-1/tmp"),
         home_dir: PathBuf::from("/var/tmp/swarm/run-1/home"),
         ca_pem_file: PathBuf::from("/var/tmp/swarm/run-1/ca.pem"),
+        staged_ro_mounts: vec![],
     };
 
     let harness_env = BTreeMap::from([

@@ -1,22 +1,54 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use serde_json::Value;
+use serde_json::{Value, json};
 
-use swarm_core::config::primitives::{FsAccessMode, HarnessKind};
+use swarm_core::config::primitives::HarnessKind;
 
-use crate::claude::{extend_path_env, summarize_tool_input};
 use crate::errors::HarnessError;
 use crate::mcp::render_codex_mcp_toml;
-use crate::normalize::classify_tool_name;
+use crate::normalize::{classify_tool_name, summarize_tool_input};
 use crate::types::{
-    HarnessAdapter, HarnessEvent, HarnessRunRequest, NormalizedToolCall, PreparedHarnessRun,
+    HarnessAdapter, HarnessEvent, HarnessRunRequest, NormalizedToolCall, PreparedHarnessRun, extend_path_env
 };
 
 pub struct CodexAdapter;
 
 const CODEX_API_KEY_ENV: &str = "SWARM_OPENAI_API_KEY";
 const CODEX_MCP_TOKEN_ENV: &str = "SWARM_MCP_TOKEN";
+const CODEX_AUDIT_URL_ENV: &str = "SWARM_AUDIT_URL";
+const CODEX_AUDIT_TOKEN_ENV: &str = "SWARM_AUDIT_TOKEN";
+const CODEX_AUDIT_SCRIPT_PATH: &str = "/run/swarm/codex-audit-hook.sh";
+
+const CODEX_AUDIT_SCRIPT: &str = r#"#!/bin/sh
+set -eu
+fail_closed() {
+  printf '{"continue":false,"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"%s"}}\n' "$1"
+  exit 0
+}
+if command -v curl >/dev/null 2>&1; then
+  RESP=$(curl -sS --fail-with-body --max-time 120 \
+    -H "Authorization: Bearer ${SWARM_AUDIT_TOKEN}" \
+    -H "Content-Type: application/json" \
+    --data-binary @- \
+    "${SWARM_AUDIT_URL}/hook/codex") || fail_closed "swarm audit hook curl failed (fail-closed)"
+  printf '%s\n' "$RESP"
+elif command -v python3 >/dev/null 2>&1; then
+  python3 -c '
+import os, sys, urllib.request
+req = urllib.request.Request(
+    os.environ["SWARM_AUDIT_URL"] + "/hook/codex",
+    data=sys.stdin.buffer.read(),
+    headers={"Authorization": "Bearer " + os.environ["SWARM_AUDIT_TOKEN"], "Content-Type": "application/json"},
+    method="POST",
+)
+with urllib.request.urlopen(req, timeout=120) as r:
+    sys.stdout.buffer.write(r.read())
+' || fail_closed "swarm audit hook python3 failed (fail-closed)"
+else
+  fail_closed "neither curl nor python3 available in sandbox (fail-closed)"
+fi
+"#;
 
 impl HarnessAdapter for CodexAdapter {
     fn kind(&self) -> HarnessKind {
@@ -25,6 +57,7 @@ impl HarnessAdapter for CodexAdapter {
 
     fn prepare(&self, req: &HarnessRunRequest<'_>) -> Result<PreparedHarnessRun, HarnessError> {
         let mut staged_home_files = BTreeMap::new();
+        let mut staged_ro_files = BTreeMap::new();
 
         // Build $CODEX_HOME/config.toml (custom provider -> loopback proxy + MCP tables)
         let mut root = toml::map::Map::new();
@@ -34,6 +67,46 @@ impl HarnessAdapter for CodexAdapter {
             "approval_policy".into(),
             toml::Value::String("never".into()),
         );
+
+        let mut features = toml::map::Map::new();
+        features.insert(
+            "codex_hooks".into(),
+            toml::Value::Boolean(req.proxy.audit_endpoint.is_some()),
+        );
+        root.insert("features".into(), toml::Value::Table(features));
+
+        let hooks_json = match req.proxy.audit_url() {
+            Some(_) => {
+                staged_ro_files.insert(
+                    PathBuf::from(CODEX_AUDIT_SCRIPT_PATH),
+                    CODEX_AUDIT_SCRIPT.to_string(),
+                );
+                json!({
+                    "hooks": {
+                        "PreToolUse": [
+                            {
+                                "matcher": "*",
+                                "hooks": [
+                                    {
+                                        "type": "command",
+                                        "command": format!("/bin/sh {CODEX_AUDIT_SCRIPT_PATH}"),
+                                        "timeout": 120
+                                    }
+                                ]
+                            }
+                        ]
+                    }
+                })
+            }
+            None => json!({ "hooks": {} }),
+        };
+        let hooks_str = serde_json::to_string_pretty(&hooks_json).map_err(|e| {
+            HarnessError::ConfigSerialize {
+                file: "/etc/codex/hooks.json",
+                reason: e.to_string(),
+            }
+        })?;
+        staged_ro_files.insert(PathBuf::from("/etc/codex/hooks.json"), hooks_str);
 
         let mut provider = toml::map::Map::new();
         provider.insert("name".into(), toml::Value::String("Swarm Proxy".into()));
@@ -64,14 +137,14 @@ impl HarnessAdapter for CodexAdapter {
         let mut args = vec![
             "exec".into(),
             "--json".into(),
+            "--ephemeral".into(),
             "--model".into(),
             req.model.0.clone(),
             "--skip-git-repo-check".into(),
+            // Outer swarm-sandbox (bwrap + pasta -4) enforces FS read-only mounts and network
+            // isolation; Codex's inner bwrap sandbox fails inside an unprivileged outer bwrap.
             "--sandbox".into(),
-            match req.fs_access {
-                FsAccessMode::ReadOnly => "read-only".into(),
-                FsAccessMode::ReadWrite => "workspace-write".into(),
-            },
+            "danger-full-access".into(),
         ];
 
         for mount in req.additional_mounts {
@@ -113,12 +186,20 @@ impl HarnessAdapter for CodexAdapter {
             CODEX_MCP_TOKEN_ENV.into(),
             req.proxy.bearer_token.expose().to_string(),
         );
+        if let Some(audit_url) = req.proxy.audit_url() {
+            env.insert(CODEX_AUDIT_URL_ENV.into(), audit_url);
+            env.insert(
+                CODEX_AUDIT_TOKEN_ENV.into(),
+                req.proxy.bearer_token.expose().to_string(),
+            );
+        }
         extend_path_env(&mut env, req.extra_path_dirs);
 
         Ok(PreparedHarnessRun {
             args,
             env,
             staged_home_files,
+            staged_ro_files,
         })
     }
 

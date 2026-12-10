@@ -20,6 +20,9 @@ pub struct RunScratchPaths {
     pub home_dir: PathBuf,
     /// Host path containing the public ephemeral CA PEM (mounted RO at `SANDBOX_CA_PATH`).
     pub ca_pem_file: PathBuf,
+    /// `(host_src_path, sandbox_dst_path)` pairs bind-mounted read-only into `bwrap`
+    /// (e.g., `/etc/claude-code/managed-settings.json`, `/etc/codex/hooks.json`, `/run/swarm/...`).
+    pub staged_ro_mounts: Vec<(PathBuf, PathBuf)>,
 }
 
 #[derive(Debug, Clone)]
@@ -130,6 +133,9 @@ pub fn build_sandbox_command(spec: &SandboxLaunchSpec<'_>) -> BuiltSandboxComman
         &spec.scratch.ca_pem_file,
         Path::new(SANDBOX_CA_PATH),
     );
+    for (src, dst) in &spec.scratch.staged_ro_mounts {
+        push_bind(&mut args, "--ro-bind", src, dst);
+    }
 
     // Harness runtime dependencies (e.g., NVM Node / custom libs) — always RO
     for dir in &spec.sandbox.runtime_ro_dirs {

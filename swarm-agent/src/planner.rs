@@ -7,7 +7,7 @@ use swarm_core::protocol::{PlannerOutput, ProblemId};
 
 use crate::client::ControlPlaneClient;
 use crate::errors::AgentError;
-use crate::exec::{run_sandboxed_harness, ExecOutcome, SandboxRunParams, ToolHookAction};
+use crate::exec::{run_sandboxed_harness, ExecOutcome, SandboxRunParams};
 use crate::prompts::{
     parse_structured_output, planner_output_schema, planner_system_prompt, planner_turn_prompt,
 };
@@ -62,7 +62,7 @@ pub async fn run_planner_turn(
             timeout_secs: cfg.turn_timeout_secs(),
         },
         kill_rx,
-        |_| async { ToolHookAction::Continue },
+        None,
     )
     .await;
 
