@@ -458,8 +458,13 @@ impl ProblemAggregate {
                         task.state = TaskState::Queued;
                         self.dispatch_queued_tasks(&mut effects);
                     }
-                    // Idempotent / raced with cancellation
-                    TaskState::Queued | TaskState::Cancelled => mutated = false,
+                    // Idempotent (task may have already dispatched/run/completed) or raced with cancellation
+                    TaskState::Queued
+                    | TaskState::Dispatched
+                    | TaskState::Running
+                    | TaskState::Cancelling
+                    | TaskState::Completed
+                    | TaskState::Cancelled => mutated = false,
                     _ => {
                         return Err(TransitionError::InvalidTaskTransition {
                             task_id,
@@ -610,7 +615,14 @@ impl ProblemAggregate {
                     mutated = false;
                 } else {
                     self.cancel_all_non_terminal_tasks("problem cancelled by user", &mut effects);
-                    self.planner = PlannerStatus::Idle;
+                    if let PlannerStatus::Running {
+                        in_flight_inbox, ..
+                    } = std::mem::replace(&mut self.planner, PlannerStatus::Idle)
+                    {
+                        let newer = std::mem::take(&mut self.inbox);
+                        self.inbox = in_flight_inbox;
+                        self.inbox.extend(newer);
+                    }
                     self.set_status(
                         ProblemStatus::Failed {
                             reason: ProblemFailureReason::CancelledByUser,

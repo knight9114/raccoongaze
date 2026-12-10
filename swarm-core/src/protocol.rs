@@ -96,3 +96,20 @@ pub enum SseEvent {
         revision: u64,
     },
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn audit_decision_wire_format_round_trips() {
+        let ok: AuditDecision = serde_json::from_str(r#"{"verdict":"approved"}"#).unwrap();
+        assert_eq!(ok, AuditDecision::Approved);
+
+        let denied: AuditDecision = serde_json::from_str(
+            r#"{"verdict":"denied","reason":"rm -rf","violated_rules":["no-delete"]}"#,
+        )
+        .unwrap();
+        assert!(matches!(denied, AuditDecision::Denied { .. }));
+    }
+}
