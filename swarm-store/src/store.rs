@@ -30,12 +30,15 @@ pub struct ClaimedPlannerTurn {
     /// Boxed to keep async Future state machines compact.
     pub effective_config: Box<EffectivePlannerConfig>,
     pub inbox_batch: Vec<PlannerInboxItem>,
+    #[serde(default, skip_serializing)]
+    pub outbox: Vec<OutboxEnvelope>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct PlannerTurnResult {
     pub aggregate: ProblemAggregate,
     pub created_task_ids: Vec<TaskId>,
+    #[serde(default, skip_serializing)]
     pub outbox: Vec<OutboxEnvelope>,
 }
 
@@ -43,10 +46,12 @@ pub struct PlannerTurnResult {
 pub enum WorkerClaimOutcome {
     Claimed {
         effective_config: Box<EffectiveWorkerConfig>,
+        #[serde(default, skip_serializing)]
         outbox: Vec<OutboxEnvelope>,
     },
     RejectedByPolicy {
         error: String,
+        #[serde(default, skip_serializing)]
         outbox: Vec<OutboxEnvelope>,
     },
 }
@@ -90,6 +95,7 @@ pub struct AuditEventResult {
     /// Populated for `AuditPhase::PreTask` because pre-task audits atomically advance
     /// the task state (`Queued`/`Dispatched` or `Denied`). `None` for `RuntimeTool`.
     pub aggregate: Option<ProblemAggregate>,
+    #[serde(default, skip_serializing)]
     pub outbox: Vec<OutboxEnvelope>,
 }
 
@@ -167,9 +173,7 @@ pub trait SwarmStore: Send + Sync {
         limit: i64,
     ) -> impl Future<Output = Result<Vec<OutboxEnvelope>, StoreError>> + Send;
 
-    fn list_nodes(
-        &self,
-    ) -> impl Future<Output = Result<Vec<NodeSummary>, StoreError>> + Send;
+    fn list_nodes(&self) -> impl Future<Output = Result<Vec<NodeSummary>, StoreError>> + Send;
 
     fn list_problems(
         &self,
@@ -222,12 +226,13 @@ pub struct ProblemSummary {
 pub struct ProblemMessageRecord {
     pub message_id: MessageId,
     pub sender: String,
+    pub blocking: bool,
     pub body: String,
     pub created_at: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TaskRecord {
+pub struct TaskView {
     pub task_id: TaskId,
     pub spec: TaskSpec,
     pub state: String,
@@ -255,7 +260,7 @@ pub struct ProblemDetailView {
     pub spec: ProblemSpec,
     pub aggregate: ProblemAggregate,
     pub messages: Vec<ProblemMessageRecord>,
-    pub tasks: Vec<TaskRecord>,
+    pub tasks: Vec<TaskView>,
     pub audit_events: Vec<AuditEventRecord>,
     pub created_at: String,
     pub updated_at: String,
