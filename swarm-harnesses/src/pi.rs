@@ -3,7 +3,7 @@ use std::path::PathBuf;
 
 use serde_json::{Value, json};
 
-use swarm_core::config::primitives::{FsAccessMode, HarnessKind};
+use swarm_core::config::primitives::{AgentRole, FsAccessMode, HarnessKind};
 
 use crate::errors::HarnessError;
 use crate::mcp::render_mcp_servers_json;
@@ -113,7 +113,10 @@ impl HarnessAdapter for PiAdapter {
             args.push(PI_AUDIT_EXT_PATH.into());
         }
 
-        if req.fs_access == FsAccessMode::ReadOnly {
+        if req.role == AgentRole::Auditor {
+            args.push("--no-tools".into());
+            args.push("--no-context-files".into());
+        } else if req.fs_access == FsAccessMode::ReadOnly {
             args.push("--tools".into());
             args.push("read,grep,find,ls".into());
         }

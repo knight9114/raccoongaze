@@ -42,7 +42,7 @@ impl HarnessAdapter for ClaudeAdapter {
                                         "Authorization": format!("Bearer ${CLAUDE_AUDIT_TOKEN_ENV}")
                                     },
                                     "allowedEnvVars": [CLAUDE_AUDIT_TOKEN_ENV],
-                                    "timeout": 120
+                                    "timeout": 300
                                 }
                             ]
                         }

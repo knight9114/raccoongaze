@@ -314,7 +314,7 @@ fn pi_prepare_stages_models_json_optional_mcp_and_readonly_tools() {
     // ReadOnly with MCP + schema
     let ro = adapter
         .prepare(&HarnessRunRequest {
-            role: AgentRole::Auditor,
+            role: AgentRole::Planner,
             model: &model,
             fs_access: FsAccessMode::ReadOnly,
             output_schema: Some(&schema),
@@ -376,6 +376,32 @@ fn pi_prepare_stages_models_json_optional_mcp_and_readonly_tools() {
     assert!(
         ro.staged_home_files
             .contains_key(Path::new(".pi/agent/mcp.json"))
+    );
+
+    // Auditor without tools
+    let ro = adapter
+        .prepare(&HarnessRunRequest {
+            role: AgentRole::Auditor,
+            model: &model,
+            fs_access: FsAccessMode::ReadOnly,
+            output_schema: Some(&schema),
+            planner_capabilities: None,
+            additional_mounts: &[],
+            mcp_servers: &mcps,
+            proxy: &proxy,
+            system_prompt: Some("Audit strictly."),
+            prompt: "Review command.",
+            extra_path_dirs: &[],
+            sandbox_home: Path::new(SANDBOX_HOME_PATH),
+        })
+        .unwrap();
+
+    assert!(ro.args.windows(2).any(|w| w == ["--mode", "json"]));
+    assert!(ro.args.contains(&"--no-session".to_string()));
+    assert!(
+        !ro.args
+            .windows(2)
+            .any(|w| w == ["--tools", "read,grep,find,ls"])
     );
 
     // ReadWrite without MCP omits --tools restriction and omits mcp.json

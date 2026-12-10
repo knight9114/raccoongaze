@@ -57,6 +57,7 @@ pub fn build_sandbox_command(spec: &SandboxLaunchSpec<'_>) -> BuiltSandboxComman
     // 1. pasta: IPv4-only loopback splice for LLM + external MCP ports (no --config-net)
     args.extend([
         OsString::from("-4"),
+        OsString::from("-f"),
         OsString::from("-q"),
         OsString::from("-t"),
         OsString::from("none"),

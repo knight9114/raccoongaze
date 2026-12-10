@@ -27,7 +27,7 @@ fail_closed() {
   exit 0
 }
 if command -v curl >/dev/null 2>&1; then
-  RESP=$(curl -sS --fail-with-body --max-time 120 \
+  RESP=$(curl -sS --fail-with-body --max-time 300 \
     -H "Authorization: Bearer ${SWARM_AUDIT_TOKEN}" \
     -H "Content-Type: application/json" \
     --data-binary @- \
@@ -42,7 +42,7 @@ req = urllib.request.Request(
     headers={"Authorization": "Bearer " + os.environ["SWARM_AUDIT_TOKEN"], "Content-Type": "application/json"},
     method="POST",
 )
-with urllib.request.urlopen(req, timeout=120) as r:
+with urllib.request.urlopen(req, timeout=300) as r:
     sys.stdout.buffer.write(r.read())
 ' || fail_closed "swarm audit hook python3 failed (fail-closed)"
 else
@@ -90,7 +90,7 @@ impl HarnessAdapter for CodexAdapter {
                                     {
                                         "type": "command",
                                         "command": format!("/bin/sh {CODEX_AUDIT_SCRIPT_PATH}"),
-                                        "timeout": 120
+                                        "timeout": 300
                                     }
                                 ]
                             }

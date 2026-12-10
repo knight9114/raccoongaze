@@ -57,16 +57,18 @@ async fn run_version(bin: &Path) -> Result<String, SandboxError> {
 }
 
 #[cfg(target_os = "linux")]
-async fn smoke_test_linux(_bwrap_bin: &Path, pasta_bin: &Path) -> Result<(), SandboxError> {
-    let _uid = rustix::process::getuid().as_raw().to_string();
-    let _gid = rustix::process::getgid().as_raw().to_string();
+async fn smoke_test_linux(bwrap_bin: &Path, pasta_bin: &Path) -> Result<(), SandboxError> {
+    let uid = rustix::process::getuid().as_raw().to_string();
+    let gid = rustix::process::getgid().as_raw().to_string();
 
     let mut cmd = Command::new(pasta_bin);
     cmd.kill_on_drop(true)
         .env_clear()
         .env("PATH", "/usr/bin:/bin")
+        .stdin(std::process::Stdio::null())
         .args([
             "-4",
+            "-f",
             "-q",
             "-t",
             "none",
@@ -80,11 +82,45 @@ async fn smoke_test_linux(_bwrap_bin: &Path, pasta_bin: &Path) -> Result<(), San
             "--no-udp",
             "--no-icmp",
             "--",
+        ])
+        .arg(bwrap_bin)
+        .args([
+            "--unshare-user",
+            "--uid",
+            &uid,
+            "--gid",
+            &gid,
+            "--unshare-pid",
+            "--unshare-uts",
+            "--unshare-ipc",
+            "--die-with-parent",
+            "--new-session",
+            "--ro-bind",
+            "/usr",
+            "/usr",
+            "--ro-bind",
+            "/lib",
+            "/lib",
+            "--ro-bind-try",
+            "/lib64",
+            "/lib64",
+            "--ro-bind",
+            "/bin",
+            "/bin",
+            "--proc",
+            "/proc",
+            "--dev",
+            "/dev",
+            "--tmpfs",
+            "/tmp",
+            "--",
+            "true",
         ]);
 
     let out = tokio::time::timeout(std::time::Duration::from_secs(10), cmd.output())
         .await
         .map_err(|_| SandboxError::ProbeFailed("pasta + bwrap smoke test timed out".into()))??;
+
     if !out.status.success() {
         return Err(SandboxError::ProbeFailed(format!(
             "pasta + bwrap smoke test failed: {}",
