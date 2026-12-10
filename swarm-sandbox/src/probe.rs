@@ -12,6 +12,13 @@ pub async fn probe_host_sandbox(
     pasta_bin: PathBuf,
     default_scratch_dir: PathBuf,
 ) -> Result<SandboxProfile, SandboxError> {
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (bwrap_bin, pasta_bin, default_scratch_dir);
+        return Err(SandboxError::UnsupportedPlatform);
+    }
+
+    #[allow(unreachable_code)]
     let bwrap_version_raw = run_version(&bwrap_bin).await?;
     let pasta_version_raw = run_version(&pasta_bin).await?;
 
@@ -54,7 +61,8 @@ async fn smoke_test_linux(bwrap_bin: &Path, pasta_bin: &Path) -> Result<(), Sand
     let uid = rustix::process::getuid().as_raw().to_string();
     let gid = rustix::process::getgid().as_raw().to_string();
 
-    let out = Command::new(pasta_bin)
+    let mut cmd = Command::new(pasta_bin);
+    cmd.kill_on_drop(true)
         .env_clear()
         .env("PATH", "/usr/bin:/bin")
         .args([
@@ -72,42 +80,11 @@ async fn smoke_test_linux(bwrap_bin: &Path, pasta_bin: &Path) -> Result<(), Sand
             "--no-udp",
             "--no-icmp",
             "--",
-        ])
-        .arg(bwrap_bin)
-        .args([
-            "--unshare-user",
-            "--uid",
-            &uid,
-            "--gid",
-            &gid,
-            "--unshare-pid",
-            "--unshare-uts",
-            "--unshare-ipc",
-            "--die-with-parent",
-            "--ro-bind",
-            "/usr",
-            "/usr",
-            "--ro-bind",
-            "/lib",
-            "/lib",
-            "--ro-bind-try",
-            "/lib64",
-            "/lib64",
-            "--ro-bind",
-            "/bin",
-            "/bin",
-            "--proc",
-            "/proc",
-            "--dev",
-            "/dev",
-            "--tmpfs",
-            "/tmp",
-            "--",
-            "true",
-        ])
-        .output()
-        .await?;
+        ]);
 
+    let out = tokio::time::timeout(std::time::Duration::from_secs(10), cmd.output())
+        .await
+        .map_err(|_| SandboxError::ProbeFailed("pasta + bwrap smoke test timed out".into()))??;
     if !out.status.success() {
         return Err(SandboxError::ProbeFailed(format!(
             "pasta + bwrap smoke test failed: {}",

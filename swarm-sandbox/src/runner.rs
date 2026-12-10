@@ -31,7 +31,12 @@ impl RunningSandbox {
     }
 
     pub async fn wait(&mut self) -> Result<std::process::ExitStatus, SandboxError> {
-        Ok(self.child.wait().await?)
+        let status = self.child.wait().await?;
+        #[cfg(target_os = "linux")]
+        {
+            self.pgid = None;
+        }
+        Ok(status)
     }
 
     /// Immediately terminates `pasta`, `bwrap`, and all sandboxed grandchildren.
@@ -96,22 +101,13 @@ where
     use std::os::unix::fs::PermissionsExt;
     use std::process::Stdio;
     use tokio::process::Command;
+    use tokio::fs::DirBuilder;
 
     use crate::{
         cmd::{RunScratchPaths, SandboxLaunchSpec, build_sandbox_command},
         proxy::start_sandbox_proxy,
     };
 
-    // 1. Start the ephemeral loopback TLS -> upstream mTLS proxy
-    let (binding, proxy_handle) = start_sandbox_proxy(
-        params.model,
-        params.upstream,
-        &params.sandbox.mcp_servers,
-        params.secrets,
-    )
-    .await?;
-
-    // 2. Build the harness plan before creating scratch dirs so adapter failures don't leak files
     if params.run_id.is_empty()
         || params
             .run_id
@@ -123,6 +119,17 @@ where
             format!("invalid run_id: {}", params.run_id),
         )));
     }
+
+    // 1. Start the ephemeral loopback TLS -> upstream mTLS proxy
+    let (binding, proxy_handle) = start_sandbox_proxy(
+        params.model,
+        params.upstream,
+        &params.sandbox.mcp_servers,
+        params.secrets,
+    )
+    .await?;
+
+    // 2. Build the harness plan before creating scratch dirs so adapter failures don't leak files
     let plan = build_plan(&binding)?;
 
     // 3. Prepare isolated per-run local EXT4 scratch directories (mode 0700)
@@ -132,8 +139,13 @@ where
         let home_dir = run_dir.join("home");
         let ca_pem_file = run_dir.join("ca.pem");
 
-        tokio::fs::create_dir_all(&tmp_dir).await?;
-        tokio::fs::create_dir_all(&home_dir).await?;
+        tokio::fs::create_dir_all(&params.sandbox.scratch_dir).await?;
+        tokio::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&run_dir)
+            .await?;
+        tokio::fs::create_dir(&tmp_dir).await?;
+        tokio::fs::create_dir(&home_dir).await?;
         tokio::fs::set_permissions(&run_dir, std::fs::Permissions::from_mode(0o700)).await?;
         tokio::fs::write(&ca_pem_file, binding.ca_cert_pem.as_bytes()).await?;
         tokio::fs::set_permissions(&ca_pem_file, std::fs::Permissions::from_mode(0o400)).await?;
@@ -173,7 +185,6 @@ where
             .stderr(Stdio::piped())
             .process_group(0);
 
-        // SAFETY: rustix::process::setrlimit issues a raw syscall with zero heap allocations.
         // SAFETY: rustix::process::{getrlimit, setrlimit} issue raw syscalls with zero heap allocations.
         unsafe {
             cmd.pre_exec(move || {

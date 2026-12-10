@@ -51,7 +51,6 @@ pub struct BuiltSandboxCommand {
 pub fn build_sandbox_command(spec: &SandboxLaunchSpec<'_>) -> BuiltSandboxCommand {
     let mut args: Vec<OsString> = Vec::with_capacity(64);
 
-    // 1. pasta: IPv4-only loopback splice for ONLY the ephemeral proxy port (no --config-net)
     // 1. pasta: IPv4-only loopback splice for LLM + external MCP ports (no --config-net)
     args.extend([
         OsString::from("-4"),
@@ -91,6 +90,7 @@ pub fn build_sandbox_command(spec: &SandboxLaunchSpec<'_>) -> BuiltSandboxComman
         OsString::from("--unshare-uts"),
         OsString::from("--unshare-ipc"),
         OsString::from("--die-with-parent"),
+        OsString::from("--new-session"),
         OsString::from("--proc"),
         OsString::from("/proc"),
         OsString::from("--dev"),

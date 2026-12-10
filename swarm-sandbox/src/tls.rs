@@ -59,10 +59,7 @@ pub fn generate_ephemeral_loopback_tls() -> Result<EphemeralLoopbackTls, Sandbox
     leaf_params.distinguished_name = leaf_dn;
     leaf_params.is_ca = IsCa::NoCa;
     leaf_params.subject_alt_names = vec![SanType::IpAddress(IpAddr::V4(Ipv4Addr::LOCALHOST))];
-    leaf_params.key_usages = vec![
-        KeyUsagePurpose::DigitalSignature,
-        KeyUsagePurpose::KeyEncipherment,
-    ];
+    leaf_params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
     leaf_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
 
     let leaf_cert = leaf_params

@@ -23,7 +23,7 @@ use hyper_util::rt::TokioIo;
 use rand::RngCore;
 use serde_json::{Value, json};
 use subtle::ConstantTimeEq;
-use tokio::{net::TcpListener, task::JoinHandle};
+use tokio::{net::TcpListener, sync::watch, task::JoinHandle};
 use tokio_rustls::TlsAcceptor;
 use url::{Host, Url};
 
@@ -75,11 +75,13 @@ impl SandboxProxyBinding {
 
 /// Owns all background loopback proxy listener tasks; aborts cleanly on `Drop`.
 pub struct ProxyHandle {
+    shutdown: watch::Sender<bool>,
     tasks: Vec<JoinHandle<()>>,
 }
 
 impl Drop for ProxyHandle {
     fn drop(&mut self) {
+        let _ = self.shutdown.send(true);
         for task in &self.tasks {
             task.abort();
         }
@@ -116,7 +118,9 @@ pub async fn start_sandbox_proxy(
     let acceptor = TlsAcceptor::from(ephemeral_tls.server_config);
     let ephemeral_token = generate_random_token();
 
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let mut handle = ProxyHandle {
+        shutdown: shutdown_tx,
         tasks: Vec::with_capacity(1 + mcp_servers.len()),
     };
 
@@ -140,6 +144,7 @@ pub async fn start_sandbox_proxy(
             client: llm_client,
             target: ForwardTarget::Llm,
         }),
+        shutdown_rx.clone(),
     )
     .await?;
     handle.tasks.push(llm_task);
@@ -175,6 +180,7 @@ pub async fn start_sandbox_proxy(
                     allowed_tools: server.allowed_tools.clone(),
                 },
             }),
+            shutdown_rx.clone(),
         )
         .await?;
 
@@ -195,6 +201,7 @@ pub async fn start_sandbox_proxy(
 async fn spawn_forwarder(
     acceptor: TlsAcceptor,
     state: Arc<ProxyState>,
+    mut shutdown: watch::Receiver<bool>,
 ) -> Result<(SocketAddrV4, JoinHandle<()>), SandboxError> {
     let listener =
         TcpListener::bind(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))).await?;
@@ -205,22 +212,46 @@ async fn spawn_forwarder(
 
     let handle = tokio::spawn(async move {
         loop {
-            let Ok((tcp, _peer)) = listener.accept().await else {
-                break;
+            let accept_res = tokio::select! {
+                _ = shutdown.changed() => break,
+                res = listener.accept() => res,
             };
+            let (tcp, _peer) = match accept_res {
+                Ok(conn) => conn,
+                Err(err) => {
+                    tracing::warn!(error = %err, "loopback proxy accept error");
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                    continue;
+                }
+            };
+
             let acceptor = acceptor.clone();
             let state = state.clone();
+            let mut conn_shutdown = shutdown.clone();
 
             tokio::spawn(async move {
-                let Ok(tls_stream) = acceptor.accept(tcp).await else {
+                if *conn_shutdown.borrow() {
                     return;
+                }
+                let tls_stream = match tokio::time::timeout(
+                    std::time::Duration::from_secs(10),
+                    acceptor.accept(tcp),
+                )
+                .await
+                {
+                    Ok(Ok(s)) => s,
+                    _ => return,
                 };
                 let io = TokioIo::new(tls_stream);
                 let svc = service_fn(move |req| {
                     let state = state.clone();
                     async move { Ok::<_, Infallible>(handle_request(req, state).await) }
                 });
-                let _ = http1::Builder::new().serve_connection(io, svc).await;
+                let conn = http1::Builder::new().serve_connection(io, svc);
+                tokio::select! {
+                    _ = conn_shutdown.changed() => {}
+                    _ = conn => {}
+                }
             });
         }
     });
@@ -235,7 +266,10 @@ fn build_reqwest_client(
     secrets: &HostSecrets,
 ) -> Result<reqwest::Client, SandboxError> {
     let mut builder = reqwest::Client::builder()
-        .connect_timeout(std::time::Duration::from_secs(15));
+        .connect_timeout(std::time::Duration::from_secs(15))
+        // Fail closed on redirects so traffic can never leave policy-validated upstreams.
+        .redirect(reqwest::redirect::Policy::none());
+    // Intentionally omit a global `.timeout(...)` because LLM/MCP SSE streams are long-lived.
     if is_loopback_url(upstream_url) {
         builder = builder.no_proxy();
     }
@@ -324,15 +358,25 @@ async fn handle_request(req: Request<Incoming>, state: Arc<ProxyState>) -> Respo
 
     let mut out_req = state.client.request(method, target_url);
 
+    let req_conn_headers: Vec<String> = parts
+        .headers
+        .get_all("connection")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|s| s.split(','))
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+
     // Strip Host, hop-by-hop, Content-Length (recomputed by reqwest), and auth headers.
     for (name, value) in &parts.headers {
-        let lower = name.as_str();
+        let lower = name.as_str().to_ascii_lowercase();
         if *name == HOST
             || *name == AUTHORIZATION
             || *name == CONTENT_LENGTH
-            || lower.eq_ignore_ascii_case("x-api-key")
-            || lower.eq_ignore_ascii_case("connection")
-            || lower.eq_ignore_ascii_case("transfer-encoding")
+            || lower == "x-api-key"
+            || is_hop_by_hop_header(&lower)
+            || req_conn_headers.iter().any(|h| h == &lower)
             || raw_mcp_header_name.is_some_and(|h| lower.eq_ignore_ascii_case(h))
         {
             continue;
@@ -375,11 +419,19 @@ async fn handle_request(req: Request<Incoming>, state: Arc<ProxyState>) -> Respo
     let status =
         StatusCode::from_u16(upstream_resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
     let mut builder = Response::builder().status(status);
+    let resp_conn_headers: Vec<String> = upstream_resp
+        .headers()
+        .get_all("connection")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|s| s.split(','))
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+
     for (name, value) in upstream_resp.headers() {
-        let lower = name.as_str();
-        if lower.eq_ignore_ascii_case("transfer-encoding")
-            || lower.eq_ignore_ascii_case("connection")
-        {
+        let lower = name.as_str().to_ascii_lowercase();
+        if is_hop_by_hop_header(&lower) || resp_conn_headers.iter().any(|h| h == &lower) {
             continue;
         }
         if let (Ok(hn), Ok(hv)) = (
@@ -484,7 +536,10 @@ enum AuthStyle {
 fn verify_ephemeral_auth(req: &Request<Incoming>, expected: &SecretString) -> Option<AuthStyle> {
     let expected_bytes = expected.expose().as_bytes();
 
-    if let Some(val) = req.headers().get("x-api-key").and_then(|v| v.to_str().ok()) {
+    if let Some(raw) = req.headers().get("x-api-key") {
+        let Ok(val) = raw.to_str() else {
+            return None;
+        };
         if bool::from(val.as_bytes().ct_eq(expected_bytes)) {
             return Some(AuthStyle::XApiKey);
         }
@@ -507,19 +562,29 @@ fn verify_ephemeral_auth(req: &Request<Incoming>, expected: &SecretString) -> Op
 fn join_upstream_url(base: &Url, uri: &hyper::Uri) -> Result<Url, String> {
     let req_path = uri.path();
     let lower = req_path.to_ascii_lowercase();
-    if lower.contains("%2e") || lower.contains("%2f") || lower.contains("%5c") || req_path.contains('\\') {
-        return Err("disallowed encoded path characters".into());
+    if lower.contains("%2e")
+        || lower.contains("%2f")
+        || lower.contains("%5c")
+        || lower.contains("%00")
+        || req_path.contains('\\')
+        || req_path.bytes().any(|b| b < 0x20 || b == 0x7f)
+    {
+        return Err("disallowed encoded or control path characters".into());
     }
     if req_path.split('/').any(|seg| seg == "..") {
         return Err("path traversal segments are disallowed".into());
     }
 
     let mut target = base.clone();
-    let base_path = base.path().trim_end_matches('/');
-    let combined = if req_path.starts_with('/') {
-        format!("{base_path}{req_path}")
+    let combined = if req_path == "/" {
+        base.path().to_string()
     } else {
-        format!("{base_path}/{req_path}")
+        let base_path = base.path().trim_end_matches('/');
+        if req_path.starts_with('/') {
+            format!("{base_path}{req_path}")
+        } else {
+            format!("{base_path}/{req_path}")
+        }
     };
     target.set_path(&combined);
     target.set_query(uri.query());
@@ -539,9 +604,10 @@ fn resolve_model_api_key(
             .cloned()
             .map(Some)
             .ok_or_else(|| SandboxError::MissingHostApiKey(model.0.clone())),
-        ApiKeySource::AdminSecretRef { key_ref } => std::env::var(&key_ref.0)
-            .map(|v| Some(SecretString::new(v)))
-            .map_err(|_| SandboxError::MissingAdminSecret(key_ref.0.clone())),
+        ApiKeySource::AdminSecretRef { key_ref } => match std::env::var(&key_ref.0) {
+            Ok(v) if !v.trim().is_empty() => Ok(Some(SecretString::new(v))),
+            _ => Err(SandboxError::MissingAdminSecret(key_ref.0.clone())),
+        },
     }
 }
 

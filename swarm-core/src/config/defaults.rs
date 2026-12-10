@@ -54,19 +54,19 @@ pub fn bootstrap_admin_policy(default_base_url: impl Into<String>) -> AdminPolic
         },
         rlimits: RLimitPolicy {
             max_memory_bytes: ScalarPolicy::Bounded {
-                default: 4 * 1024 * 1024 * 1024, // 4 GiB
+                default: 8 * 1024 * 1024 * 1024, // 4 GiB
                 min: Some(512 * 1024 * 1024),    // 512 MiB
-                max: Some(16 * 1024 * 1024 * 1024),
+                max: Some(64 * 1024 * 1024 * 1024),
             },
             max_cpu_secs: ScalarPolicy::Bounded {
-                default: 300,
+                default: 14400,
                 min: Some(30),
-                max: Some(1800),
+                max: Some(36000),
             },
             max_open_files: ScalarPolicy::Bounded {
-                default: 1024,
+                default: 4096,
                 min: Some(128),
-                max: Some(4096),
+                max: Some(8192),
             },
             max_processes: ScalarPolicy::Bounded {
                 default: 2048,
