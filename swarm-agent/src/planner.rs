@@ -1,0 +1,137 @@
+use tokio::sync::oneshot;
+use uuid::Uuid;
+
+use swarm_core::config::host::HostSecrets;
+use swarm_core::config::primitives::{AgentRole, FsAccessMode};
+use swarm_core::protocol::{PlannerOutput, ProblemId};
+
+use crate::client::ControlPlaneClient;
+use crate::errors::AgentError;
+use crate::exec::{run_sandboxed_harness, ExecOutcome, SandboxRunParams, ToolHookAction};
+use crate::prompts::{
+    parse_structured_output, planner_output_schema, planner_system_prompt, planner_turn_prompt,
+};
+
+/// Handles `SseEvent::WakePlanner`: claims the next turn atomically, runs the Planner
+/// harness inside a ReadOnly sandbox, and posts either `complete_planner_turn` or `fail_planner_turn`.
+pub async fn run_planner_turn(
+    client: &ControlPlaneClient,
+    secrets: &HostSecrets,
+    problem_id: &ProblemId,
+    kill_rx: Option<oneshot::Receiver<String>>,
+) -> Result<(), AgentError> {
+    let Some(claimed) = client.claim_planner_turn(problem_id).await? else {
+        tracing::debug!(problem = %problem_id.0, "planner turn already claimed or not wake_pending");
+        return Ok(());
+    };
+
+    let turn = claimed.turn_number;
+    let cfg = &claimed.effective_config;
+
+    let view = match client.get_problem_view(problem_id).await {
+        Ok(v) => v,
+        Err(err) => {
+            let _ = client
+                .fail_planner_turn(problem_id, turn, format!("failed to fetch problem view: {err}"))
+                .await;
+            return Err(err);
+        }
+    };
+
+    let capabilities = cfg.capabilities();
+    let sys_prompt = planner_system_prompt(&capabilities, cfg.available_worker_models());
+    let turn_prompt = planner_turn_prompt(&view, &claimed);
+    let schema = planner_output_schema();
+    let run_id = format!("plan-{}-t{turn}-{}", problem_id.0, Uuid::now_v7());
+
+    let exec_result = run_sandboxed_harness(
+        SandboxRunParams {
+            run_id: &run_id,
+            role: AgentRole::Planner,
+            model: cfg.model(),
+            upstream: cfg.upstream(),
+            harness: cfg.harness(),
+            sandbox: cfg.sandbox(),
+            secrets,
+            project_dir: cfg.project_dir(),
+            project_access: FsAccessMode::ReadOnly,
+            output_schema: Some(&schema),
+            planner_capabilities: Some(&capabilities),
+            system_prompt: Some(&sys_prompt),
+            prompt: &turn_prompt,
+            timeout_secs: cfg.turn_timeout_secs(),
+        },
+        kill_rx,
+        |_| async { ToolHookAction::Continue },
+    )
+    .await;
+
+    let planner_output: Result<PlannerOutput, String> = match exec_result {
+        Ok(ExecOutcome::Completed {
+            exit_code: Some(0),
+            result: Some(res),
+            stderr_tail,
+        }) => parse_structured_output::<PlannerOutput>(&res)
+            .map_err(|e| format!("{e}; stderr: {stderr_tail}")),
+        Ok(ExecOutcome::Completed {
+            exit_code,
+            stderr_tail,
+            ..
+        }) => Err(format!(
+            "planner exited ({exit_code:?}) unsuccessfully or with no output; stderr: {stderr_tail}"
+        )),
+        Ok(ExecOutcome::TimedOut { timeout_secs, .. }) => {
+            Err(format!("planner timed out after {timeout_secs}s"))
+        }
+        Ok(ExecOutcome::Cancelled { reason, .. } | ExecOutcome::AbortedByToolHook { reason, .. }) => {
+            Err(format!("planner aborted: {reason}"))
+        }
+        Err(err) => Err(format!("planner sandbox spawn failed: {err}")),
+    };
+
+    match planner_output {
+        Ok(output) => {
+            if let Err(err) = client.complete_planner_turn(problem_id, turn, &output).await {
+                match &err {
+                    AgentError::ServerStatus { status, .. }
+                        if *status == reqwest::StatusCode::CONFLICT =>
+                    {
+                        tracing::info!(
+                            problem = %problem_id.0,
+                            turn,
+                            error = %err,
+                            "planner turn superseded or cancelled before completion"
+                        );
+                        return Ok(());
+                    }
+                    AgentError::ServerStatus { status, .. } if status.is_client_error() => {
+                        tracing::warn!(
+                            problem = %problem_id.0,
+                            turn,
+                            error = %err,
+                            "server rejected planner output; failing turn"
+                        );
+                        let _ = client
+                            .fail_planner_turn(
+                                problem_id,
+                                turn,
+                                format!("invalid planner output: {err}"),
+                            )
+                            .await;
+                        return Ok(());
+                    }
+                    _ => return Err(err),
+                }
+            }
+            tracing::info!(problem = %problem_id.0, turn, "completed planner turn");
+        }
+        Err(err_msg) => {
+            tracing::warn!(problem = %problem_id.0, turn, error = %err_msg, "planner turn failed");
+            client
+                .fail_planner_turn(problem_id, turn, err_msg)
+                .await?;
+        }
+    }
+
+    Ok(())
+}

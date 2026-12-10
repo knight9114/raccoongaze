@@ -1,8 +1,17 @@
-use std::{collections::BTreeMap, path::PathBuf};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+};
 
 use tokio::process::{Child, ChildStderr, ChildStdout};
 
-use crate::{errors::SandboxError, proxy::ProxyHandle};
+use swarm_core::config::{
+    effective::{ResolvedSandbox, ResolvedUpstream},
+    host::HostSecrets,
+    primitives::{FsAccessMode, ModelId},
+};
+
+use crate::{errors::SandboxError, proxy::ProxyHandle, proxy::SandboxProxyBinding};
 
 pub struct RunningSandbox {
     child: Child,
@@ -28,10 +37,10 @@ impl RunningSandbox {
     /// Immediately terminates `pasta`, `bwrap`, and all sandboxed grandchildren.
     pub fn kill_process_group(&mut self) {
         #[cfg(target_os = "linux")]
-        if let Some(pgid) = self.pgid {
-            if let Some(pid) = rustix::process::Pid::from_raw(pgid) {
-                let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
-            }
+        if let Some(pgid) = self.pgid
+            && let Some(pid) = rustix::process::Pid::from_raw(pgid)
+        {
+            let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
         }
         let _ = self.child.start_kill();
     }
@@ -53,108 +62,163 @@ pub struct HarnessPlan {
     pub staged_home_files: BTreeMap<PathBuf, String>,
 }
 
-#[cfg(target_os = "linux")]
+/// Inputs required to start the loopback proxy and launch a sandboxed harness process.
+pub struct SpawnSandboxParams<'a> {
+    pub run_id: &'a str,
+    pub model: &'a ModelId,
+    pub upstream: &'a ResolvedUpstream,
+    pub secrets: &'a HostSecrets,
+    pub sandbox: &'a ResolvedSandbox,
+    pub project_dir: &'a Path,
+    pub project_access: FsAccessMode,
+    pub harness_bin: &'a Path,
+}
+
+#[cfg(not(target_os = "linux"))]
 pub async fn spawn_sandbox<F>(
-    run_id: &str,
-    model: &ModelId,
-    upstream: &ResolvedUpstream,
-    secrets: &HostSecrets,
-    sandbox: &ResolvedSandbox,
-    project_dir: &Path,
-    project_access: FsAccessMode,
-    harness_bin: &Path,
-    harness_args: &[String],
-    build_harness_env: F,
+    _params: SpawnSandboxParams<'_>,
+    _build_plan: F,
 ) -> Result<RunningSandbox, SandboxError>
 where
-    F: FnOnce(&SandboxProxyBinding) -> BTreeMap<String, String>,
+    F: FnOnce(&SandboxProxyBinding) -> Result<HarnessPlan, SandboxError>,
+{
+    Err(SandboxError::UnsupportedPlatform)
+}
+
+#[cfg(target_os = "linux")]
+pub async fn spawn_sandbox<F>(
+    params: SpawnSandboxParams<'_>,
+    build_plan: F,
+) -> Result<RunningSandbox, SandboxError>
+where
+    F: FnOnce(&SandboxProxyBinding) -> Result<HarnessPlan, SandboxError>,
 {
     use std::os::unix::fs::PermissionsExt;
+    use std::process::Stdio;
+    use tokio::process::Command;
 
-    // 1. Start the ephemeral loopback TLS -> upstream mTLS proxy
-    let (binding, proxy_handle) =
-        start_sandbox_proxy(model, upstream, &sandbox.mcp_servers, secrets).await?;
-
-    // 2. Prepare isolated per-run local EXT4 scratch directories (mode 0700)
-    let run_dir = sandbox.scratch_dir.join(format!("run-{run_id}"));
-    let tmp_dir = run_dir.join("tmp");
-    let home_dir = run_dir.join("home");
-    let ca_pem_file = run_dir.join("ca.pem");
-
-    tokio::fs::create_dir_all(&tmp_dir).await?;
-    tokio::fs::create_dir_all(&home_dir).await?;
-    tokio::fs::set_permissions(&run_dir, std::fs::Permissions::from_mode(0o700)).await?;
-    tokio::fs::write(&ca_pem_file, binding.ca_cert_pem.as_bytes()).await?;
-    tokio::fs::set_permissions(&ca_pem_file, std::fs::Permissions::from_mode(0o400)).await?;
-
-    write_staged_home_files(&home_dir, &plan.staged_home_files).await?;
-
-    let scratch = RunScratchPaths {
-        tmp_dir,
-        home_dir,
-        ca_pem_file,
+    use crate::{
+        cmd::{RunScratchPaths, SandboxLaunchSpec, build_sandbox_command},
+        proxy::start_sandbox_proxy,
     };
 
-    let host_uid = rustix::process::getuid().as_raw();
-    let host_gid = rustix::process::getgid().as_raw();
-    let harness_env = build_harness_env(&binding);
+    // 1. Start the ephemeral loopback TLS -> upstream mTLS proxy
+    let (binding, proxy_handle) = start_sandbox_proxy(
+        params.model,
+        params.upstream,
+        &params.sandbox.mcp_servers,
+        params.secrets,
+    )
+    .await?;
 
-    let built = build_sandbox_command(&SandboxLaunchSpec {
-        sandbox,
-        project_dir,
-        project_access,
-        proxy: &binding,
-        scratch: &scratch,
-        host_uid,
-        host_gid,
-        harness_bin,
-        harness_args,
-        harness_env: &harness_env,
-    });
+    // 2. Build the harness plan before creating scratch dirs so adapter failures don't leak files
+    if params.run_id.is_empty()
+        || params
+            .run_id
+            .chars()
+            .any(|c| !(c.is_ascii_alphanumeric() || matches!(c, '-' | '_')))
+    {
+        return Err(SandboxError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("invalid run_id: {}", params.run_id),
+        )));
+    }
+    let plan = build_plan(&binding)?;
 
-    // 3. Spawn with clean environment, isolated process group, and pre_exec setrlimit
-    let rlimits = sandbox.rlimits;
-    let mut cmd = Command::new(&built.program);
-    cmd.args(&built.args)
-        .env_clear()
-        .envs(&built.env)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .process_group(0);
+    // 3. Prepare isolated per-run local EXT4 scratch directories (mode 0700)
+    let run_dir = params.sandbox.scratch_dir.join(format!("run-{}", params.run_id));
+    let setup_and_spawn = async {
+        let tmp_dir = run_dir.join("tmp");
+        let home_dir = run_dir.join("home");
+        let ca_pem_file = run_dir.join("ca.pem");
 
-    // SAFETY: rustix::process::setrlimit issues a raw syscall with zero heap allocations.
-    unsafe {
-        cmd.pre_exec(move || {
-            use rustix::process::{Resource, Rlimit, setrlimit};
+        tokio::fs::create_dir_all(&tmp_dir).await?;
+        tokio::fs::create_dir_all(&home_dir).await?;
+        tokio::fs::set_permissions(&run_dir, std::fs::Permissions::from_mode(0o700)).await?;
+        tokio::fs::write(&ca_pem_file, binding.ca_cert_pem.as_bytes()).await?;
+        tokio::fs::set_permissions(&ca_pem_file, std::fs::Permissions::from_mode(0o400)).await?;
 
-            let limits = [
-                (Resource::As, rlimits.max_memory_bytes),
-                (Resource::Cpu, rlimits.max_cpu_secs),
-                (Resource::Nofile, rlimits.max_open_files),
-                (Resource::Nproc, rlimits.max_processes),
-            ];
-            for (resource, val) in limits {
-                let lim = Rlimit {
-                    current: Some(val),
-                    maximum: Some(val),
-                };
-                setrlimit(resource, lim)
-                    .map_err(|e| std::io::Error::from_raw_os_error(e.raw_os_error()))?;
-            }
-            Ok(())
+        write_staged_home_files(&home_dir, &plan.staged_home_files).await?;
+
+        let scratch = RunScratchPaths {
+            tmp_dir,
+            home_dir,
+            ca_pem_file,
+        };
+
+        let host_uid = rustix::process::getuid().as_raw();
+        let host_gid = rustix::process::getgid().as_raw();
+
+        let built = build_sandbox_command(&SandboxLaunchSpec {
+            sandbox: params.sandbox,
+            project_dir: params.project_dir,
+            project_access: params.project_access,
+            proxy: &binding,
+            scratch: &scratch,
+            host_uid,
+            host_gid,
+            harness_bin: params.harness_bin,
+            harness_args: &plan.args,
+            harness_env: &plan.env,
         });
+
+        // 4. Spawn with clean environment, isolated process group, and pre_exec setrlimit
+        let rlimits = params.sandbox.rlimits;
+        let mut cmd = Command::new(&built.program);
+        cmd.args(&built.args)
+            .env_clear()
+            .envs(&built.env)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .process_group(0);
+
+        // SAFETY: rustix::process::setrlimit issues a raw syscall with zero heap allocations.
+        // SAFETY: rustix::process::{getrlimit, setrlimit} issue raw syscalls with zero heap allocations.
+        unsafe {
+            cmd.pre_exec(move || {
+                use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
+
+                let limits = [
+                    (Resource::As, rlimits.max_memory_bytes),
+                    (Resource::Cpu, rlimits.max_cpu_secs),
+                    (Resource::Nofile, rlimits.max_open_files),
+                    (Resource::Nproc, rlimits.max_processes),
+                ];
+                for (resource, requested) in limits {
+                    let existing = getrlimit(resource);
+                    let capped = match existing.maximum {
+                        Some(hard) => requested.min(hard),
+                        None => requested,
+                    };
+                    let lim = Rlimit {
+                        current: Some(capped),
+                        maximum: Some(capped),
+                    };
+                    setrlimit(resource, lim)
+                        .map_err(|e| std::io::Error::from_raw_os_error(e.raw_os_error()))?;
+                }
+                Ok(())
+            });
+        }
+
+        let child = cmd.spawn()?;
+        let pgid = child.id().map(|id| id as i32);
+
+        Ok::<RunningSandbox, SandboxError>(RunningSandbox {
+            child,
+            pgid,
+            _proxy: proxy_handle,
+            run_dir: run_dir.clone(),
+        })
+    }
+    .await;
+
+    if setup_and_spawn.is_err() {
+        let _ = std::fs::remove_dir_all(&run_dir);
     }
 
-    let child = cmd.spawn()?;
-    let pgid = child.id().map(|id| id as i32);
-
-    Ok(RunningSandbox {
-        child,
-        pgid,
-        _proxy: proxy_handle,
-        run_dir,
-    })
+    setup_and_spawn
 }
 
 #[cfg(target_os = "linux")]

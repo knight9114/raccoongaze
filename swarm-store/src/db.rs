@@ -9,7 +9,8 @@ use crate::errors::StoreError;
 pub async fn open_sqlite_pool(db_path: &Path) -> Result<SqlitePool, StoreError> {
     reject_if_nfs(db_path)?;
 
-    let opts = SqliteConnectOptions::from_str(&format!("sqlite://{}", db_path.display()))?
+    let opts = SqliteConnectOptions::new()
+        .filename(db_path)
         .create_if_missing(true)
         .journal_mode(SqliteJournalMode::Wal)
         .synchronous(SqliteSynchronous::Normal)
@@ -43,7 +44,10 @@ pub async fn open_in_memory_pool() -> Result<SqlitePool, StoreError> {
 #[cfg(target_os = "linux")]
 fn reject_if_nfs(db_path: &Path) -> Result<(), StoreError> {
     const NFS_SUPER_MAGIC: i64 = 0x6969;
-    let check_dir = db_path.parent().unwrap_or_else(|| Path::new("."));
+    let check_dir = match db_path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
 
     if let Ok(stat) = rustix::fs::statfs(check_dir) {
         if (stat.f_type as i64) == NFS_SUPER_MAGIC {

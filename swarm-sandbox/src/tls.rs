@@ -110,6 +110,12 @@ pub fn build_upstream_client_tls(
             .add(cert)
             .map_err(|e| SandboxError::Tls(format!("failed to add CA cert: {e}")))?;
     }
+    if root_store.is_empty() {
+        return Err(SandboxError::Tls(format!(
+            "CA bundle '{}' contained no valid PEM certificates",
+            identity.ca_bundle_path.display()
+        )));
+    }
 
     if !require_mtls {
         let cfg = ClientConfig::builder()

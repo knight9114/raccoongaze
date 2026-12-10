@@ -136,6 +136,10 @@ pub fn build_sandbox_command(spec: &SandboxLaunchSpec<'_>) -> BuiltSandboxComman
         push_bind(&mut args, "--ro-bind", dir, dir);
     }
 
+    if !is_covered_by_ro_trees(spec.harness_bin, &spec.sandbox.runtime_ro_dirs) {
+        push_bind(&mut args, "--ro-bind", spec.harness_bin, spec.harness_bin);
+    }
+
     for mcp in &spec.sandbox.mcp_servers {
         if let swarm_core::config::effective::ResolvedMcpTransport::Stdio { bin, .. } =
             &mcp.transport
@@ -175,7 +179,11 @@ pub fn build_sandbox_command(spec: &SandboxLaunchSpec<'_>) -> BuiltSandboxComman
     }
 
     // 4. Clean allowlisted environment (applied after Command::env_clear())
+    // Order: scrubbed user env -> mandatory sandbox invariants -> harness-specific vars.
     let mut env = BTreeMap::new();
+    for (k, v) in &spec.sandbox.env {
+        env.insert(k.clone(), v.clone());
+    }
     env.insert("PATH".into(), "/usr/local/bin:/usr/bin:/bin".into());
     env.insert("HOME".into(), SANDBOX_HOME_PATH.into());
     env.insert("TMPDIR".into(), "/tmp".into());
@@ -186,11 +194,7 @@ pub fn build_sandbox_command(spec: &SandboxLaunchSpec<'_>) -> BuiltSandboxComman
     env.insert("REQUESTS_CA_BUNDLE".into(), SANDBOX_CA_PATH.into());
     env.insert("CURL_CA_BUNDLE".into(), SANDBOX_CA_PATH.into());
 
-    // Add scrubbed user env vars (already validated against RESERVED_ENV_KEYS in swarm-core)
-    for (k, v) in &spec.sandbox.env {
-        env.insert(k.clone(), v.clone());
-    }
-    // Harness-specific vars (base URL -> proxy.base_url(), ephemeral bearer token) win last
+    // Harness-specific vars (base URL -> proxy.base_url(), ephemeral bearer token, PATH) win last
     for (k, v) in spec.harness_env {
         env.insert(k.clone(), v.clone());
     }

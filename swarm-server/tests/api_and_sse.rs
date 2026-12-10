@@ -43,7 +43,6 @@ impl Drop for TestServer {
 }
 
 async fn start_test_server(broadcast_capacity: usize) -> TestServer {
-    // Adjust constructor name if your SqliteStore uses e.g. `open_in_memory()` or `connect("sqlite::memory:")`.
     let pool = open_in_memory_pool().await.unwrap();
     let store = SqliteStore::new(pool);
 

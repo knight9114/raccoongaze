@@ -116,7 +116,9 @@ pub async fn start_sandbox_proxy(
     let acceptor = TlsAcceptor::from(ephemeral_tls.server_config);
     let ephemeral_token = generate_random_token();
 
-    let mut tasks = Vec::with_capacity(1 + mcp_servers.len());
+    let mut handle = ProxyHandle {
+        tasks: Vec::with_capacity(1 + mcp_servers.len()),
+    };
 
     // 1. Primary LLM forwarder
     let llm_url = Url::parse(&upstream.base_url)
@@ -140,7 +142,7 @@ pub async fn start_sandbox_proxy(
         }),
     )
     .await?;
-    tasks.push(llm_task);
+    handle.tasks.push(llm_task);
 
     // 2. One dedicated loopback listener per external HTTP/SSE MCP server
     let mut mcp_endpoints = BTreeMap::new();
@@ -177,7 +179,7 @@ pub async fn start_sandbox_proxy(
         .await?;
 
         mcp_endpoints.insert(server.id.clone(), mcp_addr);
-        tasks.push(mcp_task);
+        handle.tasks.push(mcp_task);
     }
 
     let binding = SandboxProxyBinding {
@@ -187,7 +189,7 @@ pub async fn start_sandbox_proxy(
         ca_cert_pem: ephemeral_tls.ca_cert_pem,
     };
 
-    Ok((binding, ProxyHandle { tasks }))
+    Ok((binding, handle))
 }
 
 async fn spawn_forwarder(
@@ -232,7 +234,8 @@ fn build_reqwest_client(
     identity: Option<&swarm_core::config::host::IdentityProfile>,
     secrets: &HostSecrets,
 ) -> Result<reqwest::Client, SandboxError> {
-    let mut builder = reqwest::Client::builder();
+    let mut builder = reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(15));
     if is_loopback_url(upstream_url) {
         builder = builder.no_proxy();
     }
@@ -502,9 +505,17 @@ fn verify_ephemeral_auth(req: &Request<Incoming>, expected: &SecretString) -> Op
 }
 
 fn join_upstream_url(base: &Url, uri: &hyper::Uri) -> Result<Url, String> {
+    let req_path = uri.path();
+    let lower = req_path.to_ascii_lowercase();
+    if lower.contains("%2e") || lower.contains("%2f") || lower.contains("%5c") || req_path.contains('\\') {
+        return Err("disallowed encoded path characters".into());
+    }
+    if req_path.split('/').any(|seg| seg == "..") {
+        return Err("path traversal segments are disallowed".into());
+    }
+
     let mut target = base.clone();
     let base_path = base.path().trim_end_matches('/');
-    let req_path = uri.path();
     let combined = if req_path.starts_with('/') {
         format!("{base_path}{req_path}")
     } else {
@@ -604,4 +615,19 @@ fn json_rpc_error_response(
         .header(CONTENT_TYPE, "application/json")
         .body(body)
         .expect("static json-rpc error response")
+}
+
+fn is_hop_by_hop_header(lower_name: &str) -> bool {
+    matches!(
+        lower_name,
+        "connection"
+            | "keep-alive"
+            | "proxy-authenticate"
+            | "proxy-authorization"
+            | "proxy-connection"
+            | "te"
+            | "trailers"
+            | "transfer-encoding"
+            | "upgrade"
+    )
 }

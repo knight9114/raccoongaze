@@ -322,12 +322,19 @@ impl ProblemAggregate {
                     _ => return Err(TransitionError::PlannerNotRunning),
                 };
 
-                // Pre-validate new task IDs before mutating state so errors stay atomic.
+                // Pre-validate all task references before mutating state so errors stay atomic.
                 if let PlannerTurnOutcome::Continue { ref new_tasks } = outcome {
+                    let mut batch_ids = std::collections::BTreeSet::new();
                     for proposed in new_tasks {
-                        if self.tasks.contains_key(&proposed.id) {
+                        if self.tasks.contains_key(&proposed.id) || !batch_ids.insert(&proposed.id)
+                        {
                             return Err(TransitionError::DuplicateTaskId(proposed.id.clone()));
                         }
+                    }
+                }
+                for task_id in &cancel_tasks {
+                    if !self.tasks.contains_key(task_id) {
+                        return Err(TransitionError::UnknownTaskId(task_id.clone()));
                     }
                 }
 
@@ -593,14 +600,24 @@ impl ProblemAggregate {
             }
 
             ProblemEvent::UserCancelledProblem => {
-                self.cancel_all_non_terminal_tasks("problem cancelled by user", &mut effects);
-                self.planner = PlannerStatus::Idle;
-                self.set_status(
-                    ProblemStatus::Failed {
-                        reason: ProblemFailureReason::CancelledByUser,
-                    },
-                    &mut effects,
-                );
+                if matches!(
+                    self.status,
+                    ProblemStatus::Finished { .. }
+                        | ProblemStatus::Failed {
+                            reason: ProblemFailureReason::CancelledByUser
+                        }
+                ) {
+                    mutated = false;
+                } else {
+                    self.cancel_all_non_terminal_tasks("problem cancelled by user", &mut effects);
+                    self.planner = PlannerStatus::Idle;
+                    self.set_status(
+                        ProblemStatus::Failed {
+                            reason: ProblemFailureReason::CancelledByUser,
+                        },
+                        &mut effects,
+                    );
+                }
             }
         }
 

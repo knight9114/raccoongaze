@@ -56,8 +56,22 @@ impl HarnessAdapter for ClaudeAdapter {
             FsAccessMode::ReadOnly => {
                 args.push("--permission-mode".into());
                 args.push("dontAsk".into());
+                let mut disallowed = vec![
+                    "Bash",
+                    "Edit",
+                    "Write",
+                    "NotebookEdit",
+                    "WebFetch",
+                    "WebSearch",
+                ];
+                let allow_subagents = req
+                    .planner_capabilities
+                    .is_some_and(|caps| caps.spawn_subagents);
+                if !allow_subagents {
+                    disallowed.push("Task");
+                }
                 args.push("--disallowedTools".into());
-                args.push("Bash,Edit,Write,NotebookEdit,WebFetch,WebSearch,Task".into());
+                args.push(disallowed.join(","));
             }
             FsAccessMode::ReadWrite => {
                 // Hard isolation is enforced by bwrap + pasta -4 + host runtime Auditor.
@@ -146,7 +160,10 @@ impl HarnessAdapter for ClaudeAdapter {
                     .and_then(Value::as_str)
                     .unwrap_or_default()
                     .to_string();
-                let structured = val.get("structured_output").cloned();
+                let structured = val
+                    .get("structured_output")
+                    .filter(|v| !v.is_null())
+                    .cloned();
                 let is_error = val
                     .get("is_error")
                     .and_then(Value::as_bool)

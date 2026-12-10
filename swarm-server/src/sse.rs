@@ -34,7 +34,8 @@ pub async fn node_events_sse<S: SwarmStore + Clone + 'static>(
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.trim().parse::<i64>().ok())
         .or(query.last_event_id)
-        .unwrap_or(0);
+        .unwrap_or(0)
+        .max(0);
 
     // 2. CRITICAL: Subscribe to broadcast BEFORE reading SQLite so nothing is lost in the gap.
     let mut rx = state.hub.subscribe();
@@ -152,9 +153,15 @@ fn event_name(event: &SseEvent) -> &'static str {
 }
 
 fn to_axum_event(env: &OutboxEnvelope) -> Option<Event> {
-    Event::default()
+    match Event::default()
         .id(env.seq.to_string())
         .event(event_name(&env.event))
         .json_data(&env.event)
-        .ok()
+    {
+        Ok(ev) => Some(ev),
+        Err(err) => {
+            tracing::error!(seq = env.seq, error = %err, "failed to serialize SSE outbox event");
+            None
+        }
+    }
 }

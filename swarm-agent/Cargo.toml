@@ -1,0 +1,22 @@
+[package]
+name = "swarm-agent"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+swarm-core = { path = "../swarm-core" }
+swarm-harnesses = { path = "../swarm-harnesses" }
+swarm-sandbox = { path = "../swarm-sandbox" }
+swarm-store = { path = "../swarm-store" }
+
+bytes = { workspace = true }
+futures-util = { workspace = true }
+reqwest = { workspace = true, features = ["rustls", "json", "stream"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["fs", "io-util", "macros", "rt-multi-thread", "signal", "sync", "time"] }
+toml = { workspace = true }
+tracing = { workspace = true }
+url = { workspace = true }
+uuid = { workspace = true, features = ["v7"] }

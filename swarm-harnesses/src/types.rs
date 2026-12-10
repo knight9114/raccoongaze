@@ -62,7 +62,7 @@ pub struct FinalHarnessResult {
 }
 
 /// Collects streaming `HarnessEvent`s into a single terminal outcome across Claude, Codex, and Pi.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct OutputAccumulator {
     last_assistant_text: Option<String>,
     final_output: Option<FinalHarnessResult>,

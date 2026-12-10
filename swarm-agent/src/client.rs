@@ -1,0 +1,306 @@
+use std::pin::Pin;
+use std::time::Duration;
+
+use bytes::Bytes;
+use futures_util::{Stream, StreamExt};
+use reqwest::{Client, Response, StatusCode};
+use serde::Deserialize;
+use serde::de::DeserializeOwned;
+use serde_json::json;
+
+use swarm_core::config::host::HostProfile;
+use swarm_core::config::jobs::TaskSpec;
+use swarm_core::config::policy::AdminPolicy;
+use swarm_core::config::primitives::HostProfileHash;
+use swarm_core::protocol::{NodeId, PlannerOutput, ProblemId, SseEvent, TaskId};
+use swarm_core::state::ProblemAggregate;
+use swarm_store::store::{AuditEventResult, ClaimedPlannerTurn, PlannerTurnResult};
+use swarm_store::{NewAuditEvent, ProblemDetailView, WorkerClaimOutcome, WorkerCompletion};
+
+use crate::errors::AgentError;
+
+const MAX_SSE_BUF_BYTES: usize = 4 * 1024 * 1024;
+
+#[derive(Clone)]
+pub struct ControlPlaneClient {
+    base_url: String,
+    http: Client,
+    sse_http: Client,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct RegisterNodeResponse {
+    pub node_id: NodeId,
+    pub profile_hash: HostProfileHash,
+}
+
+#[derive(Debug)]
+pub struct SseFrame {
+    pub seq: i64,
+    pub event: SseEvent,
+}
+
+pub struct SseStream {
+    stream: Pin<Box<dyn Stream<Item = Result<Bytes, reqwest::Error>> + Send>>,
+    buf: Vec<u8>,
+}
+
+impl ControlPlaneClient {
+    pub fn new(server_url: impl Into<String>) -> Result<Self, AgentError> {
+        swarm_sandbox::ensure_rustls_provider();
+        let base_url = format!("{}/api/v1", server_url.into().trim_end_matches('/'));
+        let http = Client::builder()
+            .no_proxy()
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(30))
+            .build()?;
+        let sse_http = Client::builder()
+            .no_proxy()
+            .connect_timeout(Duration::from_secs(10))
+            .read_timeout(Duration::from_secs(45))
+            .build()?;
+        Ok(Self {
+            base_url,
+            http,
+            sse_http,
+        })
+    }
+
+    pub async fn register_node(
+        &self,
+        node_id: &NodeId,
+        profile: &HostProfile,
+    ) -> Result<RegisterNodeResponse, AgentError> {
+        let url = format!("{}/nodes/{}", self.base_url, node_id.0);
+        let resp = self.http.put(&url).json(profile).send().await?;
+        parse_json_response(&url, resp).await
+    }
+
+    pub async fn latest_policy(&self) -> Result<AdminPolicy, AgentError> {
+        let url = format!("{}/policy/latest", self.base_url);
+        let resp = self.http.get(&url).send().await?;
+        parse_json_response(&url, resp).await
+    }
+
+    pub async fn get_problem_view(
+        &self,
+        problem_id: &ProblemId,
+    ) -> Result<ProblemDetailView, AgentError> {
+        let url = format!("{}/problems/{}", self.base_url, problem_id.0);
+        let resp = self.http.get(&url).send().await?;
+        parse_json_response(&url, resp).await
+    }
+
+    pub async fn get_task_spec(
+        &self,
+        problem_id: &ProblemId,
+        task_id: &TaskId,
+    ) -> Result<TaskSpec, AgentError> {
+        let url = format!(
+            "{}/problems/{}/tasks/{}/spec",
+            self.base_url, problem_id.0, task_id.0
+        );
+        let resp = self.http.get(&url).send().await?;
+        parse_json_response(&url, resp).await
+    }
+
+    /// Returns `Ok(None)` on `409 Conflict` (turn already claimed or problem no longer WakePending).
+    pub async fn claim_planner_turn(
+        &self,
+        problem_id: &ProblemId,
+    ) -> Result<Option<ClaimedPlannerTurn>, AgentError> {
+        let url = format!("{}/problems/{}/planner/claim", self.base_url, problem_id.0);
+        let resp = self.http.post(&url).send().await?;
+        if resp.status() == StatusCode::CONFLICT {
+            return Ok(None);
+        }
+        parse_json_response(&url, resp).await.map(Some)
+    }
+
+    pub async fn complete_planner_turn(
+        &self,
+        problem_id: &ProblemId,
+        turn: u64,
+        output: &PlannerOutput,
+    ) -> Result<PlannerTurnResult, AgentError> {
+        let url = format!(
+            "{}/problems/{}/planner/turns/{turn}/complete",
+            self.base_url, problem_id.0
+        );
+        let resp = self.http.post(&url).json(output).send().await?;
+        parse_json_response(&url, resp).await
+    }
+
+    pub async fn fail_planner_turn(
+        &self,
+        problem_id: &ProblemId,
+        turn: u64,
+        error: impl Into<String>,
+    ) -> Result<ProblemAggregate, AgentError> {
+        let url = format!(
+            "{}/problems/{}/planner/turns/{turn}/fail",
+            self.base_url, problem_id.0
+        );
+        let resp = self
+            .http
+            .post(&url)
+            .json(&json!({ "error": error.into() }))
+            .send()
+            .await?;
+        parse_json_response(&url, resp).await
+    }
+
+    /// Returns `Ok(None)` on `409 Conflict` (task already claimed, cancelled, or finished).
+    pub async fn claim_worker_task(
+        &self,
+        problem_id: &ProblemId,
+        task_id: &TaskId,
+    ) -> Result<Option<WorkerClaimOutcome>, AgentError> {
+        let url = format!(
+            "{}/problems/{}/tasks/{}/claim",
+            self.base_url, problem_id.0, task_id.0
+        );
+        let resp = self.http.post(&url).send().await?;
+        if resp.status() == StatusCode::CONFLICT {
+            return Ok(None);
+        }
+        parse_json_response(&url, resp).await.map(Some)
+    }
+
+    pub async fn complete_worker_task(
+        &self,
+        problem_id: &ProblemId,
+        task_id: &TaskId,
+        completion: &WorkerCompletion,
+    ) -> Result<ProblemAggregate, AgentError> {
+        let url = format!(
+            "{}/problems/{}/tasks/{}/complete",
+            self.base_url, problem_id.0, task_id.0
+        );
+        let resp = self.http.post(&url).json(completion).send().await?;
+        parse_json_response(&url, resp).await
+    }
+
+    pub async fn record_audit_event(
+        &self,
+        event: &NewAuditEvent,
+    ) -> Result<AuditEventResult, AgentError> {
+        let url = format!(
+            "{}/problems/{}/tasks/{}/audit",
+            self.base_url, event.problem_id.0, event.task_id.0
+        );
+        let resp = self.http.post(&url).json(event).send().await?;
+        parse_json_response(&url, resp).await
+    }
+
+    pub async fn open_event_stream(
+        &self,
+        node_id: &NodeId,
+        last_event_id: i64,
+    ) -> Result<SseStream, AgentError> {
+        let url = format!("{}/nodes/{}/events", self.base_url, node_id.0);
+        let mut req = self.sse_http.get(&url);
+        if last_event_id > 0 {
+            req = req.header("Last-Event-ID", last_event_id.to_string());
+        }
+        let resp = req.send().await?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            return Err(AgentError::ServerStatus {
+                endpoint: url,
+                status,
+                body,
+            });
+        }
+        Ok(SseStream {
+            stream: Box::pin(resp.bytes_stream()),
+            buf: Vec::new(),
+        })
+    }
+}
+
+impl SseStream {
+    pub async fn next_frame(&mut self) -> Result<Option<SseFrame>, AgentError> {
+        loop {
+            if let Some(frame) = self.take_buffered_frame()? {
+                return Ok(Some(frame));
+            }
+            match self.stream.next().await {
+                Some(Ok(chunk)) => {
+                    if self.buf.len() + chunk.len() > MAX_SSE_BUF_BYTES {
+                        return Err(AgentError::SseProtocol(
+                            "SSE frame exceeded maximum buffer size".into(),
+                        ));
+                    }
+                    self.buf.extend_from_slice(&chunk);
+                }
+                Some(Err(e)) => return Err(AgentError::Http(e)),
+                None => return Ok(None),
+            }
+        }
+    }
+
+    fn take_buffered_frame(&mut self) -> Result<Option<SseFrame>, AgentError> {
+        loop {
+            let Some((end, delim_len)) = find_sse_delimiter(&self.buf) else {
+                return Ok(None);
+            };
+            let raw_bytes: Vec<u8> = self.buf.drain(..end + delim_len).collect();
+            let raw_block = String::from_utf8_lossy(&raw_bytes[..end]);
+
+            let mut seq = None;
+            let mut data_lines = Vec::new();
+            for line in raw_block.lines() {
+                let line = line.strip_suffix('\r').unwrap_or(line);
+                if line.is_empty() || line.starts_with(':') {
+                    continue; // keep-alive comment
+                }
+                if let Some(v) = line.strip_prefix("id:") {
+                    seq = v.trim().parse::<i64>().ok();
+                } else if let Some(v) = line.strip_prefix("data:") {
+                    data_lines.push(v.strip_prefix(' ').unwrap_or(v));
+                }
+            }
+
+            if let (Some(seq), false) = (seq, data_lines.is_empty()) {
+                let data_str = data_lines.join("\n");
+                match serde_json::from_str::<SseEvent>(&data_str) {
+                    Ok(event) => return Ok(Some(SseFrame { seq, event })),
+                    Err(err) => {
+                        tracing::error!(seq, error = %err, "failed to deserialize SSE event; skipping frame");
+                        continue;
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn find_sse_delimiter(buf: &[u8]) -> Option<(usize, usize)> {
+    let lf = buf.windows(2).position(|w| w == b"\n\n").map(|i| (i, 2));
+    let crlf = buf
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .map(|i| (i, 4));
+    match (lf, crlf) {
+        (Some(a), Some(b)) => Some(if a.0 <= b.0 { a } else { b }),
+        (a, b) => a.or(b),
+    }
+}
+
+async fn parse_json_response<T: DeserializeOwned>(
+    endpoint: &str,
+    resp: Response,
+) -> Result<T, AgentError> {
+    let status = resp.status();
+    if !status.is_success() {
+        let body = resp.text().await.unwrap_or_default();
+        return Err(AgentError::ServerStatus {
+            endpoint: endpoint.to_string(),
+            status,
+            body,
+        });
+    }
+    Ok(resp.json::<T>().await?)
+}

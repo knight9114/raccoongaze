@@ -28,6 +28,18 @@ use crate::config::{
 /// Environment variable names blocked from `ProblemSpec.env` so user jobs cannot
 /// bypass the loopback TLS proxy, hijack dynamic linking, or override harness auth.
 const RESERVED_ENV_KEYS: &[&str] = &[
+    // Core sandbox paths & shell behavior
+    "PATH",
+    "HOME",
+    "TMPDIR",
+    "TMP",
+    "TEMP",
+    "USER",
+    "LOGNAME",
+    "SHELL",
+    "BASH_ENV",
+    "ENV",
+    "ZDOTDIR",
     // TLS trust roots & HTTP proxies
     "SSL_CERT_FILE",
     "SSL_CERT_DIR",
@@ -38,29 +50,44 @@ const RESERVED_ENV_KEYS: &[&str] = &[
     "HTTPS_PROXY",
     "ALL_PROXY",
     "NO_PROXY",
-    // Dynamic linker & loader hijacking
+    // Dynamic linker, loader & runtime injection
     "LD_PRELOAD",
     "LD_LIBRARY_PATH",
     "LD_AUDIT",
     "LD_DEBUG",
     "GCONV_PATH",
     "IFS",
-    // Harness upstream endpoints & credentials
+    "NODE_OPTIONS",
+    "PYTHONSTARTUP",
+    "PYTHONPATH",
+    "PERL5OPT",
+    "RUBYOPT",
+    // Harness upstream endpoints, config dirs & credentials
     "ANTHROPIC_BASE_URL",
     "ANTHROPIC_API_KEY",
     "ANTHROPIC_AUTH_TOKEN",
+    "CLAUDE_CONFIG_DIR",
+    "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC",
     "OPENAI_BASE_URL",
     "OPENAI_API_KEY",
     "CODEX_API_KEY",
+    "CODEX_HOME",
+    "PI_CODING_AGENT_DIR",
 ];
 
 const RESERVED_ENV_PREFIXES: &[&str] = &["SWARM_"];
 
-/// System paths rejected as workspace mount targets (`project_directory` or `additional_mounts`).
-const FORBIDDEN_SYSTEM_DIRS: &[&str] = &[
-    "/", "/bin", "/boot", "/dev", "/etc", "/home", "/lib", "/lib64", "/opt", "/proc", "/root",
-    "/run", "/sbin", "/srv", "/sys", "/tmp", "/usr", "/var",
+/// Root/shared directories rejected only on exact match (project subdirs underneath are allowed).
+const FORBIDDEN_EXACT_DIRS: &[&str] = &["/", "/home", "/opt", "/srv", "/tmp", "/var"];
+
+/// OS/kernel directories rejected both on exact match AND for any nested subdirectory.
+const FORBIDDEN_SYSTEM_SUBTREES: &[&str] = &[
+    "/bin", "/boot", "/dev", "/etc", "/lib", "/lib64", "/proc", "/root", "/run", "/sbin", "/sys",
+    "/usr",
 ];
+
+/// Sensitive home subdirectories that must never be mounted into an agent sandbox.
+const FORBIDDEN_HOME_SUBDIRS: &[&str] = &[".swarm", ".ssh", ".gnupg", ".aws", ".kube"];
 
 #[derive(Debug, Error, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ConfigError {
@@ -841,6 +868,17 @@ fn resolve_sandbox(
         max_fs_access,
     )?;
 
+    if let Some(agent_root) = &problem.agent_root_directory {
+        validate_mount_dir(agent_root, &host.username)?;
+        if agent_root == &problem.project_directory
+            || additional_mounts.iter().any(|m| &m.path == agent_root)
+        {
+            return Err(ConfigError::DuplicateMountPath {
+                path: agent_root.clone(),
+            });
+        }
+    }
+
     let rlimits = resolve_rlimits(
         policy.version,
         &policy.rlimits,
@@ -852,6 +890,25 @@ fn resolve_sandbox(
         .scratch_directory
         .clone()
         .unwrap_or_else(|| host.sandbox.default_scratch_dir.clone());
+    validate_scratch_dir(&scratch_dir)?;
+
+    for mount_path in std::iter::once(&problem.project_directory)
+        .chain(problem.agent_root_directory.iter())
+        .chain(additional_mounts.iter().map(|m| &m.path))
+    {
+        if mount_path.starts_with(&scratch_dir) || scratch_dir.starts_with(mount_path) {
+            return Err(ConfigError::ForbiddenMountDir {
+                path: mount_path.clone(),
+                reason: "workspace mount must not overlap with sandbox scratch_directory",
+            });
+        }
+        if host.identity.pfx_path.starts_with(mount_path) {
+            return Err(ConfigError::ForbiddenMountDir {
+                path: mount_path.clone(),
+                reason: "workspace mount must not expose host mTLS identity file",
+            });
+        }
+    }
 
     Ok(ResolvedSandbox {
         bwrap_bin: host.sandbox.bwrap_bin.clone(),
@@ -865,6 +922,31 @@ fn resolve_sandbox(
         rlimits,
         env: problem.env.clone(),
     })
+}
+
+fn validate_scratch_dir(path: &Path) -> Result<(), ConfigError> {
+    if !path.is_absolute() {
+        return Err(ConfigError::ForbiddenMountDir {
+            path: path.to_path_buf(),
+            reason: "scratch_directory must be absolute",
+        });
+    }
+    if path
+        .components()
+        .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
+    {
+        return Err(ConfigError::ForbiddenMountDir {
+            path: path.to_path_buf(),
+            reason: "scratch_directory must not contain '.' or '..' segments",
+        });
+    }
+    if path == Path::new("/") {
+        return Err(ConfigError::ForbiddenMountDir {
+            path: path.to_path_buf(),
+            reason: "scratch_directory cannot be '/'",
+        });
+    }
+    Ok(())
 }
 
 fn resolve_mcp_servers(
@@ -1497,13 +1579,14 @@ pub fn validate_mount_dir(path: &Path, username: &str) -> Result<(), ConfigError
         });
     }
 
-    if FORBIDDEN_SYSTEM_DIRS
-        .iter()
-        .any(|&sys| Path::new(sys) == path)
+    if FORBIDDEN_EXACT_DIRS.iter().any(|&sys| Path::new(sys) == path)
+        || FORBIDDEN_SYSTEM_SUBTREES
+            .iter()
+            .any(|&sys| path.starts_with(sys))
     {
         return Err(ConfigError::ForbiddenMountDir {
             path: path.to_path_buf(),
-            reason: "mounting a system root directory is forbidden",
+            reason: "mounting a system directory is forbidden",
         });
     }
 
@@ -1512,6 +1595,16 @@ pub fn validate_mount_dir(path: &Path, username: &str) -> Result<(), ConfigError
         return Err(ConfigError::ForbiddenMountDir {
             path: path.to_path_buf(),
             reason: "mounting the user's home directory directly is forbidden; select a project subdirectory",
+        });
+    }
+
+    if FORBIDDEN_HOME_SUBDIRS
+        .iter()
+        .any(|sub| path.starts_with(user_home.join(sub)))
+    {
+        return Err(ConfigError::ForbiddenMountDir {
+            path: path.to_path_buf(),
+            reason: "mounting sensitive credential/config directories under home is forbidden",
         });
     }
 

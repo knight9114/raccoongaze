@@ -181,8 +181,16 @@ pub trait SwarmStore: Send + Sync {
         problem_id: &ProblemId,
     ) -> impl Future<Output = Result<ProblemDetailView, StoreError>> + Send;
 
+    fn fail_planner_turn(
+        &self,
+        problem_id: &ProblemId,
+        turn_number: u64,
+        error: String,
+    ) -> impl Future<Output = Result<(ProblemAggregate, Vec<OutboxEnvelope>), StoreError>> + Send;
+
     fn get_task_spec(
         &self,
+        problem_id: &ProblemId,
         task_id: &TaskId,
     ) -> impl Future<Output = Result<TaskSpec, StoreError>> + Send;
 }

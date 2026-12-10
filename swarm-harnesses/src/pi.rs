@@ -131,17 +131,32 @@ impl HarnessAdapter for PiAdapter {
             }
             Some("message_end") => {
                 let msg = val.get("message").unwrap_or(&Value::Null);
-                if msg.get("role").and_then(Value::as_str) == Some("assistant")
-                    && let Some(text) = extract_pi_assistant_text(msg)
-                {
-                    if msg.get("stopReason").and_then(Value::as_str) == Some("toolUse") {
-                        return vec![HarnessEvent::AssistantText(text)];
+                if msg.get("role").and_then(Value::as_str) == Some("assistant") {
+                    let stop_reason = msg.get("stopReason").and_then(Value::as_str);
+                    if stop_reason == Some("error") {
+                        let err_text = extract_pi_assistant_text(msg)
+                            .or_else(|| {
+                                msg.get("errorMessage")
+                                    .and_then(Value::as_str)
+                                    .map(String::from)
+                            })
+                            .unwrap_or_else(|| "pi assistant error".into());
+                        return vec![HarnessEvent::FinalOutput {
+                            text: err_text,
+                            structured: None,
+                            is_error: true,
+                        }];
                     }
-                    return vec![HarnessEvent::FinalOutput {
-                        structured: serde_json::from_str::<Value>(&text).ok(),
-                        text,
-                        is_error: false,
-                    }];
+                    if let Some(text) = extract_pi_assistant_text(msg) {
+                        if stop_reason == Some("toolUse") {
+                            return vec![HarnessEvent::AssistantText(text)];
+                        }
+                        return vec![HarnessEvent::FinalOutput {
+                            structured: serde_json::from_str::<Value>(&text).ok(),
+                            text,
+                            is_error: false,
+                        }];
+                    }
                 }
                 vec![HarnessEvent::Ignored]
             }

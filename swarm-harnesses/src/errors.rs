@@ -8,7 +8,4 @@ pub enum HarnessError {
 
     #[error("failed to serialize harness config '{file}': {reason}")]
     ConfigSerialize { file: &'static str, reason: String },
-
-    #[error("invalid staged relative path '{0}'")]
-    InvalidStagedPath(String),
 }

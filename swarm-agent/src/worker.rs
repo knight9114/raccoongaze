@@ -1,0 +1,252 @@
+use std::sync::Arc;
+use tokio::sync::oneshot;
+use uuid::Uuid;
+
+use swarm_core::config::effective::EffectiveAuditorConfig;
+use swarm_core::config::host::HostSecrets;
+use swarm_core::config::primitives::AgentRole;
+use swarm_core::protocol::{AuditDecision, ProblemId, TaskId};
+use swarm_core::state::TaskFailureReason;
+use swarm_harnesses::requires_runtime_audit;
+use swarm_store::{WorkerClaimOutcome, WorkerCompletion};
+
+use crate::auditor::{RuntimeAuditParams, audit_runtime_tool_call};
+use crate::client::ControlPlaneClient;
+use crate::errors::AgentError;
+use crate::exec::{run_sandboxed_harness, ExecOutcome, SandboxRunParams, ToolHookAction};
+use crate::prompts::{worker_system_prompt, worker_task_prompt};
+
+/// Handles `SseEvent::DispatchWorker`: claims the task (receiving frozen `EffectiveWorkerConfig`),
+/// streams harness stdout with live runtime auditing, handles external `KillWorker` cancellation,
+/// and reports `WorkerCompletion` back to `swarm-server`.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_worker_task(
+    client: &ControlPlaneClient,
+    secrets: &HostSecrets,
+    problem_id: &ProblemId,
+    task_id: &TaskId,
+    kill_rx: oneshot::Receiver<String>,
+    resolve_auditor: impl Fn(&swarm_core::config::jobs::ProblemSpec) -> Result<EffectiveAuditorConfig, AgentError>,
+) -> Result<(), AgentError> {
+    let Some(claim_outcome) = client.claim_worker_task(problem_id, task_id).await? else {
+        tracing::debug!(task = %task_id.0, "worker task already claimed or cancelled");
+        return Ok(());
+    };
+
+    let cfg = match claim_outcome {
+        WorkerClaimOutcome::Claimed {
+            effective_config, ..
+        } => effective_config,
+        WorkerClaimOutcome::RejectedByPolicy { error, .. } => {
+            tracing::warn!(task = %task_id.0, %error, "worker task rejected by latest policy at claim");
+            return Ok(());
+        }
+    };
+
+    // Resolve the Auditor config upfront if runtime tool auditing is active for this worker.
+    let setup: Result<_, AgentError> = async {
+        let view = client.get_problem_view(problem_id).await?;
+        let task_spec = client.get_task_spec(problem_id, task_id).await?;
+        let audit_cfg = cfg.runtime_audit();
+        let auditor_cfg = if audit_cfg.enabled {
+            Some(Arc::new(resolve_auditor(&view.spec)?))
+        } else {
+            None
+        };
+        Ok((view, task_spec, auditor_cfg))
+    }
+    .await;
+
+    let (view, task_spec, auditor_cfg) = match setup {
+        Ok(v) => v,
+        Err(err) => {
+            let _ = client
+                .complete_worker_task(
+                    problem_id,
+                    task_id,
+                    &WorkerCompletion::Failed {
+                        reason: TaskFailureReason::ExecutionFailed {
+                            error: format!("worker setup failed after claim: {err}"),
+                        },
+                        output_text: None,
+                        audit_trace: None,
+                    },
+                )
+                .await;
+            return Err(err);
+        }
+    };
+
+    let audit_cfg = cfg.runtime_audit();
+    let reviewed_tools = Arc::new(audit_cfg.reviewed_tools.clone());
+    let fail_closed = audit_cfg.fail_closed_on_error;
+    let problem_spec = Arc::new(view.spec.clone());
+    let task_spec_arc = Arc::new(task_spec.clone());
+    let secrets_arc = Arc::new(secrets.clone());
+    let sys_prompt = worker_system_prompt(&task_spec);
+    let task_prompt = worker_task_prompt(&view.spec, &task_spec);
+    let run_id = format!("work-{}-{}", task_id.0, Uuid::now_v7());
+
+    let exec_result = run_sandboxed_harness(
+        SandboxRunParams {
+            run_id: &run_id,
+            role: AgentRole::Worker,
+            model: cfg.model(),
+            upstream: cfg.upstream(),
+            harness: cfg.harness(),
+            sandbox: cfg.sandbox(),
+            secrets,
+            project_dir: cfg.project_dir(),
+            project_access: cfg.fs_access_mode(),
+            output_schema: None,
+            planner_capabilities: None,
+            system_prompt: Some(&sys_prompt),
+            prompt: &task_prompt,
+            timeout_secs: cfg.timeout_secs(),
+        },
+        Some(kill_rx),
+        |tool_call| {
+            let client = client.clone();
+            let secrets = secrets.clone();
+            let auditor_cfg = auditor_cfg.clone();
+            let problem_id = problem_id.clone();
+            let task_id = task_id.clone();
+            let problem_spec = view.spec.clone();
+            let task_spec = task_spec.clone();
+            let reviewed_tools = audit_cfg.reviewed_tools.clone();
+            let fail_closed = audit_cfg.fail_closed_on_error;
+
+            async move {
+                let Some(auditor) = auditor_cfg else {
+                    return ToolHookAction::Continue;
+                };
+                if !requires_runtime_audit(tool_call.classification, &reviewed_tools) {
+                    return ToolHookAction::Continue;
+                }
+
+                tracing::info!(
+                    task = %task_id.0,
+                    tool = %tool_call.raw_tool_name,
+                    "auditing live worker tool call"
+                );
+
+                match audit_runtime_tool_call(RuntimeAuditParams {
+                    client: &client,
+                    auditor_cfg: &auditor,
+                    secrets: &secrets,
+                    problem_id: &problem_id,
+                    task_id: &task_id,
+                    problem_spec: &problem_spec,
+                    task_spec: &task_spec,
+                    tool_call: &tool_call,
+                    fail_closed_on_error: fail_closed,
+                })
+                .await
+                {
+                    Ok(out) => match out.decision {
+                        AuditDecision::Approved => ToolHookAction::Continue,
+                        AuditDecision::Denied { reason, .. } => ToolHookAction::Abort {
+                            reason,
+                            audit_trace: Some(out.trace),
+                            is_auditor_error: false,
+                        },
+                    },
+                    Err(err) if fail_closed => ToolHookAction::Abort {
+                        reason: format!("runtime auditor failed (fail-closed): {err}"),
+                        audit_trace: Some(serde_json::json!({ "error": err.to_string() })),
+                        is_auditor_error: true,
+                    },
+                    Err(err) => {
+                        tracing::warn!(
+                            task = %task_id.0,
+                            error = %err,
+                            "runtime auditor errored (fail_closed_on_error=false); continuing"
+                        );
+                        ToolHookAction::Continue
+                    }
+                }
+            }
+        },
+    )
+    .await;
+
+    let completion = match exec_result {
+        Ok(ExecOutcome::Completed {
+            exit_code: Some(0),
+            result: Some(res),
+            ..
+        }) if !res.is_error => WorkerCompletion::Completed {
+            output_text: res.text,
+        },
+        Ok(ExecOutcome::Completed {
+            exit_code,
+            result,
+            stderr_tail,
+        }) => {
+            let output_text = result.as_ref().map(|r| r.text.clone());
+            let mut parts = Vec::new();
+            if exit_code != Some(0) {
+                parts.push(format!("exit_code={exit_code:?}"));
+            }
+            if let Some(res) = &result
+                && res.is_error
+            {
+                parts.push(format!("harness_error={}", res.text));
+            }
+            if !stderr_tail.is_empty() {
+                parts.push(format!("stderr={stderr_tail}"));
+            }
+            let error = if parts.is_empty() {
+                "worker exited with no output".to_string()
+            } else {
+                parts.join("; ")
+            };
+            WorkerCompletion::Failed {
+                reason: TaskFailureReason::ExecutionFailed { error },
+                output_text,
+                audit_trace: None,
+            }
+        }
+        Ok(ExecOutcome::AbortedByToolHook {
+            reason,
+            partial_output,
+            audit_trace,
+            is_auditor_error,
+        }) => {
+            let failure_reason = if is_auditor_error {
+                TaskFailureReason::AuditorErrorFailClosed { error: reason }
+            } else {
+                TaskFailureReason::RuntimeAuditKilled { reason }
+            };
+            WorkerCompletion::Failed {
+                reason: failure_reason,
+                output_text: partial_output,
+                audit_trace,
+            }
+        }
+        Ok(ExecOutcome::Cancelled { partial_output, .. }) => WorkerCompletion::Cancelled {
+            output_text: partial_output,
+        },
+        Ok(ExecOutcome::TimedOut {
+            timeout_secs: _,
+            partial_output,
+        }) => WorkerCompletion::Failed {
+            reason: TaskFailureReason::TimedOut,
+            output_text: partial_output,
+            audit_trace: None,
+        },
+        Err(err) => WorkerCompletion::Failed {
+            reason: TaskFailureReason::ExecutionFailed {
+                error: err.to_string(),
+            },
+            output_text: None,
+            audit_trace: None,
+        },
+    };
+
+    client
+        .complete_worker_task(problem_id, task_id, &completion)
+        .await?;
+    tracing::info!(task = %task_id.0, "reported worker task completion");
+    Ok(())
+}

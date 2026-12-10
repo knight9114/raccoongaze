@@ -16,7 +16,7 @@ use swarm_core::{
     },
     state::{
         Effect, PlannerStatus, PlannerTurnOutcome, ProblemAggregate, ProblemEvent, ProblemStatus,
-        ProposedTask, TaskDenialReason, TaskFailureReason,
+        ProposedTask, TaskDenialReason, TaskFailureReason, TaskState, TransitionError,
     },
 };
 use uuid::Uuid;
@@ -161,6 +161,18 @@ impl SwarmStore for SqliteStore {
         let policy = load_latest_policy(&mut tx).await?;
         let (mut agg, problem_spec) = load_problem_with_spec(&mut tx, problem_id).await?;
         let loaded_rev = agg.revision;
+        let task_record = agg
+            .tasks
+            .get(task_id)
+            .ok_or_else(|| TransitionError::UnknownTaskId(task_id.clone()))?;
+        if !matches!(task_record.state, TaskState::Dispatched) {
+            return Err(StoreError::Transition(
+                TransitionError::InvalidTaskTransition {
+                    task_id: task_id.clone(),
+                    state: task_record.state.clone(),
+                },
+            ));
+        }
 
         let (host_profile, host_hash) =
             load_current_node_profile(&mut tx, &agg.target_node_id).await?;
@@ -492,7 +504,26 @@ impl SwarmStore for SqliteStore {
         let mut agg = load_problem_aggregate(&mut tx, problem_id).await?;
         let loaded_rev = agg.revision;
 
-        let event = match completion {
+        let event = match &completion {
+            WorkerCompletion::Completed { .. } => ProblemEvent::WorkerCompleted {
+                task_id: task_id.clone(),
+            },
+            WorkerCompletion::Failed { reason, .. } => ProblemEvent::WorkerFailed {
+                task_id: task_id.clone(),
+                reason: reason.clone(),
+            },
+            WorkerCompletion::Cancelled { .. } => ProblemEvent::WorkerCancelled {
+                task_id: task_id.clone(),
+            },
+        };
+
+        let effects = agg.apply(event)?;
+        if agg.revision == loaded_rev {
+            // Benign idempotent/late event: do not overwrite task_runs or emit outbox noise.
+            return Ok((agg, Vec::new()));
+        }
+
+        match completion {
             WorkerCompletion::Completed { output_text } => {
                 sqlx::query(
                     "UPDATE task_runs
@@ -505,10 +536,6 @@ impl SwarmStore for SqliteStore {
                 .bind(&task_id.0)
                 .execute(&mut *tx)
                 .await?;
-
-                ProblemEvent::WorkerCompleted {
-                    task_id: task_id.clone(),
-                }
             }
             WorkerCompletion::Failed {
                 reason,
@@ -543,14 +570,8 @@ impl SwarmStore for SqliteStore {
                 .bind(&task_id.0)
                 .execute(&mut *tx)
                 .await?;
-
-                ProblemEvent::WorkerFailed {
-                    task_id: task_id.clone(),
-                    reason,
-                }
             }
             WorkerCompletion::Cancelled { output_text } => {
-                // `task_runs` may not exist yet if cancelled while Dispatched; 0 rows updated is fine.
                 sqlx::query(
                     "UPDATE task_runs
                      SET output_text = COALESCE(?, output_text),
@@ -561,14 +582,9 @@ impl SwarmStore for SqliteStore {
                 .bind(&task_id.0)
                 .execute(&mut *tx)
                 .await?;
-
-                ProblemEvent::WorkerCancelled {
-                    task_id: task_id.clone(),
-                }
             }
-        };
+        }
 
-        let effects = agg.apply(event)?;
         save_problem_aggregate(&mut tx, &agg, loaded_rev).await?;
         let outbox = persist_effects_to_outbox(&mut tx, &agg, &effects).await?;
         tx.commit().await?;
@@ -800,13 +816,7 @@ impl SwarmStore for SqliteStore {
         let task_rows = sqlx::query(
             r#"
             SELECT t.id, t.spec_json, tr.output_text, t.created_at,
-                   COALESCE(tr.finished_at, tr.started_at, t.created_at) AS updated_at,
-                   CASE
-                       WHEN tr.task_id IS NULL THEN 'pending'
-                       WHEN tr.finished_at IS NULL THEN 'running'
-                       WHEN tr.audit_failed = 1 THEN 'audit_failed'
-                       ELSE 'finished'
-                   END AS run_state
+                   COALESCE(tr.finished_at, tr.started_at, t.created_at) AS updated_at
             FROM tasks t
             LEFT JOIN task_runs tr ON tr.task_id = t.id
             WHERE t.problem_id = ?1
@@ -819,12 +829,44 @@ impl SwarmStore for SqliteStore {
 
         let mut tasks = Vec::with_capacity(task_rows.len());
         for row in task_rows {
+            let task_id = TaskId(row.try_get("id")?);
             let task_spec: TaskSpec =
                 serde_json::from_str(&row.try_get::<String, _>("spec_json")?)?;
+            let state = match aggregate.tasks.get(&task_id).map(|t| &t.state) {
+                Some(TaskState::AuditingProposal) => "auditing_proposal".to_string(),
+                Some(TaskState::Queued) => "queued".to_string(),
+                Some(TaskState::Dispatched) => "dispatched".to_string(),
+                Some(TaskState::Running) => "running".to_string(),
+                Some(TaskState::Cancelling) => "cancelling".to_string(),
+                Some(TaskState::Completed) => "completed".to_string(),
+                Some(TaskState::Cancelled) => "cancelled".to_string(),
+                Some(TaskState::Denied { reason }) => match reason {
+                    TaskDenialReason::PreAuditDenied { reason } => {
+                        format!("denied (pre_audit): {reason}")
+                    }
+                    TaskDenialReason::PolicyConfigRejected { error } => {
+                        format!("denied (policy): {error}")
+                    }
+                },
+                Some(TaskState::Failed { reason }) => match reason {
+                    TaskFailureReason::RuntimeAuditKilled { reason } => {
+                        format!("failed (runtime_audit_killed): {reason}")
+                    }
+                    TaskFailureReason::AuditorErrorFailClosed { error } => {
+                        format!("failed (auditor_error): {error}")
+                    }
+                    TaskFailureReason::TimedOut => "failed (timed_out)".to_string(),
+                    TaskFailureReason::ExecutionFailed { error } => {
+                        format!("failed (execution): {error}")
+                    }
+                },
+                None => "unknown".to_string(),
+            };
+
             tasks.push(TaskRecord {
-                task_id: TaskId(row.try_get("id")?),
+                task_id,
                 spec: task_spec,
-                state: row.try_get("run_state")?,
+                state,
                 output: row.try_get("output_text")?,
                 created_at: row.try_get("created_at")?,
                 updated_at: row.try_get("updated_at")?,
@@ -886,15 +928,64 @@ impl SwarmStore for SqliteStore {
         })
     }
 
-    async fn get_task_spec(&self, task_id: &TaskId) -> Result<TaskSpec, StoreError> {
+    async fn get_task_spec(
+        &self,
+        problem_id: &ProblemId,
+        task_id: &TaskId,
+    ) -> Result<TaskSpec, StoreError> {
         let mut conn = self.pool.acquire().await?;
-        let json: Option<String> = sqlx::query_scalar("SELECT spec_json FROM tasks WHERE id = ?1")
-            .bind(&task_id.0)
-            .fetch_optional(&mut *conn)
-            .await?;
+        let json: Option<String> =
+            sqlx::query_scalar("SELECT spec_json FROM tasks WHERE id = ?1 AND problem_id = ?2")
+                .bind(&task_id.0)
+                .bind(&problem_id.0)
+                .fetch_optional(&mut *conn)
+                .await?;
 
         let json = json.ok_or_else(|| StoreError::NotFound(format!("task '{}'", task_id.0)))?;
         Ok(serde_json::from_str(&json)?)
+    }
+
+    async fn fail_planner_turn(
+        &self,
+        problem_id: &ProblemId,
+        turn_number: u64,
+        error: String,
+    ) -> Result<(ProblemAggregate, Vec<OutboxEnvelope>), StoreError> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+
+        let mut agg = load_problem_aggregate(&mut tx, problem_id).await?;
+        let loaded_rev = agg.revision;
+
+        match agg.planner {
+            PlannerStatus::Running { turn, .. } if turn == turn_number => {}
+            PlannerStatus::Running { turn, .. } => {
+                return Err(StoreError::TurnMismatch {
+                    problem_id: problem_id.clone(),
+                    expected_turn: turn,
+                    actual_turn: turn_number,
+                });
+            }
+            _ => {
+                return Err(StoreError::Transition(TransitionError::PlannerNotRunning));
+            }
+        }
+
+        sqlx::query(
+            "UPDATE planner_turns
+             SET finished_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+             WHERE problem_id = ? AND turn_number = ?",
+        )
+        .bind(&problem_id.0)
+        .bind(turn_number as i64)
+        .execute(&mut *tx)
+        .await?;
+
+        let effects = agg.apply(ProblemEvent::PlannerTurnFailed { error })?;
+        save_problem_aggregate(&mut tx, &agg, loaded_rev).await?;
+        let outbox = persist_effects_to_outbox(&mut tx, &agg, &effects).await?;
+        tx.commit().await?;
+
+        Ok((agg, outbox))
     }
 }
 

@@ -97,6 +97,7 @@ impl HarnessAdapter for CodexAdapter {
             Some(sys) => format!("{sys}\n\n{prompt}", prompt = req.prompt),
             None => req.prompt.to_string(),
         };
+        args.push("--".into());
         args.push(combined_prompt);
 
         let mut env = BTreeMap::new();

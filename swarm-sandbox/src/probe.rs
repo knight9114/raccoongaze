@@ -33,7 +33,12 @@ pub async fn probe_host_sandbox(
 }
 
 async fn run_version(bin: &Path) -> Result<String, SandboxError> {
-    let out = Command::new(bin).arg("--version").output().await?;
+    let out = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        Command::new(bin).arg("--version").output(),
+    )
+    .await
+    .map_err(|_| SandboxError::ProbeFailed(format!("{} --version timed out", bin.display())))??;
     if !out.status.success() {
         return Err(SandboxError::ProbeFailed(format!(
             "{} --version exited with {}",

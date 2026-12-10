@@ -87,9 +87,9 @@ async fn get_problem_view<S: SwarmStore>(
 
 async fn get_task_spec<S: SwarmStore>(
     State(state): State<AppState<S>>,
-    Path((_problem_id, task_id)): Path<(ProblemId, TaskId)>,
+    Path((problem_id, task_id)): Path<(ProblemId, TaskId)>,
 ) -> Result<Json<TaskSpec>, ApiError> {
-    Ok(Json(state.store.get_task_spec(&task_id).await?))
+    Ok(Json(state.store.get_task_spec(&problem_id, &task_id).await?))
 }
 
 #[derive(Deserialize)]
@@ -230,16 +230,12 @@ async fn complete_planner_turn<S: SwarmStore>(
 
 async fn fail_planner_turn<S: SwarmStore>(
     State(state): State<AppState<S>>,
-    Path((problem_id, _turn)): Path<(ProblemId, u64)>,
+    Path((problem_id, turn)): Path<(ProblemId, u64)>,
     Json(req): Json<FailPlannerTurnRequest>,
 ) -> Result<Json<ProblemAggregate>, ApiError> {
     let (agg, outbox) = state
         .store
-        .apply_problem_event(
-            &problem_id,
-            None,
-            ProblemEvent::PlannerTurnFailed { error: req.error },
-        )
+        .fail_planner_turn(&problem_id, turn, req.error)
         .await?;
     state.hub.publish_all(outbox);
     Ok(Json(agg))
@@ -274,9 +270,11 @@ async fn complete_worker_task<S: SwarmStore>(
 
 async fn record_audit_event<S: SwarmStore>(
     State(state): State<AppState<S>>,
-    Path((_problem_id, _task_id)): Path<(ProblemId, TaskId)>,
-    Json(event): Json<NewAuditEvent>,
+    Path((problem_id, task_id)): Path<(ProblemId, TaskId)>,
+    Json(mut event): Json<NewAuditEvent>,
 ) -> Result<Json<AuditEventResult>, ApiError> {
+    event.problem_id = problem_id;
+    event.task_id = task_id;
     let res = state.store.record_audit_event(event).await?;
     state.hub.publish_all(res.outbox.clone());
     Ok(Json(res))

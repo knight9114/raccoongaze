@@ -7,7 +7,7 @@ pub fn classify_tool_name(raw_name: &str, input: &Value) -> ToolClassification {
     let lower = raw_name.to_ascii_lowercase();
 
     // 1. MCP tools across Claude (`mcp__server__tool`), Codex (`mcp_tool_call`), and Pi (`mcp_*`)
-    if lower.starts_with("mcp__") || lower == "mcp_tool_call" || lower.starts_with("mcp_") {
+    if lower.starts_with("mcp_") {
         return ToolClassification::Category(ToolCategory::McpTool);
     }
 
@@ -71,13 +71,23 @@ pub fn classify_tool_name(raw_name: &str, input: &Value) -> ToolClassification {
 }
 
 fn is_file_delete_payload(input: &Value) -> bool {
-    // Codex `file_change` items carry `changes: [{ "path": ..., "kind": "delete" | "update" | "add" }]`
     if let Some(changes) = input.get("changes").and_then(Value::as_array) {
         return changes
             .iter()
             .any(|c| c.get("kind").and_then(Value::as_str) == Some("delete"));
     }
-    input.get("kind").and_then(Value::as_str) == Some("delete")
+    if input.get("kind").and_then(Value::as_str) == Some("delete") {
+        return true;
+    }
+    // Catch text-based `apply_patch` deletions (`*** Delete File: ...`)
+    for key in ["patch", "input", "diff"] {
+        if let Some(text) = input.get(key).and_then(Value::as_str)
+            && text.contains("*** Delete File:")
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// Helper for `swarm-agent`: decides whether a normalized tool call requires Auditor review.
