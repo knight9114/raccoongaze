@@ -61,7 +61,7 @@ fn reject_if_nfs(db_path: &Path) -> Result<(), StoreError> {
         .unwrap_or(Path::new("."));
 
     if let Ok(stat) = rustix::fs::statfs(check_dir)
-        && (stat.f_type as i64) == NFS_SUPER_MAGIC
+        && stat.f_type == NFS_SUPER_MAGIC
     {
         return Err(StoreError::NfsDatabaseUnsupported(db_path.to_path_buf()));
     }
