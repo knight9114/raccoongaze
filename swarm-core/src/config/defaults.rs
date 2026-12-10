@@ -8,6 +8,24 @@ use crate::config::{
     },
 };
 
+const GIB: u64 = 1024 * 1024 * 1024;
+
+// Virtual address space (RLIMIT_AS), not physical RAM.
+// Node 24's undici/llhttp reserves ~10 GiB of PROT_NONE Wasm guard pages
+// on top of V8's 4 GiB pointer-compression cage.
+pub const DEFAULT_MAX_MEMORY_BYTES: u64 = 64 * GIB;
+pub const MIN_MAX_MEMORY_BYTES: u64 = 512 * 1024 * 1024; // 512 MiB
+pub const MAX_MAX_MEMORY_BYTES: u64 = 128 * GIB;
+
+// Multi-hour timeout bounds for large models and deep tasks.
+pub const DEFAULT_TASK_TIMEOUT_SECS: u64 = 30 * 60;      // 30 minutes
+pub const MIN_TASK_TIMEOUT_SECS: u64 = 60;               // 1 minute
+pub const MAX_TASK_TIMEOUT_SECS: u64 = 6 * 60 * 60;      // 6 hours
+
+pub const DEFAULT_PLANNER_TIMEOUT_SECS: u64 = 15 * 60;   // 15 minutes
+pub const MIN_PLANNER_TIMEOUT_SECS: u64 = 60;            // 1 minute
+pub const MAX_PLANNER_TIMEOUT_SECS: u64 = 2 * 60 * 60;   // 2 hours
+
 /// Generates a fail-closed seed `AdminPolicy` v1 for bootstrapping an empty database.
 /// Admins should add their organization's models and corporate upstream host via the UI/CLI.
 pub fn bootstrap_admin_policy(default_base_url: impl Into<String>) -> AdminPolicy {
@@ -54,9 +72,9 @@ pub fn bootstrap_admin_policy(default_base_url: impl Into<String>) -> AdminPolic
         },
         rlimits: RLimitPolicy {
             max_memory_bytes: ScalarPolicy::Bounded {
-                default: 8 * 1024 * 1024 * 1024, // 4 GiB
-                min: Some(512 * 1024 * 1024),    // 512 MiB
-                max: Some(64 * 1024 * 1024 * 1024),
+                default: DEFAULT_MAX_MEMORY_BYTES,
+                min: Some(MIN_MAX_MEMORY_BYTES),
+                max: Some(MAX_MAX_MEMORY_BYTES),
             },
             max_cpu_secs: ScalarPolicy::Bounded {
                 default: 14400,
@@ -86,9 +104,9 @@ pub fn bootstrap_admin_policy(default_base_url: impl Into<String>) -> AdminPolic
                 max: Some(8),
             },
             task_timeout_secs: ScalarPolicy::Bounded {
-                default: 600,
-                min: Some(30),
-                max: Some(3600),
+                default: DEFAULT_TASK_TIMEOUT_SECS,
+                min: Some(MIN_TASK_TIMEOUT_SECS),
+                max: Some(MAX_TASK_TIMEOUT_SECS),
             },
         },
         mcp: McpPolicy {

@@ -2,15 +2,22 @@ pub mod api;
 pub mod errors;
 pub mod sse;
 pub mod state;
+pub mod tls;
 #[cfg(feature = "topcoat-ui")]
 pub mod ui;
 
 use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
 
 use axum::Router;
-use axum::extract::DefaultBodyLimit;
+use axum::extract::{DefaultBodyLimit, Request};
+use hyper::body::Incoming;
+use hyper_util::rt::{TokioExecutor, TokioIo};
 use tokio::net::TcpListener;
+use tokio_rustls::TlsAcceptor;
 use tower_http::trace::TraceLayer;
+use tower_service::Service;
 
 use swarm_store::SwarmStore;
 
@@ -35,16 +42,104 @@ pub async fn serve_with_shutdown<S: SwarmStore + Clone + 'static>(
     let app = build_api_app(state);
     let listener = TcpListener::bind(addr).await?;
     let bound_addr = listener.local_addr()?;
-    tracing::info!(addr = %bound_addr, "swarm-server listening");
+    tracing::info!(addr = %bound_addr, tls = false, "swarm-server listening");
 
     axum::serve(listener, app)
         .with_graceful_shutdown(async move {
             shutdown_signal().await;
             tracing::info!("shutdown signal received; closing SSE streams");
-            // Close all open SSE streams before Axum drains connections.
             let _ = shutdown_tx.send(true);
         })
         .await
+}
+
+pub async fn serve_tls_with_shutdown<S: SwarmStore + Clone + 'static>(
+    addr: SocketAddr,
+    state: AppState<S>,
+    shutdown_tx: tokio::sync::watch::Sender<bool>,
+    tls_config: Arc<rustls::ServerConfig>,
+) -> std::io::Result<()> {
+    let mut shutdown_rx = state.shutdown.clone();
+    let app = build_api_app(state);
+    let tls_acceptor = TlsAcceptor::from(tls_config);
+    let listener = TcpListener::bind(addr).await?;
+    let bound_addr = listener.local_addr()?;
+    tracing::info!(addr = %bound_addr, tls = true, mtls = true, "swarm-server listening");
+
+    tokio::spawn(async move {
+        shutdown_signal().await;
+        tracing::info!("shutdown signal received; closing mTLS connections and SSE streams");
+        let _ = shutdown_tx.send(true);
+    });
+
+    loop {
+        let (tcp, peer) = tokio::select! {
+            res = shutdown_rx.changed() => {
+                if res.is_err() || *shutdown_rx.borrow_and_update() {
+                    break;
+                }
+                continue;
+            }
+            accept_res = listener.accept() => match accept_res {
+                Ok(pair) => pair,
+                Err(err) => {
+                    tracing::warn!(error = %err, "TCP accept error");
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    continue;
+                }
+            },
+        };
+
+        let tls_acceptor = tls_acceptor.clone();
+        let tower_service = app.clone();
+        let mut conn_shutdown = shutdown_rx.clone();
+
+        tokio::spawn(async move {
+            if *conn_shutdown.borrow_and_update() {
+                return;
+            }
+
+            let tls_stream = match tokio::time::timeout(
+                Duration::from_secs(10),
+                tls_acceptor.accept(tcp),
+            )
+            .await
+            {
+                Ok(Ok(s)) => s,
+                Ok(Err(err)) => {
+                    tracing::warn!(%peer, error = %err, "mTLS handshake rejected");
+                    return;
+                }
+                Err(_) => {
+                    tracing::warn!(%peer, "mTLS handshake timed out");
+                    return;
+                }
+            };
+
+            let io = TokioIo::new(tls_stream);
+            let hyper_service = hyper::service::service_fn(move |req: Request<Incoming>| {
+                tower_service.clone().call(req)
+            });
+
+            let builder = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new());
+            let conn = builder.serve_connection_with_upgrades(io, hyper_service);
+            tokio::pin!(conn);
+
+            tokio::select! {
+                res = conn.as_mut() => {
+                    if let Err(err) = res {
+                        tracing::debug!(%peer, error = %err, "mTLS connection ended");
+                    }
+                }
+                _ = conn_shutdown.changed() => {
+                    conn.as_mut().graceful_shutdown();
+                    let _ = tokio::time::timeout(Duration::from_secs(5), conn).await;
+                }
+            }
+        });
+    }
+
+    Ok(())
 }
 
 async fn shutdown_signal() {

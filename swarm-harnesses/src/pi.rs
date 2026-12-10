@@ -143,7 +143,9 @@ impl HarnessAdapter for PiAdapter {
 
         let final_prompt = match req.output_schema {
             Some(schema) => format!(
-                "{prompt}\n\nRespond ONLY with valid JSON conforming to this schema:\n{schema}",
+                "{prompt}\n\nRespond ONLY with a single valid JSON object matching this schema \
+                 (no prose, no markdown fences, and do NOT include JSON Schema keywords such as \
+                 \"type\", \"properties\", \"required\", or \"additionalProperties\"):\n{schema}",
                 prompt = req.prompt
             ),
             None => req.prompt.to_string(),

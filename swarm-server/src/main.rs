@@ -4,8 +4,9 @@ use std::path::PathBuf;
 use tracing_subscriber::EnvFilter;
 
 use swarm_core::config::defaults::bootstrap_admin_policy;
-use swarm_server::serve_with_shutdown;
 use swarm_server::state::AppState;
+use swarm_server::tls::{ServerMtlsPaths, build_mtls_server_config};
+use swarm_server::{serve_tls_with_shutdown, serve_with_shutdown};
 use swarm_store::{SqliteStore, StoreError, SwarmStore, open_sqlite_pool};
 
 const DEFAULT_BIND_ADDR: &str = "127.0.0.1:8090";
@@ -35,6 +36,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .and_then(|v| v.parse().ok())
         .unwrap_or(DEFAULT_BROADCAST_CAPACITY);
 
+    let mtls_paths = load_mtls_paths_from_env()?;
+
     let pool = open_sqlite_pool(&db_path).await?;
     let store = SqliteStore::new(pool);
 
@@ -59,6 +62,30 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let (state, shutdown_tx) = AppState::new(store, broadcast_capacity);
-    serve_with_shutdown(bind_addr, state, shutdown_tx).await?;
+    if let Some(paths) = mtls_paths {
+        let tls_cfg = build_mtls_server_config(&paths)?;
+        serve_tls_with_shutdown(bind_addr, state, shutdown_tx, tls_cfg).await?;
+    } else {
+        serve_with_shutdown(bind_addr, state, shutdown_tx).await?;
+    }
     Ok(())
+}
+
+fn load_mtls_paths_from_env() -> Result<Option<ServerMtlsPaths>, Box<dyn std::error::Error>> {
+    let cert = std::env::var("SWARM_TLS_CERT").ok().filter(|s| !s.trim().is_empty());
+    let key = std::env::var("SWARM_TLS_KEY").ok().filter(|s| !s.trim().is_empty());
+    let ca = std::env::var("SWARM_TLS_CLIENT_CA").ok().filter(|s| !s.trim().is_empty());
+
+    match (cert, key, ca) {
+        (None, None, None) => Ok(None),
+        (Some(cert_pem), Some(key_pem), Some(client_ca_pem)) => Ok(Some(ServerMtlsPaths {
+            cert_pem: PathBuf::from(cert_pem),
+            key_pem: PathBuf::from(key_pem),
+            client_ca_pem: PathBuf::from(client_ca_pem),
+        })),
+        _ => Err(
+            "partial TLS config: set all of SWARM_TLS_CERT, SWARM_TLS_KEY, and SWARM_TLS_CLIENT_CA"
+                .into(),
+        ),
+    }
 }

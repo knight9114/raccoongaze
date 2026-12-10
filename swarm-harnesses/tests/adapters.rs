@@ -348,7 +348,7 @@ fn pi_prepare_stages_models_json_optional_mcp_and_readonly_tools() {
         .last()
         .unwrap();
     assert!(prompt_arg.contains("Review command."));
-    assert!(prompt_arg.contains("Respond ONLY with valid JSON"));
+    assert!(prompt_arg.contains("Respond ONLY with a single valid JSON object"));
 
     assert_eq!(
         ro.env.get("PI_CODING_AGENT_DIR").map(String::as_str),

@@ -226,27 +226,31 @@ pub fn parse_structured_output<T: DeserializeOwned>(
     }
 
     let raw = res.text.trim();
-    if let Ok(parsed) = serde_json::from_str::<T>(raw) {
-        return Ok(parsed);
-    }
+    let mut last_err = match serde_json::from_str::<T>(raw) {
+        Ok(parsed) => return Ok(parsed),
+        Err(e) => e,
+    };
 
     // Try fenced code blocks from last to first (final answer typically comes last).
     for block in extract_fenced_blocks(raw).into_iter().rev() {
-        if let Ok(parsed) = serde_json::from_str::<T>(block) {
-            return Ok(parsed);
+        match serde_json::from_str::<T>(block) {
+            Ok(parsed) => return Ok(parsed),
+            Err(e) => last_err = e,
         }
     }
 
     // Last-resort extraction of outermost JSON object in prose.
     if let (Some(start), Some(end)) = (raw.find('{'), raw.rfind('}'))
         && start < end
-        && let Ok(parsed) = serde_json::from_str::<T>(&raw[start..=end])
     {
-        return Ok(parsed);
+        match serde_json::from_str::<T>(&raw[start..=end]) {
+            Ok(parsed) => return Ok(parsed),
+            Err(e) => last_err = e,
+        }
     }
 
     Err(AgentError::InvalidHarnessOutput(format!(
-        "failed to parse JSON from harness text: {raw}"
+        "failed to parse JSON from harness text ({last_err}): {raw}"
     )))
 }
 

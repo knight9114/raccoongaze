@@ -18,9 +18,9 @@ use crate::prompts::{
     runtime_tool_audit_prompt,
 };
 
-/// Kept comfortably below the 120s synchronous harness hook timeout so the Auditor's
+/// Kept comfortably below the 270s synchronous harness hook timeout so the Auditor's
 /// own deadline fires first, persists the event, and returns a clean fail-closed denial.
-const AUDITOR_TIMEOUT_SECS: u64 = 300;
+const AUDITOR_TIMEOUT_SECS: u64 = 270;
 
 pub struct AuditOutcome {
     pub decision: AuditDecision,
