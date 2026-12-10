@@ -11,7 +11,10 @@ use swarm_core::config::primitives::HostProfileHash;
 use swarm_core::protocol::{MessageId, NodeId, PlannerOutput, ProblemId, TaskId};
 use swarm_core::state::{ProblemAggregate, ProblemEvent};
 use swarm_store::store::{AuditEventResult, ClaimedPlannerTurn, PlannerTurnResult};
-use swarm_store::{NewAuditEvent, NodeSummary, ProblemDetailView, ProblemSummary, SwarmStore, WorkerClaimOutcome, WorkerCompletion};
+use swarm_store::{
+    NewAuditEvent, NodeSummary, ProblemDetailView, ProblemSummary, SwarmStore, WorkerClaimOutcome,
+    WorkerCompletion,
+};
 
 use crate::errors::ApiError;
 use crate::sse::node_events_sse;
@@ -64,35 +67,8 @@ pub struct ListProblemsQuery {
     pub limit: Option<i64>,
 }
 
-async fn list_nodes<S: SwarmStore>(
-    State(state): State<AppState<S>>,
-) -> Result<Json<Vec<NodeSummary>>, ApiError> {
-    Ok(Json(state.store.list_nodes().await?))
-}
-
-async fn list_problems<S: SwarmStore>(
-    State(state): State<AppState<S>>,
-    Query(query): Query<ListProblemsQuery>,
-) -> Result<Json<Vec<ProblemSummary>>, ApiError> {
-    let limit = query.limit.unwrap_or(50);
-    Ok(Json(state.store.list_problems(limit).await?))
-}
-
-async fn get_problem_view<S: SwarmStore>(
-    State(state): State<AppState<S>>,
-    Path(problem_id): Path<ProblemId>,
-) -> Result<Json<ProblemDetailView>, ApiError> {
-    Ok(Json(state.store.get_problem_view(&problem_id).await?))
-}
-
-async fn get_task_spec<S: SwarmStore>(
-    State(state): State<AppState<S>>,
-    Path((problem_id, task_id)): Path<(ProblemId, TaskId)>,
-) -> Result<Json<TaskSpec>, ApiError> {
-    Ok(Json(state.store.get_task_spec(&problem_id, &task_id).await?))
-}
-
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PublishPolicyRequest {
     pub policy: AdminPolicy,
     pub created_by: String,
@@ -105,6 +81,7 @@ pub struct RegisterNodeResponse {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CreateProblemRequest {
     pub target_node_id: NodeId,
     pub created_by: String,
@@ -112,8 +89,10 @@ pub struct CreateProblemRequest {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SubmitMessageRequest {
     pub body: String,
+    #[serde(default)]
     pub expected_revision: Option<u64>,
 }
 
@@ -123,12 +102,14 @@ pub struct SubmitMessageResponse {
     pub aggregate: ProblemAggregate,
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct CancelProblemRequest {
     pub expected_revision: Option<u64>,
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct FailPlannerTurnRequest {
     pub error: String,
 }
@@ -143,12 +124,19 @@ async fn publish_policy<S: SwarmStore>(
     State(state): State<AppState<S>>,
     Json(req): Json<PublishPolicyRequest>,
 ) -> Result<(StatusCode, Json<AdminPolicy>), ApiError> {
+    require_non_empty("created_by", &req.created_by)?;
     let (policy, envelope) = state
         .store
-        .publish_policy(req.policy, &req.created_by)
+        .publish_policy(req.policy, req.created_by.trim())
         .await?;
     state.hub.publish(envelope);
     Ok((StatusCode::CREATED, Json(policy)))
+}
+
+async fn list_nodes<S: SwarmStore>(
+    State(state): State<AppState<S>>,
+) -> Result<Json<Vec<NodeSummary>>, ApiError> {
+    Ok(Json(state.store.list_nodes().await?))
 }
 
 async fn register_node<S: SwarmStore>(
@@ -156,6 +144,10 @@ async fn register_node<S: SwarmStore>(
     Path(node_id): Path<NodeId>,
     Json(profile): Json<HostProfile>,
 ) -> Result<Json<RegisterNodeResponse>, ApiError> {
+    require_identifier("node_id", &node_id.0)?;
+    require_identifier("username", &profile.username)?;
+    require_identifier("hostname", &profile.hostname)?;
+
     let profile_hash = state.store.register_node(&node_id, &profile).await?;
     Ok(Json(RegisterNodeResponse {
         node_id,
@@ -163,16 +155,35 @@ async fn register_node<S: SwarmStore>(
     }))
 }
 
+async fn list_problems<S: SwarmStore>(
+    State(state): State<AppState<S>>,
+    Query(query): Query<ListProblemsQuery>,
+) -> Result<Json<Vec<ProblemSummary>>, ApiError> {
+    let limit = query.limit.unwrap_or(50);
+    Ok(Json(state.store.list_problems(limit).await?))
+}
+
 async fn create_problem<S: SwarmStore>(
     State(state): State<AppState<S>>,
     Json(req): Json<CreateProblemRequest>,
 ) -> Result<(StatusCode, Json<ProblemAggregate>), ApiError> {
+    require_identifier("target_node_id", &req.target_node_id.0)?;
+    require_non_empty("created_by", &req.created_by)?;
+    require_non_empty("spec.statement", &req.spec.statement)?;
+
     let (agg, outbox) = state
         .store
-        .create_problem(&req.target_node_id, &req.created_by, req.spec)
+        .create_problem(&req.target_node_id, req.created_by.trim(), req.spec)
         .await?;
     state.hub.publish_all(outbox);
     Ok((StatusCode::CREATED, Json(agg)))
+}
+
+async fn get_problem_view<S: SwarmStore>(
+    State(state): State<AppState<S>>,
+    Path(problem_id): Path<ProblemId>,
+) -> Result<Json<ProblemDetailView>, ApiError> {
+    Ok(Json(state.store.get_problem_view(&problem_id).await?))
 }
 
 async fn submit_message<S: SwarmStore>(
@@ -180,6 +191,8 @@ async fn submit_message<S: SwarmStore>(
     Path(problem_id): Path<ProblemId>,
     Json(req): Json<SubmitMessageRequest>,
 ) -> Result<Json<SubmitMessageResponse>, ApiError> {
+    require_non_empty("body", &req.body)?;
+
     let (message_id, aggregate, outbox) = state
         .store
         .submit_user_message(&problem_id, req.body, req.expected_revision)
@@ -212,7 +225,9 @@ async fn claim_planner_turn<S: SwarmStore>(
     State(state): State<AppState<S>>,
     Path(problem_id): Path<ProblemId>,
 ) -> Result<Json<ClaimedPlannerTurn>, ApiError> {
-    Ok(Json(state.store.claim_planner_turn(&problem_id).await?))
+    let mut claimed = state.store.claim_planner_turn(&problem_id).await?;
+    state.hub.publish_all(std::mem::take(&mut claimed.outbox));
+    Ok(Json(claimed))
 }
 
 async fn complete_planner_turn<S: SwarmStore>(
@@ -220,11 +235,11 @@ async fn complete_planner_turn<S: SwarmStore>(
     Path((problem_id, turn)): Path<(ProblemId, u64)>,
     Json(output): Json<PlannerOutput>,
 ) -> Result<Json<PlannerTurnResult>, ApiError> {
-    let res = state
+    let mut res = state
         .store
         .complete_planner_turn(&problem_id, turn, output)
         .await?;
-    state.hub.publish_all(res.outbox.clone());
+    state.hub.publish_all(std::mem::take(&mut res.outbox));
     Ok(Json(res))
 }
 
@@ -233,6 +248,7 @@ async fn fail_planner_turn<S: SwarmStore>(
     Path((problem_id, turn)): Path<(ProblemId, u64)>,
     Json(req): Json<FailPlannerTurnRequest>,
 ) -> Result<Json<ProblemAggregate>, ApiError> {
+    require_non_empty("error", &req.error)?;
     let (agg, outbox) = state
         .store
         .fail_planner_turn(&problem_id, turn, req.error)
@@ -241,15 +257,22 @@ async fn fail_planner_turn<S: SwarmStore>(
     Ok(Json(agg))
 }
 
+async fn get_task_spec<S: SwarmStore>(
+    State(state): State<AppState<S>>,
+    Path((problem_id, task_id)): Path<(ProblemId, TaskId)>,
+) -> Result<Json<TaskSpec>, ApiError> {
+    Ok(Json(state.store.get_task_spec(&problem_id, &task_id).await?))
+}
+
 async fn claim_worker_task<S: SwarmStore>(
     State(state): State<AppState<S>>,
     Path((problem_id, task_id)): Path<(ProblemId, TaskId)>,
 ) -> Result<Json<WorkerClaimOutcome>, ApiError> {
-    let outcome = state.store.claim_worker_task(&problem_id, &task_id).await?;
-    match &outcome {
+    let mut outcome = state.store.claim_worker_task(&problem_id, &task_id).await?;
+    match &mut outcome {
         WorkerClaimOutcome::Claimed { outbox, .. }
         | WorkerClaimOutcome::RejectedByPolicy { outbox, .. } => {
-            state.hub.publish_all(outbox.clone());
+            state.hub.publish_all(std::mem::take(outbox));
         }
     }
     Ok(Json(outcome))
@@ -273,9 +296,40 @@ async fn record_audit_event<S: SwarmStore>(
     Path((problem_id, task_id)): Path<(ProblemId, TaskId)>,
     Json(mut event): Json<NewAuditEvent>,
 ) -> Result<Json<AuditEventResult>, ApiError> {
+    if !event.problem_id.0.is_empty() && event.problem_id != problem_id {
+        return Err(ApiError::BadRequest(format!(
+            "body problem_id '{}' does not match path '{}'",
+            event.problem_id, problem_id
+        )));
+    }
+    if !event.task_id.0.is_empty() && event.task_id != task_id {
+        return Err(ApiError::BadRequest(format!(
+            "body task_id '{}' does not match path '{}'",
+            event.task_id, task_id
+        )));
+    }
     event.problem_id = problem_id;
     event.task_id = task_id;
-    let res = state.store.record_audit_event(event).await?;
-    state.hub.publish_all(res.outbox.clone());
+
+    let mut res = state.store.record_audit_event(event).await?;
+    state.hub.publish_all(std::mem::take(&mut res.outbox));
     Ok(Json(res))
+}
+
+fn require_non_empty(field: &str, value: &str) -> Result<(), ApiError> {
+    if value.trim().is_empty() {
+        return Err(ApiError::BadRequest(format!("{field} must not be empty")));
+    }
+    Ok(())
+}
+
+fn require_identifier(field: &str, value: &str) -> Result<(), ApiError> {
+    if value.is_empty()
+        || value
+            .chars()
+            .any(|c| matches!(c, '/' | '\\' | '?' | '#' | '%') || c.is_whitespace() || c.is_control())
+    {
+        return Err(ApiError::BadRequest(format!("invalid {field} '{value}'")));
+    }
+    Ok(())
 }

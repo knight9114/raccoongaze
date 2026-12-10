@@ -5,13 +5,14 @@ use async_stream::stream;
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue};
 use axum::response::sse::{Event, KeepAlive, Sse};
-use axum::response::IntoResponse;
+use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
 use tokio::sync::broadcast::error::RecvError;
 
 use swarm_core::protocol::{NodeId, SseEvent};
 use swarm_store::{OutboxEnvelope, SwarmStore};
 
+use crate::errors::ApiError;
 use crate::state::AppState;
 
 const REPLAY_PAGE_SIZE: i64 = 500;
@@ -27,7 +28,11 @@ pub async fn node_events_sse<S: SwarmStore + Clone + 'static>(
     Path(node_id): Path<NodeId>,
     Query(query): Query<SseQuery>,
     headers: HeaderMap,
-) -> impl IntoResponse {
+) -> Result<Response, ApiError> {
+    if node_id.0.trim().is_empty() {
+        return Err(ApiError::BadRequest("node_id must not be empty".into()));
+    }
+
     // 1. Parse Last-Event-ID header (standard SSE reconnect), fallback to query param, default 0.
     let initial_last_seq = headers
         .get("last-event-id")
@@ -37,7 +42,7 @@ pub async fn node_events_sse<S: SwarmStore + Clone + 'static>(
         .unwrap_or(0)
         .max(0);
 
-    // 2. CRITICAL: Subscribe to broadcast BEFORE reading SQLite so nothing is lost in the gap.
+    // 2. Subscribe to broadcast BEFORE querying SQLite so no commit is missed in the gap.
     let mut rx = state.hub.subscribe();
     let mut shutdown = state.shutdown.clone();
     let store = state.store.clone();
@@ -49,7 +54,7 @@ pub async fn node_events_sse<S: SwarmStore + Clone + 'static>(
         loop {
             if needs_replay {
                 loop {
-                    if *shutdown.borrow() {
+                    if *shutdown.borrow_and_update() {
                         return;
                     }
                     match store
@@ -62,8 +67,9 @@ pub async fn node_events_sse<S: SwarmStore + Clone + 'static>(
                                 if env.seq <= high_water {
                                     continue;
                                 }
+                                // Always advance cursor so an unserializable row cannot spin forever.
+                                high_water = env.seq;
                                 if let Some(sse_ev) = to_axum_event(&env) {
-                                    high_water = env.seq;
                                     yield Ok::<Event, Infallible>(sse_ev);
                                 }
                             }
@@ -84,9 +90,13 @@ pub async fn node_events_sse<S: SwarmStore + Clone + 'static>(
                 }
             }
 
+            if *shutdown.borrow_and_update() {
+                break;
+            }
+
             tokio::select! {
-                _ = shutdown.changed() => {
-                    if *shutdown.borrow() {
+                res = shutdown.changed() => {
+                    if res.is_err() || *shutdown.borrow_and_update() {
                         break;
                     }
                 }
@@ -96,10 +106,9 @@ pub async fn node_events_sse<S: SwarmStore + Clone + 'static>(
                             if env.seq <= high_water || !is_targeted_to_node(&env.event, &node_id) {
                                 continue;
                             }
-                            if let Some(sse_ev) = to_axum_event(&env) {
-                                high_water = env.seq;
-                                yield Ok::<Event, Infallible>(sse_ev);
-                            }
+                            // Drain from SQLite in strict `seq` order so out-of-order broadcast
+                            // scheduling between concurrent writers can never skip an event.
+                            needs_replay = true;
                         }
                         Err(RecvError::Lagged(skipped)) => {
                             tracing::warn!(
@@ -128,7 +137,7 @@ pub async fn node_events_sse<S: SwarmStore + Clone + 'static>(
         .insert("x-accel-buffering", HeaderValue::from_static("no"));
     resp.headers_mut()
         .insert("cache-control", HeaderValue::from_static("no-cache"));
-    resp
+    Ok(resp)
 }
 
 fn is_targeted_to_node(event: &SseEvent, node_id: &NodeId) -> bool {

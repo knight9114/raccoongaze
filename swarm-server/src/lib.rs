@@ -6,16 +6,23 @@ pub mod state;
 pub mod ui;
 
 use std::net::SocketAddr;
+
 use axum::Router;
+use axum::extract::DefaultBodyLimit;
 use tokio::net::TcpListener;
 use tower_http::trace::TraceLayer;
 
 use swarm_store::SwarmStore;
+
 use crate::state::AppState;
+
+/// Upper bound on JSON request payloads (accommodates large worker outputs & audit traces).
+const MAX_REQUEST_BODY_BYTES: usize = 4 * 1024 * 1024;
 
 pub fn build_api_app<S: SwarmStore + Clone + 'static>(state: AppState<S>) -> Router {
     Router::new()
         .nest("/api/v1", api::api_router::<S>())
+        .layer(DefaultBodyLimit::max(MAX_REQUEST_BODY_BYTES))
         .layer(TraceLayer::new_for_http())
         .with_state(state)
 }
@@ -27,11 +34,13 @@ pub async fn serve_with_shutdown<S: SwarmStore + Clone + 'static>(
 ) -> std::io::Result<()> {
     let app = build_api_app(state);
     let listener = TcpListener::bind(addr).await?;
-    tracing::info!(%addr, "swarm-server listening");
+    let bound_addr = listener.local_addr()?;
+    tracing::info!(addr = %bound_addr, "swarm-server listening");
 
     axum::serve(listener, app)
         .with_graceful_shutdown(async move {
             shutdown_signal().await;
+            tracing::info!("shutdown signal received; closing SSE streams");
             // Close all open SSE streams before Axum drains connections.
             let _ = shutdown_tx.send(true);
         })

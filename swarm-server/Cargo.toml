@@ -16,11 +16,11 @@ axum = { version = "0.8", features = ["json", "macros"] }
 futures-util = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
-thiserror = { workspace = true }
 tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 topcoat = { version = "0.9", optional = true }
 tower-http = { version = "0.6", features = ["trace"] }
 tracing = { workspace = true }
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 [dev-dependencies]
 reqwest = { workspace = true, features = ["json", "stream"] }

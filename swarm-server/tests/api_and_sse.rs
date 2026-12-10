@@ -586,3 +586,80 @@ async fn sse_recovers_from_broadcast_lag_via_sqlite_outbox() {
     );
     assert!(received_revisions.windows(2).all(|w| w[0] < w[1]));
 }
+
+// ---------------------------------------------------------------------------
+// Test 4
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn api_rejects_invalid_inputs_and_mismatched_audit_ids() {
+    let server = start_test_server(16).await;
+    let client = http_client();
+
+    client
+        .put(format!("{}/nodes/node-val", server.base_url))
+        .json(&sample_host_profile("box-val"))
+        .send()
+        .await
+        .unwrap();
+
+    // Empty problem statement -> 400
+    let bad_prob = client
+        .post(format!("{}/problems", server.base_url))
+        .json(&json!({
+            "target_node_id": "node-val",
+            "created_by": "ian",
+            "spec": sample_problem_spec("   ")
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_prob.status(), StatusCode::BAD_REQUEST);
+
+    let created: ProblemAggregate = client
+        .post(format!("{}/problems", server.base_url))
+        .json(&json!({
+            "target_node_id": "node-val",
+            "created_by": "ian",
+            "spec": sample_problem_spec("Valid problem")
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    // Empty message body -> 400
+    let bad_msg = client
+        .post(format!(
+            "{}/problems/{}/messages",
+            server.base_url, created.id.0
+        ))
+        .json(&json!({ "body": "   " }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_msg.status(), StatusCode::BAD_REQUEST);
+
+    // Mismatched problem_id in audit event body -> 400
+    let bad_audit = client
+        .post(format!(
+            "{}/problems/{}/tasks/task-1/audit",
+            server.base_url, created.id.0
+        ))
+        .json(&json!({
+            "problem_id": "other-problem",
+            "task_id": "task-1",
+            "phase": "RuntimeTool",
+            "tool_category": null,
+            "policy_version": 1,
+            "host_profile_hash": "sha256:abc",
+            "decision": { "verdict": "approved" },
+            "trace": null
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_audit.status(), StatusCode::BAD_REQUEST);
+}
