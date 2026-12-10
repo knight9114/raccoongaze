@@ -9,6 +9,7 @@ use std::time::Duration;
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::{mpsc, oneshot};
+use tokio::task::JoinHandle;
 
 use swarm_core::config::effective::{
     PlannerCapabilities, ResolvedHarness, ResolvedSandbox, ResolvedUpstream,
@@ -87,6 +88,26 @@ pub enum ExecOutcome {
     },
 }
 
+struct AbortOnDrop<T>(Option<JoinHandle<T>>);
+
+impl<T> AbortOnDrop<T> {
+    fn new(handle: JoinHandle<T>) -> Self {
+        Self(Some(handle))
+    }
+
+    async fn join(mut self) -> Result<T, tokio::task::JoinError> {
+        self.0.take().expect("stderr handle already taken").await
+    }
+}
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+        }
+    }
+}
+
 pub async fn run_sandboxed_harness(
     params: SandboxRunParams<'_>,
     mut kill_rx: Option<oneshot::Receiver<String>>,
@@ -106,42 +127,47 @@ pub async fn run_sandboxed_harness(
         })
         .collect();
 
-    let (abort_tx, mut abort_rx) = mpsc::channel::<HookAbortSignal>(1);
-    let audit_handler: Option<AuditHookHandler> = tool_audit_hook.map(|hook| {
-        let abort_tx = abort_tx.clone();
-        Arc::new(move |req: AuditHookRequest| {
-            let hook = hook.clone();
-            let abort_tx = abort_tx.clone();
-            Box::pin(async move {
-                let classification = classify_tool_name(&req.tool_name, &req.tool_input);
-                let summary = summarize_tool_input(&req.tool_name, &req.tool_input);
-                let tc = NormalizedToolCall {
-                    call_id: req.tool_use_id,
-                    raw_tool_name: req.tool_name,
-                    classification,
-                    summary,
-                    raw_input: req.tool_input,
-                };
+    let (mut abort_rx, audit_handler): (
+        Option<mpsc::Receiver<HookAbortSignal>>,
+        Option<AuditHookHandler>,
+    ) = match tool_audit_hook {
+        Some(hook) => {
+            let (abort_tx, rx) = mpsc::channel::<HookAbortSignal>(1);
+            let handler: AuditHookHandler = Arc::new(move |req: AuditHookRequest| {
+                let hook = hook.clone();
+                let abort_tx = abort_tx.clone();
+                Box::pin(async move {
+                    let classification = classify_tool_name(&req.tool_name, &req.tool_input);
+                    let summary = summarize_tool_input(&req.tool_name, &req.tool_input);
+                    let tc = NormalizedToolCall {
+                        call_id: req.tool_use_id,
+                        raw_tool_name: req.tool_name,
+                        classification,
+                        summary,
+                        raw_input: req.tool_input,
+                    };
 
-                match hook(tc).await {
-                    ToolHookAction::Continue => AuditHookDecision::Allow,
-                    ToolHookAction::Abort {
-                        reason,
-                        audit_trace,
-                        is_auditor_error,
-                    } => {
-                        let _ = abort_tx.try_send(HookAbortSignal {
-                            reason: reason.clone(),
+                    match hook(tc).await {
+                        ToolHookAction::Continue => AuditHookDecision::Allow,
+                        ToolHookAction::Abort {
+                            reason,
                             audit_trace,
                             is_auditor_error,
-                        });
-                        AuditHookDecision::Deny { reason }
+                        } => {
+                            let _ = abort_tx.try_send(HookAbortSignal {
+                                reason: reason.clone(),
+                                audit_trace,
+                                is_auditor_error,
+                            });
+                            AuditHookDecision::Deny { reason }
+                        }
                     }
-                }
-            }) as Pin<Box<dyn Future<Output = AuditHookDecision> + Send>>
-        }) as AuditHookHandler
-    });
-    drop(abort_tx);
+                }) as Pin<Box<dyn Future<Output = AuditHookDecision> + Send>>
+            });
+            (Some(rx), Some(handler))
+        }
+        None => (None, None),
+    };
 
     let mut running = spawn_sandbox(
         SpawnSandboxParams {
@@ -191,7 +217,7 @@ pub async fn run_sandboxed_harness(
         .ok_or_else(|| AgentError::InvalidHarnessOutput("sandbox stderr not piped".into()))?;
 
     // Drain stderr concurrently, keeping the last ~16 KiB so pipe buffers never deadlock.
-    let stderr_task = tokio::spawn(async move {
+    let stderr_task = AbortOnDrop::new(tokio::spawn(async move {
         const MAX_BYTES: usize = 16_384;
         let mut lines = BufReader::new(stderr).lines();
         let mut ring: VecDeque<String> = VecDeque::new();
@@ -209,7 +235,7 @@ pub async fn run_sandboxed_harness(
             }
         }
         ring.into_iter().collect::<Vec<_>>().join("\n")
-    });
+    }));
 
     let mut stdout_lines = BufReader::new(stdout).lines();
     let mut acc = OutputAccumulator::default();
@@ -219,15 +245,18 @@ pub async fn run_sandboxed_harness(
     let early_exit: Result<Option<ExecOutcome>, AgentError> = loop {
         tokio::select! {
             biased;
-            Some(sig) = abort_rx.recv() => {
-                running.kill_process_group();
-                let partial = acc.clone().finish().map(|r| r.text);
-                break Ok(Some(ExecOutcome::AbortedByToolHook {
-                    reason: sig.reason,
-                    partial_output: partial,
-                    audit_trace: sig.audit_trace,
-                    is_auditor_error: sig.is_auditor_error,
-                }));
+            sig_opt = recv_abort(&mut abort_rx) => {
+                if let Some(sig) = sig_opt {
+                    running.kill_process_group();
+                    let partial = acc.clone().finish().map(|r| r.text);
+                    break Ok(Some(ExecOutcome::AbortedByToolHook {
+                        reason: sig.reason,
+                        partial_output: partial,
+                        audit_trace: sig.audit_trace,
+                        is_auditor_error: sig.is_auditor_error,
+                    }));
+                }
+                abort_rx = None;
             }
             _ = &mut deadline => {
                 running.kill_process_group();
@@ -265,20 +294,20 @@ pub async fn run_sandboxed_harness(
     match early_exit {
         Ok(Some(outcome)) => {
             let _ = tokio::time::timeout(Duration::from_secs(5), running.wait()).await;
-            stderr_task.abort();
+            drop(stderr_task);
             return Ok(outcome);
         }
         Err(err) => {
             running.kill_process_group();
             let _ = tokio::time::timeout(Duration::from_secs(5), running.wait()).await;
-            stderr_task.abort();
+            drop(stderr_task);
             return Err(err);
         }
         Ok(None) => {}
     }
 
     let status = running.wait().await?;
-    let stderr_tail = stderr_task.await.unwrap_or_default();
+    let stderr_tail = stderr_task.join().await.unwrap_or_default();
 
     Ok(ExecOutcome::Completed {
         exit_code: status.code(),
@@ -290,6 +319,15 @@ pub async fn run_sandboxed_harness(
 async fn recv_kill(kill_rx: &mut Option<oneshot::Receiver<String>>) -> Option<String> {
     match kill_rx {
         Some(rx) => rx.await.ok(),
+        None => std::future::pending().await,
+    }
+}
+
+async fn recv_abort(
+    abort_rx: &mut Option<mpsc::Receiver<HookAbortSignal>>,
+) -> Option<HookAbortSignal> {
+    match abort_rx {
+        Some(rx) => rx.recv().await,
         None => std::future::pending().await,
     }
 }

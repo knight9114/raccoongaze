@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+
 use reqwest::StatusCode;
 use thiserror::Error;
 
@@ -37,6 +38,9 @@ pub enum AgentError {
 
     #[error("harness produced invalid or empty output: {0}")]
     InvalidHarnessOutput(String),
+
+    #[error("execution cancelled: {0}")]
+    Cancelled(String),
 
     #[error("SSE protocol error: {0}")]
     SseProtocol(String),

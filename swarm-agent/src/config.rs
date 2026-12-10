@@ -1,5 +1,5 @@
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use serde::Deserialize;
 
@@ -19,8 +19,12 @@ use crate::errors::AgentError;
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HostConfigFile {
-    /// Base URL of `swarm-server` (e.g., `"http://127.0.0.1:8090"`).
+    /// Base URL of `swarm-server` (e.g., `"https://swarm.corp.internal"` or `"http://127.0.0.1:8090"`).
     pub server_url: String,
+    /// Present `[identity]` client cert + CA bundle when talking to `swarm-server`.
+    /// Defaults to `true` when `server_url` uses `https://`, `false` for `http://`.
+    #[serde(default)]
+    pub server_mtls: Option<bool>,
     /// Optional explicit node identifier; defaults to `"{username}@{hostname}"`.
     #[serde(default)]
     pub node_id: Option<String>,
@@ -104,6 +108,7 @@ pub enum HostMcpServerFile {
 
 pub struct LoadedHostConfig {
     pub server_url: String,
+    pub server_mtls: bool,
     pub node_id: NodeId,
     pub profile: HostProfile,
     pub secrets: HostSecrets,
@@ -135,31 +140,31 @@ impl HostConfigFile {
             ));
         }
 
+        let server_mtls = self
+            .server_mtls
+            .unwrap_or_else(|| parsed_url.scheme() == "https");
+        if server_mtls && parsed_url.scheme() != "https" {
+            return Err(AgentError::ConfigValidation(
+                "server_mtls = true requires an https:// server_url".into(),
+            ));
+        }
+
         for (field, val) in [("username", &self.username), ("hostname", &self.hostname)] {
-            if val.is_empty()
-                || val
-                    .chars()
-                    .any(|c| matches!(c, '/' | '\\' | '?' | '#' | '%') || c.is_whitespace())
-            {
-                return Err(AgentError::ConfigValidation(format!(
-                    "invalid {field} '{val}'"
-                )));
-            }
+            validate_identifier(field, val)?;
         }
 
         let raw_node_id = self
             .node_id
             .unwrap_or_else(|| format!("{}@{}", self.username, self.hostname));
-        if raw_node_id.is_empty()
-            || raw_node_id
-                .chars()
-                .any(|c| matches!(c, '/' | '?' | '#' | '%' | '\\') || c.is_whitespace())
-        {
-            return Err(AgentError::ConfigValidation(format!(
-                "invalid node_id '{raw_node_id}'"
-            )));
-        }
+        validate_identifier("node_id", &raw_node_id)?;
         let node_id = NodeId(raw_node_id);
+
+        validate_abs_normalized("identity.ca_bundle_path", &self.identity.ca_bundle_path)?;
+        validate_abs_normalized("identity.pfx_path", &self.identity.pfx_path)?;
+        validate_abs_normalized(
+            "sandbox.default_scratch_dir",
+            &probed_sandbox.default_scratch_dir,
+        )?;
 
         let pfx_password = resolve_optional_secret(
             "identity.pfx_password",
@@ -253,11 +258,39 @@ impl HostConfigFile {
 
         Ok(LoadedHostConfig {
             server_url,
+            server_mtls,
             node_id,
             profile,
             secrets,
         })
     }
+}
+
+fn validate_identifier(field: &str, val: &str) -> Result<(), AgentError> {
+    if val.is_empty()
+        || val
+            .chars()
+            .any(|c| matches!(c, '/' | '\\' | '?' | '#' | '%') || c.is_whitespace() || c.is_control())
+    {
+        return Err(AgentError::ConfigValidation(format!(
+            "invalid {field} '{val}'"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_abs_normalized(field: &str, path: &Path) -> Result<(), AgentError> {
+    if !path.is_absolute()
+        || path
+            .components()
+            .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
+    {
+        return Err(AgentError::ConfigValidation(format!(
+            "{field} ('{}') must be an absolute normalized path",
+            path.display()
+        )));
+    }
+    Ok(())
 }
 
 fn resolve_optional_secret(
@@ -373,6 +406,7 @@ mod tests {
 
         let loaded = parsed.into_parts(probed).unwrap();
         assert_eq!(loaded.server_url, "http://127.0.0.1:8090");
+        assert!(!loaded.server_mtls);
         assert_eq!(loaded.node_id, NodeId("ian@workstation-1".into()));
 
         // Verify secrets never appear in serialized HostProfile

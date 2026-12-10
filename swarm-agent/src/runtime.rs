@@ -1,23 +1,63 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
-use tokio::sync::{oneshot, watch, Mutex, RwLock};
 use serde_json::json;
-use swarm_store::{AuditPhase, NewAuditEvent};
+use tokio::sync::{Mutex, Notify, RwLock, oneshot, watch};
 
 use swarm_core::config::host::{HostProfile, HostSecrets};
 use swarm_core::config::policy::AdminPolicy;
 use swarm_core::config::primitives::HostProfileHash;
 use swarm_core::config::resolver::resolve_auditor_config;
 use swarm_core::protocol::{NodeId, ProblemId, SseEvent, TaskId};
+use swarm_store::{AuditPhase, NewAuditEvent};
 
+use crate::auditor::{PreTaskAuditParams, fail_closed_denial, handle_pre_task_audit};
 use crate::client::ControlPlaneClient;
 use crate::errors::AgentError;
 use crate::planner::run_planner_turn;
 use crate::worker::run_worker_task;
-use crate::auditor::{fail_closed_denial, handle_pre_task_audit};
 
+const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
+
+struct PlannerSlot {
+    kill_tx: Option<oneshot::Sender<String>>,
+    rewake_pending: bool,
+}
+
+#[derive(Default)]
+struct ActiveTasks {
+    count: AtomicUsize,
+    idle: Notify,
+}
+
+struct TaskPermit(Arc<ActiveTasks>);
+
+impl ActiveTasks {
+    fn acquire(self: &Arc<Self>) -> TaskPermit {
+        self.count.fetch_add(1, Ordering::SeqCst);
+        TaskPermit(Arc::clone(self))
+    }
+
+    async fn wait_for_zero(&self) {
+        loop {
+            let notified = self.idle.notified();
+            if self.count.load(Ordering::SeqCst) == 0 {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
+
+impl Drop for TaskPermit {
+    fn drop(&mut self) {
+        if self.0.count.fetch_sub(1, Ordering::SeqCst) == 1 {
+            self.0.idle.notify_waiters();
+        }
+    }
+}
 
 #[derive(Clone)]
 pub struct NodeRuntime {
@@ -27,20 +67,23 @@ pub struct NodeRuntime {
     profile_hash: HostProfileHash,
     secrets: Arc<HostSecrets>,
     policy: Arc<RwLock<AdminPolicy>>,
-    active_planners: Arc<Mutex<HashSet<ProblemId>>>,
-    pending_planner_rewakes: Arc<Mutex<HashSet<ProblemId>>>,
-    active_audits: Arc<Mutex<HashSet<TaskId>>>,
+    active_planners: Arc<Mutex<HashMap<ProblemId, PlannerSlot>>>,
+    active_audits: Arc<Mutex<HashMap<TaskId, oneshot::Sender<String>>>>,
     active_workers: Arc<Mutex<HashMap<TaskId, oneshot::Sender<String>>>>,
+    shutting_down: Arc<AtomicBool>,
+    active_tasks: Arc<ActiveTasks>,
 }
 
 impl NodeRuntime {
     pub async fn bootstrap(
         server_url: String,
+        server_mtls: bool,
         node_id: NodeId,
         profile: HostProfile,
         secrets: HostSecrets,
     ) -> Result<Self, AgentError> {
-        let client = ControlPlaneClient::new(server_url)?;
+        let mtls_identity = server_mtls.then_some((&profile.identity, &secrets));
+        let client = ControlPlaneClient::new(server_url, mtls_identity)?;
         let reg = client.register_node(&node_id, &profile).await?;
         let policy = client.latest_policy().await?;
 
@@ -48,6 +91,7 @@ impl NodeRuntime {
             node = %node_id.0,
             profile_hash = %reg.profile_hash.0,
             policy_version = policy.version.0,
+            server_mtls,
             "registered swarm node with control plane"
         );
 
@@ -58,20 +102,22 @@ impl NodeRuntime {
             profile_hash: reg.profile_hash,
             secrets: Arc::new(secrets),
             policy: Arc::new(RwLock::new(policy)),
-            active_planners: Arc::new(Mutex::new(HashSet::new())),
-            pending_planner_rewakes: Arc::new(Mutex::new(HashSet::new())),
-            active_audits: Arc::new(Mutex::new(HashSet::new())),
+            active_planners: Arc::new(Mutex::new(HashMap::new())),
+            active_audits: Arc::new(Mutex::new(HashMap::new())),
             active_workers: Arc::new(Mutex::new(HashMap::new())),
+            shutting_down: Arc::new(AtomicBool::new(false)),
+            active_tasks: Arc::new(ActiveTasks::default()),
         })
     }
 
-    /// Runs the resilient `Last-Event-ID` SSE loop until `shutdown` becomes `true`.
+    /// Runs the resilient `Last-Event-ID` SSE loop until `shutdown` becomes `true`,
+    /// then terminates and drains all active sandboxes cleanly.
     pub async fn run(&self, mut shutdown: watch::Receiver<bool>) {
         let mut last_event_id: i64 = 0;
         let mut backoff = Duration::from_secs(1);
 
-        loop {
-            if *shutdown.borrow() {
+        'outer: loop {
+            if *shutdown.borrow_and_update() {
                 break;
             }
 
@@ -82,7 +128,12 @@ impl NodeRuntime {
             );
 
             let stream_res = tokio::select! {
-                _ = shutdown.changed() => break,
+                res = shutdown.changed() => {
+                    if res.is_err() || *shutdown.borrow_and_update() {
+                        break 'outer;
+                    }
+                    continue;
+                }
                 res = self.client.open_event_stream(&self.node_id, last_event_id) => res,
             };
 
@@ -94,7 +145,11 @@ impl NodeRuntime {
                 Err(err) => {
                     tracing::warn!(error = %err, ?backoff, "SSE connect failed; retrying");
                     tokio::select! {
-                        _ = shutdown.changed() => break,
+                        res = shutdown.changed() => {
+                            if res.is_err() || *shutdown.borrow_and_update() {
+                                break 'outer;
+                            }
+                        }
                         _ = tokio::time::sleep(backoff) => {}
                     }
                     backoff = (backoff * 2).min(Duration::from_secs(30));
@@ -103,11 +158,14 @@ impl NodeRuntime {
             };
 
             loop {
+                if *shutdown.borrow_and_update() {
+                    break 'outer;
+                }
+
                 let next = tokio::select! {
-                    _ = shutdown.changed() => {
-                        if *shutdown.borrow() {
-                            self.kill_all_workers("node shutting down").await;
-                            return;
+                    res = shutdown.changed() => {
+                        if res.is_err() || *shutdown.borrow_and_update() {
+                            break 'outer;
                         }
                         continue;
                     }
@@ -131,7 +189,7 @@ impl NodeRuntime {
             }
         }
 
-        self.kill_all_workers("node shutting down").await;
+        self.shutdown_and_drain("node shutting down").await;
     }
 
     async fn dispatch_event(&self, event: SseEvent) {
@@ -140,27 +198,25 @@ impl NodeRuntime {
                 if self.policy.read().await.version >= version {
                     return;
                 }
-                let rt = self.clone();
-                tokio::spawn(async move {
-                    match rt.client.latest_policy().await {
-                        Ok(latest) => {
-                            let mut guard = rt.policy.write().await;
-                            if latest.version > guard.version {
-                                *guard = latest;
-                                tracing::info!(
-                                    policy_version = guard.version.0,
-                                    "refreshed cached AdminPolicy"
-                                );
-                            }
-                        }
-                        Err(err) => {
-                            tracing::warn!(
-                                error = %err,
-                                "failed to refresh AdminPolicy after PolicyUpdated"
+                // Refresh inline so any subsequent Audit/Dispatch in the same batch sees the new policy.
+                match self.client.latest_policy().await {
+                    Ok(latest) => {
+                        let mut guard = self.policy.write().await;
+                        if latest.version > guard.version {
+                            *guard = latest;
+                            tracing::info!(
+                                policy_version = guard.version.0,
+                                "refreshed cached AdminPolicy"
                             );
                         }
                     }
-                });
+                    Err(err) => {
+                        tracing::warn!(
+                            error = %err,
+                            "failed to refresh AdminPolicy after PolicyUpdated"
+                        );
+                    }
+                }
             }
             SseEvent::WakePlanner {
                 problem_id,
@@ -170,22 +226,30 @@ impl NodeRuntime {
                 if target_node_id != self.node_id {
                     return;
                 }
+                let (kill_tx, mut kill_rx) = oneshot::channel();
                 {
                     let mut active = self.active_planners.lock().await;
-                    if !active.insert(problem_id.clone()) {
-                        // Turn is currently finishing; mark for immediate re-check.
-                        self.pending_planner_rewakes
-                            .lock()
-                            .await
-                            .insert(problem_id);
+                    if let Some(slot) = active.get_mut(&problem_id) {
+                        slot.rewake_pending = true;
                         return;
                     }
+                    active.insert(
+                        problem_id.clone(),
+                        PlannerSlot {
+                            kill_tx: Some(kill_tx),
+                            rewake_pending: false,
+                        },
+                    );
                 }
 
                 let rt = self.clone();
+                let permit = self.active_tasks.acquire();
                 tokio::spawn(async move {
+                    let _permit = permit;
                     loop {
-                        let res = run_planner_turn(&rt.client, &rt.secrets, &problem_id, None).await;
+                        let res =
+                            run_planner_turn(&rt.client, &rt.secrets, &problem_id, Some(kill_rx))
+                                .await;
                         if let Err(err) = res {
                             tracing::error!(
                                 problem = %problem_id.0,
@@ -193,11 +257,23 @@ impl NodeRuntime {
                                 "planner task error"
                             );
                         }
+
                         let mut active = rt.active_planners.lock().await;
-                        let mut pending = rt.pending_planner_rewakes.lock().await;
-                        if !pending.remove(&problem_id) {
+                        if rt.shutting_down.load(Ordering::SeqCst) {
                             active.remove(&problem_id);
                             break;
+                        }
+                        match active.get_mut(&problem_id) {
+                            Some(slot) if slot.rewake_pending => {
+                                slot.rewake_pending = false;
+                                let (next_tx, next_rx) = oneshot::channel();
+                                slot.kill_tx = Some(next_tx);
+                                kill_rx = next_rx;
+                            }
+                            _ => {
+                                active.remove(&problem_id);
+                                break;
+                            }
                         }
                     }
                 });
@@ -210,15 +286,20 @@ impl NodeRuntime {
                 if target_node_id != self.node_id {
                     return;
                 }
+                let (kill_tx, kill_rx) = oneshot::channel();
                 {
                     let mut audits = self.active_audits.lock().await;
-                    if !audits.insert(task_id.clone()) {
+                    if audits.contains_key(&task_id) {
                         return;
                     }
+                    audits.insert(task_id.clone(), kill_tx);
                 }
+
                 let rt = self.clone();
+                let permit = self.active_tasks.acquire();
                 tokio::spawn(async move {
-                    if let Err(err) = rt.run_pre_task_audit(&problem_id, &task_id).await {
+                    let _permit = permit;
+                    if let Err(err) = rt.run_pre_task_audit(&problem_id, &task_id, kill_rx).await {
                         tracing::error!(
                             problem = %problem_id.0,
                             task = %task_id.0,
@@ -241,13 +322,15 @@ impl NodeRuntime {
                 {
                     let mut workers = self.active_workers.lock().await;
                     if workers.contains_key(&task_id) {
-                        return; // Already executing this task
+                        return;
                     }
                     workers.insert(task_id.clone(), kill_tx);
                 }
 
                 let rt = self.clone();
+                let permit = self.active_tasks.acquire();
                 tokio::spawn(async move {
+                    let _permit = permit;
                     let policy_snapshot = rt.policy.read().await.clone();
                     let profile = rt.profile.clone();
                     let hash = rt.profile_hash.clone();
@@ -296,7 +379,9 @@ impl NodeRuntime {
                     // Task was likely cancelled while Dispatched (never claimed locally).
                     // Report Cancelled idempotently so the server frees the Cancelling slot.
                     let client = self.client.clone();
+                    let permit = self.active_tasks.acquire();
                     tokio::spawn(async move {
+                        let _permit = permit;
                         let _ = client
                             .complete_worker_task(
                                 &problem_id,
@@ -315,6 +400,7 @@ impl NodeRuntime {
         &self,
         problem_id: &ProblemId,
         task_id: &TaskId,
+        kill_rx: oneshot::Receiver<String>,
     ) -> Result<(), AgentError> {
         let view = self.client.get_problem_view(problem_id).await?;
         let needs_audit = matches!(
@@ -364,22 +450,55 @@ impl NodeRuntime {
         };
 
         handle_pre_task_audit(
-            &self.client,
-            &auditor_cfg,
-            &self.secrets,
-            problem_id,
-            task_id,
-            &view.spec,
-            &task_spec,
+            PreTaskAuditParams {
+                client: &self.client,
+                auditor_cfg: &auditor_cfg,
+                secrets: &self.secrets,
+                problem_id,
+                task_id,
+                problem_spec: &view.spec,
+                task_spec: &task_spec,
+            },
+            Some(kill_rx),
         )
         .await
     }
 
-    async fn kill_all_workers(&self, reason: &str) {
-        let mut workers = self.active_workers.lock().await;
-        for (task_id, tx) in workers.drain() {
-            tracing::info!(task = %task_id.0, %reason, "terminating worker on shutdown");
-            let _ = tx.send(reason.to_string());
+    async fn shutdown_and_drain(&self, reason: &str) {
+        self.shutting_down.store(true, Ordering::SeqCst);
+
+        {
+            let mut planners = self.active_planners.lock().await;
+            for (problem_id, slot) in planners.drain() {
+                if let Some(tx) = slot.kill_tx {
+                    tracing::info!(problem = %problem_id.0, %reason, "terminating planner on shutdown");
+                    let _ = tx.send(reason.to_string());
+                }
+            }
+        }
+        {
+            let mut audits = self.active_audits.lock().await;
+            for (task_id, tx) in audits.drain() {
+                tracing::info!(task = %task_id.0, %reason, "terminating pre-task audit on shutdown");
+                let _ = tx.send(reason.to_string());
+            }
+        }
+        {
+            let mut workers = self.active_workers.lock().await;
+            for (task_id, tx) in workers.drain() {
+                tracing::info!(task = %task_id.0, %reason, "terminating worker on shutdown");
+                let _ = tx.send(reason.to_string());
+            }
+        }
+
+        if tokio::time::timeout(SHUTDOWN_DRAIN_TIMEOUT, self.active_tasks.wait_for_zero())
+            .await
+            .is_err()
+        {
+            tracing::warn!(
+                remaining = self.active_tasks.count.load(Ordering::SeqCst),
+                "timed out waiting for active tasks to drain on shutdown"
+            );
         }
     }
 }

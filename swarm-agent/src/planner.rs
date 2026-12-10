@@ -7,7 +7,7 @@ use swarm_core::protocol::{PlannerOutput, ProblemId};
 
 use crate::client::ControlPlaneClient;
 use crate::errors::AgentError;
-use crate::exec::{run_sandboxed_harness, ExecOutcome, SandboxRunParams};
+use crate::exec::{ExecOutcome, SandboxRunParams, run_sandboxed_harness};
 use crate::prompts::{
     parse_structured_output, planner_output_schema, planner_system_prompt, planner_turn_prompt,
 };
@@ -18,8 +18,15 @@ pub async fn run_planner_turn(
     client: &ControlPlaneClient,
     secrets: &HostSecrets,
     problem_id: &ProblemId,
-    kill_rx: Option<oneshot::Receiver<String>>,
+    mut kill_rx: Option<oneshot::Receiver<String>>,
 ) -> Result<(), AgentError> {
+    if let Some(rx) = &mut kill_rx
+        && let Ok(reason) = rx.try_recv()
+    {
+        tracing::info!(problem = %problem_id.0, %reason, "planner wake cancelled before claim");
+        return Ok(());
+    }
+
     let Some(claimed) = client.claim_planner_turn(problem_id).await? else {
         tracing::debug!(problem = %problem_id.0, "planner turn already claimed or not wake_pending");
         return Ok(());
@@ -31,9 +38,13 @@ pub async fn run_planner_turn(
     let view = match client.get_problem_view(problem_id).await {
         Ok(v) => v,
         Err(err) => {
-            let _ = client
-                .fail_planner_turn(problem_id, turn, format!("failed to fetch problem view: {err}"))
-                .await;
+            let _ = report_planner_failure(
+                client,
+                problem_id,
+                turn,
+                format!("failed to fetch problem view: {err}"),
+            )
+            .await;
             return Err(err);
         }
     };
@@ -83,9 +94,9 @@ pub async fn run_planner_turn(
         Ok(ExecOutcome::TimedOut { timeout_secs, .. }) => {
             Err(format!("planner timed out after {timeout_secs}s"))
         }
-        Ok(ExecOutcome::Cancelled { reason, .. } | ExecOutcome::AbortedByToolHook { reason, .. }) => {
-            Err(format!("planner aborted: {reason}"))
-        }
+        Ok(
+            ExecOutcome::Cancelled { reason, .. } | ExecOutcome::AbortedByToolHook { reason, .. },
+        ) => Err(format!("planner aborted: {reason}")),
         Err(err) => Err(format!("planner sandbox spawn failed: {err}")),
     };
 
@@ -111,13 +122,13 @@ pub async fn run_planner_turn(
                             error = %err,
                             "server rejected planner output; failing turn"
                         );
-                        let _ = client
-                            .fail_planner_turn(
-                                problem_id,
-                                turn,
-                                format!("invalid planner output: {err}"),
-                            )
-                            .await;
+                        report_planner_failure(
+                            client,
+                            problem_id,
+                            turn,
+                            format!("invalid planner output: {err}"),
+                        )
+                        .await?;
                         return Ok(());
                     }
                     _ => return Err(err),
@@ -127,11 +138,29 @@ pub async fn run_planner_turn(
         }
         Err(err_msg) => {
             tracing::warn!(problem = %problem_id.0, turn, error = %err_msg, "planner turn failed");
-            client
-                .fail_planner_turn(problem_id, turn, err_msg)
-                .await?;
+            report_planner_failure(client, problem_id, turn, err_msg).await?;
         }
     }
 
     Ok(())
+}
+
+async fn report_planner_failure(
+    client: &ControlPlaneClient,
+    problem_id: &ProblemId,
+    turn: u64,
+    error: String,
+) -> Result<(), AgentError> {
+    match client.fail_planner_turn(problem_id, turn, error).await {
+        Ok(_) => Ok(()),
+        Err(AgentError::ServerStatus { status, .. }) if status == reqwest::StatusCode::CONFLICT => {
+            tracing::info!(
+                problem = %problem_id.0,
+                turn,
+                "planner failure superseded by cancellation or state change"
+            );
+            Ok(())
+        }
+        Err(err) => Err(err),
+    }
 }

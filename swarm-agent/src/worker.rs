@@ -1,4 +1,7 @@
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
+
 use tokio::sync::oneshot;
 use uuid::Uuid;
 
@@ -7,7 +10,7 @@ use swarm_core::config::host::HostSecrets;
 use swarm_core::config::primitives::AgentRole;
 use swarm_core::protocol::{AuditDecision, ProblemId, TaskId};
 use swarm_core::state::TaskFailureReason;
-use swarm_harnesses::requires_runtime_audit;
+use swarm_harnesses::{NormalizedToolCall, requires_runtime_audit};
 use swarm_store::{WorkerClaimOutcome, WorkerCompletion};
 
 use crate::auditor::{RuntimeAuditParams, audit_runtime_tool_call};
@@ -19,19 +22,33 @@ use crate::exec::{
 use crate::prompts::{worker_system_prompt, worker_task_prompt};
 
 /// Handles `SseEvent::DispatchWorker`: claims the task (receiving frozen `EffectiveWorkerConfig`),
-/// streams harness stdout with live runtime auditing, handles external `KillWorker` cancellation,
-/// and reports `WorkerCompletion` back to `swarm-server`.
-#[allow(clippy::too_many_arguments)]
+/// executes the harness with synchronous pre-tool-use auditing, handles external `KillWorker`
+/// cancellation, and reports `WorkerCompletion` back to `swarm-server`.
 pub async fn run_worker_task(
     client: &ControlPlaneClient,
     secrets: &HostSecrets,
     problem_id: &ProblemId,
     task_id: &TaskId,
-    kill_rx: oneshot::Receiver<String>,
-    resolve_auditor: impl Fn(&swarm_core::config::jobs::ProblemSpec) -> Result<EffectiveAuditorConfig, AgentError>,
+    mut kill_rx: oneshot::Receiver<String>,
+    resolve_auditor: impl Fn(
+        &swarm_core::config::jobs::ProblemSpec,
+    ) -> Result<EffectiveAuditorConfig, AgentError>,
 ) -> Result<(), AgentError> {
+    if let Ok(reason) = kill_rx.try_recv() {
+        tracing::info!(task = %task_id.0, %reason, "worker task cancelled before claim");
+        report_cancelled_best_effort(client, problem_id, task_id, None).await;
+        return Ok(());
+    }
+
     let Some(claim_outcome) = client.claim_worker_task(problem_id, task_id).await? else {
-        tracing::debug!(task = %task_id.0, "worker task already claimed or cancelled");
+        // If KillWorker arrived while claim was in flight, the server moved the task to
+        // Cancelling (causing 409 on claim); report Cancelled so the slot is freed.
+        if kill_rx.try_recv().is_ok() {
+            tracing::info!(task = %task_id.0, "worker task cancelled during claim; confirming cancellation");
+            report_cancelled_best_effort(client, problem_id, task_id, None).await;
+        } else {
+            tracing::debug!(task = %task_id.0, "worker task already claimed or cancelled");
+        }
         return Ok(());
     };
 
@@ -44,6 +61,12 @@ pub async fn run_worker_task(
             return Ok(());
         }
     };
+
+    if let Ok(reason) = kill_rx.try_recv() {
+        tracing::info!(task = %task_id.0, %reason, "worker task cancelled immediately after claim");
+        report_cancelled_best_effort(client, problem_id, task_id, None).await;
+        return Ok(());
+    }
 
     // Resolve the Auditor config upfront if runtime tool auditing is active for this worker.
     let setup: Result<_, AgentError> = async {
@@ -79,6 +102,12 @@ pub async fn run_worker_task(
         }
     };
 
+    if let Ok(reason) = kill_rx.try_recv() {
+        tracing::info!(task = %task_id.0, %reason, "worker task cancelled before sandbox spawn");
+        report_cancelled_best_effort(client, problem_id, task_id, None).await;
+        return Ok(());
+    }
+
     let audit_cfg = cfg.runtime_audit();
     let reviewed_tools = Arc::new(audit_cfg.reviewed_tools.clone());
     let fail_closed = audit_cfg.fail_closed_on_error;
@@ -99,65 +128,66 @@ pub async fn run_worker_task(
         let reviewed_tools = reviewed_tools.clone();
 
         Arc::new(
-            move |tool_call: swarm_harnesses::NormalizedToolCall|
-                  -> std::pin::Pin<Box<dyn std::future::Future<Output = ToolHookAction> + Send>> {
-            let client = client.clone();
-            let secrets = secrets.clone();
-            let auditor = auditor.clone();
-            let problem_id = problem_id.clone();
-            let task_id = task_id.clone();
-            let problem_spec = problem_spec.clone();
-            let task_spec = task_spec.clone();
-            let reviewed_tools = reviewed_tools.clone();
+            move |tool_call: NormalizedToolCall|
+                  -> Pin<Box<dyn Future<Output = ToolHookAction> + Send>> {
+                let client = client.clone();
+                let secrets = secrets.clone();
+                let auditor = auditor.clone();
+                let problem_id = problem_id.clone();
+                let task_id = task_id.clone();
+                let problem_spec = problem_spec.clone();
+                let task_spec = task_spec.clone();
+                let reviewed_tools = reviewed_tools.clone();
 
-            Box::pin(async move {
-                if !requires_runtime_audit(tool_call.classification, &reviewed_tools) {
-                    return ToolHookAction::Continue;
-                }
-
-                tracing::info!(
-                    task = %task_id.0,
-                    tool = %tool_call.raw_tool_name,
-                    "auditing worker tool call via synchronous pre-execution hook"
-                );
-
-                match audit_runtime_tool_call(RuntimeAuditParams {
-                    client: &client,
-                    auditor_cfg: &auditor,
-                    secrets: &secrets,
-                    problem_id: &problem_id,
-                    task_id: &task_id,
-                    problem_spec: &problem_spec,
-                    task_spec: &task_spec,
-                    tool_call: &tool_call,
-                    fail_closed_on_error: fail_closed,
-                })
-                .await
-                {
-                    Ok(out) => match out.decision {
-                        AuditDecision::Approved => ToolHookAction::Continue,
-                        AuditDecision::Denied { reason, .. } => ToolHookAction::Abort {
-                            reason,
-                            audit_trace: Some(out.trace),
-                            is_auditor_error: false,
-                        },
-                    },
-                    Err(err) if fail_closed => ToolHookAction::Abort {
-                        reason: format!("runtime auditor failed (fail-closed): {err}"),
-                        audit_trace: Some(serde_json::json!({ "error": err.to_string() })),
-                        is_auditor_error: true,
-                    },
-                    Err(err) => {
-                        tracing::warn!(
-                            task = %task_id.0,
-                            error = %err,
-                            "runtime auditor errored (fail_closed_on_error=false); continuing"
-                        );
-                        ToolHookAction::Continue
+                Box::pin(async move {
+                    if !requires_runtime_audit(tool_call.classification, &reviewed_tools) {
+                        return ToolHookAction::Continue;
                     }
-                }
-            })
-        }) as ToolAuditHook
+
+                    tracing::info!(
+                        task = %task_id.0,
+                        tool = %tool_call.raw_tool_name,
+                        "auditing worker tool call via synchronous pre-execution hook"
+                    );
+
+                    match audit_runtime_tool_call(RuntimeAuditParams {
+                        client: &client,
+                        auditor_cfg: &auditor,
+                        secrets: &secrets,
+                        problem_id: &problem_id,
+                        task_id: &task_id,
+                        problem_spec: &problem_spec,
+                        task_spec: &task_spec,
+                        tool_call: &tool_call,
+                        fail_closed_on_error: fail_closed,
+                    })
+                    .await
+                    {
+                        Ok(out) => match out.decision {
+                            AuditDecision::Approved => ToolHookAction::Continue,
+                            AuditDecision::Denied { reason, .. } => ToolHookAction::Abort {
+                                reason,
+                                audit_trace: Some(out.trace),
+                                is_auditor_error: false,
+                            },
+                        },
+                        Err(err) if fail_closed => ToolHookAction::Abort {
+                            reason: format!("runtime auditor failed (fail-closed): {err}"),
+                            audit_trace: Some(serde_json::json!({ "error": err.to_string() })),
+                            is_auditor_error: true,
+                        },
+                        Err(err) => {
+                            tracing::warn!(
+                                task = %task_id.0,
+                                error = %err,
+                                "runtime auditor errored (fail_closed_on_error=false); continuing"
+                            );
+                            ToolHookAction::Continue
+                        }
+                    }
+                })
+            },
+        ) as ToolAuditHook
     });
 
     let exec_result = run_sandboxed_harness(
@@ -261,4 +291,27 @@ pub async fn run_worker_task(
         .await?;
     tracing::info!(task = %task_id.0, "reported worker task completion");
     Ok(())
+}
+
+async fn report_cancelled_best_effort(
+    client: &ControlPlaneClient,
+    problem_id: &ProblemId,
+    task_id: &TaskId,
+    output_text: Option<String>,
+) {
+    if let Err(err) = client
+        .complete_worker_task(
+            problem_id,
+            task_id,
+            &WorkerCompletion::Cancelled { output_text },
+        )
+        .await
+    {
+        tracing::debug!(
+            problem = %problem_id.0,
+            task = %task_id.0,
+            error = %err,
+            "best-effort Cancelled confirmation returned error"
+        );
+    }
 }

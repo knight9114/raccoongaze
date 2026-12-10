@@ -8,12 +8,13 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::json;
 
-use swarm_core::config::host::HostProfile;
+use swarm_core::config::host::{HostProfile, HostSecrets, IdentityProfile};
 use swarm_core::config::jobs::TaskSpec;
 use swarm_core::config::policy::AdminPolicy;
 use swarm_core::config::primitives::HostProfileHash;
 use swarm_core::protocol::{NodeId, PlannerOutput, ProblemId, SseEvent, TaskId};
 use swarm_core::state::ProblemAggregate;
+use swarm_sandbox::tls::build_upstream_client_tls;
 use swarm_store::store::{AuditEventResult, ClaimedPlannerTurn, PlannerTurnResult};
 use swarm_store::{NewAuditEvent, ProblemDetailView, WorkerClaimOutcome, WorkerCompletion};
 
@@ -46,23 +47,42 @@ pub struct SseStream {
 }
 
 impl ControlPlaneClient {
-    pub fn new(server_url: impl Into<String>) -> Result<Self, AgentError> {
+    /// Creates a client for `swarm-server`. When `mtls_identity` is `Some`, loads the
+    /// corporate CA bundle + PKCS#12 client identity for mutual TLS auth.
+    pub fn new(
+        server_url: impl Into<String>,
+        mtls_identity: Option<(&IdentityProfile, &HostSecrets)>,
+    ) -> Result<Self, AgentError> {
         swarm_sandbox::ensure_rustls_provider();
         let base_url = format!("{}/api/v1", server_url.into().trim_end_matches('/'));
-        let http = Client::builder()
+
+        let tls_cfg = match mtls_identity {
+            Some((identity, secrets)) => {
+                build_upstream_client_tls(true, Some(identity), secrets)?
+            }
+            None => None,
+        };
+
+        let mut http_builder = Client::builder()
             .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(10))
-            .timeout(Duration::from_secs(30))
-            .build()?;
-        let sse_http = Client::builder()
+            .timeout(Duration::from_secs(30));
+        let mut sse_builder = Client::builder()
             .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(10))
-            .read_timeout(Duration::from_secs(45))
-            .build()?;
+            .read_timeout(Duration::from_secs(45));
+
+        if let Some(cfg) = tls_cfg {
+            http_builder = http_builder.tls_backend_preconfigured(cfg.clone());
+            sse_builder = sse_builder.tls_backend_preconfigured(cfg);
+        }
+
         Ok(Self {
             base_url,
-            http,
-            sse_http,
+            http: http_builder.build()?,
+            sse_http: sse_builder.build()?,
         })
     }
 
@@ -268,7 +288,11 @@ impl SseStream {
                 match serde_json::from_str::<SseEvent>(&data_str) {
                     Ok(event) => return Ok(Some(SseFrame { seq, event })),
                     Err(err) => {
-                        tracing::error!(seq, error = %err, "failed to deserialize SSE event; skipping frame");
+                        tracing::error!(
+                            seq,
+                            error = %err,
+                            "failed to deserialize SSE event; skipping frame"
+                        );
                         continue;
                     }
                 }

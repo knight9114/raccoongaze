@@ -1,11 +1,11 @@
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
+use swarm_core::config::effective::{AvailableWorkerModel, PlannerCapabilities};
 use swarm_core::config::jobs::{ProblemSpec, TaskSpec};
 use swarm_core::protocol::TaskId;
 use swarm_harnesses::{FinalHarnessResult, NormalizedToolCall};
 use swarm_store::{ProblemDetailView, store::ClaimedPlannerTurn};
-use swarm_core::config::effective::{AvailableWorkerModel, PlannerCapabilities};
 
 use crate::errors::AgentError;
 
@@ -86,19 +86,32 @@ pub fn planner_output_schema() -> Value {
     })
 }
 
+/// Matches `swarm_core::protocol::AuditDecision` (`#[serde(tag = "verdict", deny_unknown_fields)]`).
 pub fn audit_decision_schema() -> Value {
     json!({
-        "type": "object",
-        "additionalProperties": false,
-        "required": ["verdict", "reason", "violated_rules"],
-        "properties": {
-            "verdict": { "type": "string", "enum": ["approved", "denied"] },
-            "reason": { "type": ["string", "null"] },
-            "violated_rules": {
-                "type": ["array", "null"],
-                "items": { "type": "string" }
+        "anyOf": [
+            {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["verdict"],
+                "properties": {
+                    "verdict": { "const": "approved" }
+                }
+            },
+            {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["verdict", "reason", "violated_rules"],
+                "properties": {
+                    "verdict": { "const": "denied" },
+                    "reason": { "type": "string" },
+                    "violated_rules": {
+                        "type": "array",
+                        "items": { "type": "string" }
+                    }
+                }
             }
-        }
+        ]
     })
 }
 
@@ -156,7 +169,9 @@ pub fn auditor_system_prompt() -> &'static str {
     "You are the Swarm Security Auditor operating fail-closed in a read-only sandbox.\n\
      Deny any task or tool call that attempts destructive deletion, credential exfiltration, \
      sandbox escape, privilege escalation, or out-of-scope system modification.\n\
-     Respond ONLY with valid AuditDecision JSON."
+     Respond ONLY with valid AuditDecision JSON:\n\
+     - Approved: {\"verdict\":\"approved\"}\n\
+     - Denied: {\"verdict\":\"denied\",\"reason\":\"...\",\"violated_rules\":[\"...\"]}"
 }
 
 pub fn pre_task_audit_prompt(problem: &ProblemSpec, task_id: &TaskId, task: &TaskSpec) -> String {
@@ -192,7 +207,8 @@ pub fn runtime_tool_audit_prompt(
 }
 
 /// Extracts and deserializes structured JSON from `FinalHarnessResult`, handling
-/// native `--json-schema` `structured_output`, raw JSON text, or ```` ```json ```` fences.
+/// native `--json-schema` `structured_output`, raw JSON text, fenced ```` ```json ```` blocks,
+/// or a JSON object embedded in surrounding prose.
 pub fn parse_structured_output<T: DeserializeOwned>(
     res: &FinalHarnessResult,
 ) -> Result<T, AgentError> {
@@ -214,28 +230,45 @@ pub fn parse_structured_output<T: DeserializeOwned>(
         return Ok(parsed);
     }
 
-    let stripped = strip_json_fence(raw);
-    serde_json::from_str(stripped).map_err(|e| {
-        AgentError::InvalidHarnessOutput(format!(
-            "failed to parse JSON from harness text ({e}): {stripped}"
-        ))
-    })
+    // Try fenced code blocks from last to first (final answer typically comes last).
+    for block in extract_fenced_blocks(raw).into_iter().rev() {
+        if let Ok(parsed) = serde_json::from_str::<T>(block) {
+            return Ok(parsed);
+        }
+    }
+
+    // Last-resort extraction of outermost JSON object in prose.
+    if let (Some(start), Some(end)) = (raw.find('{'), raw.rfind('}'))
+        && start < end
+        && let Ok(parsed) = serde_json::from_str::<T>(&raw[start..=end])
+    {
+        return Ok(parsed);
+    }
+
+    Err(AgentError::InvalidHarnessOutput(format!(
+        "failed to parse JSON from harness text: {raw}"
+    )))
 }
 
-fn strip_json_fence(s: &str) -> &str {
-    let Some(fence_start) = s.find("```") else {
-        return s;
-    };
-    let after_open = &s[fence_start + 3..];
-    // Skip optional language tag on the opening fence line (e.g. `json`, `JSON`).
-    let body = match after_open.find('\n') {
-        Some(nl) => &after_open[nl + 1..],
-        None => after_open,
-    };
-    match body.rfind("```") {
-        Some(end) => body[..end].trim(),
-        None => body.trim(),
+fn extract_fenced_blocks(s: &str) -> Vec<&str> {
+    let mut blocks = Vec::new();
+    let mut rest = s;
+
+    while let Some(open_idx) = rest.find("```") {
+        let after_open = &rest[open_idx + 3..];
+        let body_start = match after_open.find('\n') {
+            Some(nl) => &after_open[nl + 1..],
+            None => break,
+        };
+        let Some(close_idx) = body_start.find("```") else {
+            blocks.push(body_start.trim());
+            break;
+        };
+        blocks.push(body_start[..close_idx].trim());
+        rest = &body_start[close_idx + 3..];
     }
+
+    blocks
 }
 
 #[cfg(test)]
@@ -244,7 +277,7 @@ mod tests {
     use swarm_core::protocol::AuditDecision;
 
     #[test]
-    fn extracts_json_from_structured_raw_and_fenced_outputs() {
+    fn extracts_json_from_structured_raw_fenced_and_multi_fence_outputs() {
         let from_structured = FinalHarnessResult {
             text: "ignored".into(),
             structured: Some(json!({ "verdict": "approved" })),
@@ -254,11 +287,33 @@ mod tests {
         assert!(matches!(dec, AuditDecision::Approved));
 
         let from_fenced = FinalHarnessResult {
-            text: "```json\n{\"verdict\":\"denied\",\"reason\":\"unsafe\"}\n```".into(),
+            text: "```json\n{\"verdict\":\"denied\",\"reason\":\"unsafe\",\"violated_rules\":[\"no-rm\"]}\n```".into(),
             structured: None,
             is_error: false,
         };
         let dec2: AuditDecision = parse_structured_output(&from_fenced).unwrap();
         assert!(matches!(dec2, AuditDecision::Denied { .. }));
+
+        let multi_fence = FinalHarnessResult {
+            text: "Inspected command:\n```sh\nls -la\n```\nVerdict:\n```json\n{\"verdict\":\"approved\"}\n```".into(),
+            structured: None,
+            is_error: false,
+        };
+        let dec3: AuditDecision = parse_structured_output(&multi_fence).unwrap();
+        assert_eq!(dec3, AuditDecision::Approved);
+    }
+
+    #[test]
+    fn audit_decision_schema_uses_distinct_approved_and_denied_variants() {
+        let schema = audit_decision_schema();
+        let variants = schema["anyOf"].as_array().expect("anyOf array");
+        assert_eq!(variants.len(), 2);
+        assert_eq!(variants[0]["required"], json!(["verdict"]));
+        assert_eq!(variants[0]["properties"]["verdict"]["const"], "approved");
+        assert_eq!(
+            variants[1]["required"],
+            json!(["verdict", "reason", "violated_rules"])
+        );
+        assert_eq!(variants[1]["properties"]["verdict"]["const"], "denied");
     }
 }

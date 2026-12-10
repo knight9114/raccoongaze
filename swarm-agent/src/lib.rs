@@ -17,7 +17,7 @@ pub use config::{HostConfigFile, LoadedHostConfig};
 pub use errors::AgentError;
 pub use runtime::NodeRuntime;
 
-/// Full `swarm node` entrypoint: loads `host.toml`, probes `bwrap` + `pasta`,
+/// Full `swarm-agent` entrypoint: loads `host.toml`, probes `bwrap` + `pasta`,
 /// splits secrets out of `HostProfile`, registers with `swarm-server`, and runs SSE.
 pub async fn run_node_from_config(
     config_path: &Path,
@@ -34,6 +34,7 @@ pub async fn run_node_from_config(
     let loaded = raw_cfg.into_parts(probed_sandbox)?;
     let runtime = NodeRuntime::bootstrap(
         loaded.server_url,
+        loaded.server_mtls,
         loaded.node_id,
         loaded.profile,
         loaded.secrets,
