@@ -1,3 +1,5 @@
+use std::time::Instant;
+
 use tokio::sync::oneshot;
 use uuid::Uuid;
 
@@ -34,6 +36,15 @@ pub async fn run_planner_turn(
 
     let turn = claimed.turn_number;
     let cfg = &claimed.effective_config;
+    let turn_started = Instant::now();
+    tracing::info!(
+        problem = %problem_id.0,
+        turn,
+        model = %cfg.model().0,
+        timeout_secs = cfg.turn_timeout_secs(),
+        inbox_items = claimed.inbox_batch.len(),
+        "starting planner turn"
+    );
 
     let view = match client.get_problem_view(problem_id).await {
         Ok(v) => v,
@@ -102,7 +113,10 @@ pub async fn run_planner_turn(
 
     match planner_output {
         Ok(output) => {
-            if let Err(err) = client.complete_planner_turn(problem_id, turn, &output).await {
+            if let Err(err) = client
+                .complete_planner_turn(problem_id, turn, &output)
+                .await
+            {
                 match &err {
                     AgentError::ServerStatus { status, .. }
                         if *status == reqwest::StatusCode::CONFLICT =>
@@ -110,6 +124,7 @@ pub async fn run_planner_turn(
                         tracing::info!(
                             problem = %problem_id.0,
                             turn,
+                            elapsed_ms = turn_started.elapsed().as_millis() as u64,
                             error = %err,
                             "planner turn superseded or cancelled before completion"
                         );
@@ -119,6 +134,7 @@ pub async fn run_planner_turn(
                         tracing::warn!(
                             problem = %problem_id.0,
                             turn,
+                            elapsed_ms = turn_started.elapsed().as_millis() as u64,
                             error = %err,
                             "server rejected planner output; failing turn"
                         );
@@ -134,10 +150,10 @@ pub async fn run_planner_turn(
                     _ => return Err(err),
                 }
             }
-            tracing::info!(problem = %problem_id.0, turn, "completed planner turn");
+            tracing::info!(problem = %problem_id.0, turn, elapsed_ms = turn_started.elapsed().as_millis() as u64, "completed planner turn");
         }
         Err(err_msg) => {
-            tracing::warn!(problem = %problem_id.0, turn, error = %err_msg, "planner turn failed");
+            tracing::warn!(problem = %problem_id.0, turn, elapsed_ms = turn_started.elapsed().as_millis() as u64, error = %err_msg, "planner turn failed");
             report_planner_failure(client, problem_id, turn, err_msg).await?;
         }
     }

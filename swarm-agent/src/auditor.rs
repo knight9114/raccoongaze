@@ -1,4 +1,4 @@
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rand::Rng;
 use reqwest::header::{HeaderMap, RETRY_AFTER};
@@ -56,8 +56,15 @@ pub async fn handle_pre_task_audit(
     params: PreTaskAuditParams<'_>,
     kill_rx: Option<oneshot::Receiver<String>>,
 ) -> Result<(), AgentError> {
-    let prompt = pre_task_audit_prompt(params.problem_spec, params.task_id, params.task_spec);
+    let started = Instant::now();
+    tracing::info!(
+        problem = %params.problem_id.0,
+        task = %params.task_id.0,
+        model = %params.auditor_cfg.model().0,
+        "starting pre-task audit"
+    );
 
+    let prompt = pre_task_audit_prompt(params.problem_spec, params.task_id, params.task_spec);
     let (decision, trace) =
         match invoke_auditor(params.auditor_cfg, params.secrets, &prompt, kill_rx).await {
             Ok(out) => (out.decision, out.trace),
@@ -84,6 +91,17 @@ pub async fn handle_pre_task_audit(
                 )
             }
         };
+
+    let approved = matches!(decision, AuditDecision::Approved);
+    let retries = trace.get("retries").and_then(Value::as_u64).unwrap_or(0);
+    tracing::info!(
+        problem = %params.problem_id.0,
+        task = %params.task_id.0,
+        approved,
+        retries,
+        elapsed_ms = started.elapsed().as_millis() as u64,
+        "pre-task audit finished"
+    );
 
     let event = NewAuditEvent {
         problem_id: params.problem_id.clone(),
@@ -131,6 +149,16 @@ pub struct RuntimeAuditParams<'a> {
 pub async fn audit_runtime_tool_call(
     params: RuntimeAuditParams<'_>,
 ) -> Result<AuditOutcome, AgentError> {
+    let started = Instant::now();
+    tracing::info!(
+        problem = %params.problem_id.0,
+        task = %params.task_id.0,
+        tool = %params.tool_call.raw_tool_name,
+        classification = ?params.tool_call.classification,
+        model = %params.auditor_cfg.model().0,
+        "starting runtime tool audit"
+    );
+
     let prompt = runtime_tool_audit_prompt(params.problem_spec, params.task_spec, params.tool_call);
     let tool_category = match params.tool_call.classification {
         ToolClassification::Category(cat) => Some(cat),
@@ -138,7 +166,24 @@ pub async fn audit_runtime_tool_call(
     };
 
     let outcome = match invoke_auditor(params.auditor_cfg, params.secrets, &prompt, None).await {
-        Ok(out) => out,
+        Ok(out) => {
+            let approved = matches!(out.decision, AuditDecision::Approved);
+            let retries = out
+                .trace
+                .get("retries")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            tracing::info!(
+                problem = %params.problem_id.0,
+                task = %params.task_id.0,
+                tool = %params.tool_call.raw_tool_name,
+                approved,
+                retries,
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                "runtime tool audit finished"
+            );
+            out
+        }
         Err(err) => {
             if params.fail_closed_on_error {
                 let err_event = NewAuditEvent {

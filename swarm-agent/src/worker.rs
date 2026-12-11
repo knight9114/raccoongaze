@@ -1,6 +1,7 @@
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::time::Instant;
 
 use tokio::sync::oneshot;
 use uuid::Uuid;
@@ -61,6 +62,15 @@ pub async fn run_worker_task(
             return Ok(());
         }
     };
+
+    let turn_started = Instant::now();
+    tracing::info!(
+        problem = %problem_id.0,
+        model = %cfg.model().0,
+        fs_access_mode = %cfg.fs_access_mode(),
+        timeout_secs = cfg.timeout_secs(),
+        "starting worker turn"
+    );
 
     if let Ok(reason) = kill_rx.try_recv() {
         tracing::info!(task = %task_id.0, %reason, "worker task cancelled immediately after claim");
@@ -289,7 +299,7 @@ pub async fn run_worker_task(
     client
         .complete_worker_task(problem_id, task_id, &completion)
         .await?;
-    tracing::info!(task = %task_id.0, "reported worker task completion");
+    tracing::info!(task = %task_id.0, elapsed_ms = turn_started.elapsed().as_millis() as u64, "reported worker task completion");
     Ok(())
 }
 
