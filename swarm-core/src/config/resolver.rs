@@ -354,6 +354,12 @@ pub fn validate_admin_policy(policy: &AdminPolicy) -> Result<(), ConfigError> {
         &policy.access.allowed_users,
         None,
     )?;
+    resolve_set(
+        "access.admin_users",
+        policy.version,
+        &policy.access.admin_users,
+        None,
+    )?;
     worker_fs_ceiling(policy.version, &policy.models.unlisted_fs_access_mode, None)?;
 
     // 2. Upstream port ranges
@@ -1892,6 +1898,10 @@ mod tests {
             },
             access: AccessPolicy {
                 allowed_users: SetPolicy::SupersetOf {
+                    default: BTreeSet::from(["admin@localhost".into()]),
+                    required: BTreeSet::new(),
+                },
+                admin_users: SetPolicy::SupersetOf {
                     default: BTreeSet::from(["admin@localhost".into()]),
                     required: BTreeSet::new(),
                 },

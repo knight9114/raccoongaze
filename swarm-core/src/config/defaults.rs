@@ -123,6 +123,10 @@ pub fn bootstrap_admin_policy(default_base_url: impl Into<String>) -> AdminPolic
         },
         access: AccessPolicy {
             allowed_users: SetPolicy::SupersetOf {
+                default: BTreeSet::from(["admin@localhost".to_string()]),
+                required: BTreeSet::new(),
+            },
+            admin_users: SetPolicy::SupersetOf {
                 // TODO: update with actual admin creds
                 default: BTreeSet::from(["admin@localhost".to_string()]),
                 required: BTreeSet::new(),

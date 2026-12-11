@@ -931,8 +931,10 @@ mod tests {
             identity: Some(identity),
             api_key_source: ApiKeySource::None,
         };
-        let mut secrets = HostSecrets::default();
-        secrets.pfx_password = Some(SecretString::new("secret-pass"));
+        let secrets = HostSecrets {
+            pfx_password: Some(SecretString::new("secret-pass")),
+            ..Default::default()
+        };
         let _ = BTreeSet::<String>::new();
         let _ = BTreeMap::<String, String>::new();
 

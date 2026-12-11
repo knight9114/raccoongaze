@@ -3,7 +3,6 @@ pub mod errors;
 pub mod sse;
 pub mod state;
 pub mod tls;
-#[cfg(feature = "topcoat-ui")]
 pub mod ui;
 
 use std::net::SocketAddr;
@@ -26,6 +25,15 @@ use crate::tls::{AuthenticatedClient, extract_client_email};
 
 /// Upper bound on JSON request payloads (accommodates large worker outputs & audit traces).
 const MAX_REQUEST_BODY_BYTES: usize = 4 * 1024 * 1024;
+
+pub fn build_app<S: SwarmStore + Clone + 'static>(state: AppState<S>) -> Router {
+    Router::new()
+        .nest("/api/v1", api::api_router::<S>())
+        .nest("/ui", ui::ui_router::<S>())
+        .layer(DefaultBodyLimit::max(MAX_REQUEST_BODY_BYTES))
+        .layer(TraceLayer::new_for_http())
+        .with_state(state)
+}
 
 pub fn build_api_app<S: SwarmStore + Clone + 'static>(state: AppState<S>) -> Router {
     Router::new()

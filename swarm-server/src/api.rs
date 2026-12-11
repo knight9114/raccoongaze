@@ -20,7 +20,7 @@ use swarm_store::{
 use crate::errors::ApiError;
 use crate::sse::node_events_sse;
 use crate::state::AppState;
-use crate::tls::AuthenticatedClient;
+use crate::tls::{AuthenticatedClient, ensure_admin_user};
 
 pub fn api_router<S: SwarmStore + Clone + 'static>() -> Router<AppState<S>> {
     Router::new()
@@ -127,7 +127,7 @@ async fn publish_policy<S: SwarmStore>(
     Extension(client): Extension<AuthenticatedClient>,
     Json(req): Json<PublishPolicyRequest>,
 ) -> Result<(StatusCode, Json<AdminPolicy>), ApiError> {
-    let actor = ensure_user_allowed(&state.store, &client).await?;
+    let actor = ensure_admin_user(&state.store, &client).await?;
     require_non_empty("created_by", &req.created_by)?;
     let (policy, envelope) = state
         .store

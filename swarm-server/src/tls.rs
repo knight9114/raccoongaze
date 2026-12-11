@@ -10,6 +10,11 @@ use x509_parser::extensions::{GeneralName, ParsedExtension};
 use x509_parser::oid_registry::Oid;
 use x509_parser::prelude::*;
 
+use swarm_core::config::resolver::resolve_set;
+use swarm_store::SwarmStore;
+
+use crate::errors::ApiError;
+
 static INSTALL_CRYPTO_PROVIDER: Once = Once::new();
 const OID_EMAIL_ADDRESS: &[u64] = &[1, 2, 840, 113549, 1, 9, 1];
 
@@ -165,4 +170,52 @@ pub fn extract_client_email(peer_certs: &[CertificateDer<'_>]) -> Result<String,
         io::ErrorKind::PermissionDenied,
         "client certificate contains no rfc822Name SAN or emailAddress DN attribute",
     ))
+}
+
+/// Verifies that the authenticated mTLS client email is permitted by the latest `AdminPolicy`.
+pub async fn ensure_user_allowed<S: SwarmStore>(
+    store: &S,
+    client: &AuthenticatedClient,
+) -> Result<String, ApiError> {
+    let policy = store.latest_policy().await?;
+    let approved = resolve_set(
+        "access.allowed_users",
+        policy.version,
+        &policy.access.allowed_users,
+        None,
+    )
+    .map_err(|err| ApiError::Forbidden(err.to_string()))?;
+
+    let normalized = client.email.trim().to_ascii_lowercase();
+    if !approved.contains(&normalized) {
+        return Err(ApiError::Forbidden(format!(
+            "user '{}' is not in approved users for policy v{}",
+            normalized, policy.version.0
+        )));
+    }
+    Ok(normalized)
+}
+
+/// Verifies that the authenticated mTLS client email is permitted by the latest `AdminPolicy`.
+pub async fn ensure_admin_user<S: SwarmStore>(
+    store: &S,
+    client: &AuthenticatedClient,
+) -> Result<String, ApiError> {
+    let policy = store.latest_policy().await?;
+    let admins = resolve_set(
+        "access.admin_users",
+        policy.version,
+        &policy.access.admin_users,
+        None,
+    )
+    .map_err(|err| ApiError::Forbidden(err.to_string()))?;
+
+    let normalized = client.email.trim().to_ascii_lowercase();
+    if !admins.contains(&normalized) {
+        return Err(ApiError::Forbidden(format!(
+            "user '{}' is not an admin user for policy v{}",
+            normalized, policy.version.0
+        )));
+    }
+    Ok(normalized)
 }

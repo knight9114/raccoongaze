@@ -115,4 +115,6 @@ pub struct McpServerPolicy {
 pub struct AccessPolicy {
     /// Approved corporate email identities (normalized lowercase) permitted to use the control plane.
     pub allowed_users: SetPolicy<String>,
+    /// Approved admin email identities (normalized lowercase) permitted to publish policies and manage access.
+    pub admin_users: SetPolicy<String>,
 }
