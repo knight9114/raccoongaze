@@ -30,6 +30,7 @@ pub async fn run_node_from_config(
         raw_cfg.sandbox.default_scratch_dir.clone(),
     )
     .await?;
+    cleanup_stale_scratch_runs(&probed_sandbox.default_scratch_dir);
 
     let loaded = raw_cfg.into_parts(probed_sandbox)?;
     let runtime = NodeRuntime::bootstrap(
@@ -43,4 +44,20 @@ pub async fn run_node_from_config(
 
     runtime.run(shutdown).await;
     Ok(())
+}
+
+fn cleanup_stale_scratch_runs(scratch_dir: &std::path::Path) {
+    let Ok(entries) = std::fs::read_dir(scratch_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if name.starts_with("run-") && path.is_dir()
+            && let Err(err) = std::fs::remove_dir_all(&path) {
+                tracing::debug!(path = %path.display(), error = %err, "could not remove stale scratch dir");
+            }
+    }
 }

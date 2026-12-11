@@ -48,6 +48,8 @@ impl RunningSandbox {
         if let Some(pgid) = self.pgid
             && let Some(pid) = rustix::process::Pid::from_raw(pgid)
         {
+            let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::TERM);
+            std::thread::sleep(std::time::Duration::from_millis(200));
             let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
         }
         let _ = self.child.start_kill();
@@ -57,6 +59,7 @@ impl RunningSandbox {
 impl Drop for RunningSandbox {
     fn drop(&mut self) {
         self.kill_process_group();
+        let _ = self.child.try_wait();
         let _ = std::fs::remove_dir_all(&self.run_dir);
     }
 }
@@ -105,7 +108,7 @@ where
 {
     use std::os::unix::fs::PermissionsExt;
     use std::process::Stdio;
-    
+
     use tokio::process::Command;
 
     use crate::{
