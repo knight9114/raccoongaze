@@ -34,6 +34,7 @@ const BASE_BACKOFF_MS: u64 = 500;
 const MAX_BACKOFF_MS: u64 = 15_000;
 const CONNECT_TIMEOUT_SECS: u64 = 15;
 
+#[derive(Debug)]
 pub struct AuditOutcome {
     pub decision: AuditDecision,
     pub trace: Value,
@@ -236,9 +237,7 @@ async fn invoke_auditor(
         None => tokio::time::timeout(total_budget, &mut fut)
             .await
             .map_err(|_| {
-                AgentError::InvalidHarnessOutput(format!(
-                    "auditor timed out after {budget_secs}s"
-                ))
+                AgentError::InvalidHarnessOutput(format!("auditor timed out after {budget_secs}s"))
             })?,
     }?;
 
@@ -386,12 +385,9 @@ fn build_auditor_http_client(
     secrets: &HostSecrets,
 ) -> Result<Client, AgentError> {
     ensure_rustls_provider();
-    let tls_cfg = build_upstream_client_tls(
-        upstream.require_mtls,
-        upstream.identity.as_ref(),
-        secrets,
-    )
-    .map_err(|e| AgentError::ConfigValidation(format!("auditor TLS setup failed: {e}")))?;
+    let tls_cfg =
+        build_upstream_client_tls(upstream.require_mtls, upstream.identity.as_ref(), secrets)
+            .map_err(|e| AgentError::ConfigValidation(format!("auditor TLS setup failed: {e}")))?;
 
     let mut builder = Client::builder()
         .connect_timeout(Duration::from_secs(CONNECT_TIMEOUT_SECS))
@@ -521,5 +517,384 @@ pub(crate) fn fail_closed_denial(reason: String) -> AuditDecision {
     AuditDecision::Denied {
         reason,
         violated_rules: Vec::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+    use std::path::PathBuf;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use rcgen::{
+        BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, KeyPair,
+        KeyUsagePurpose, SanType,
+    };
+    use rustls::RootCertStore;
+    use rustls::server::WebPkiClientVerifier;
+    use tempfile::TempDir;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use tokio_rustls::TlsAcceptor;
+
+    use swarm_core::config::effective::ConfigProvenance;
+    use swarm_core::config::host::IdentityProfile;
+    use swarm_core::config::primitives::{
+        FsAccessMode, HarnessKind, HostProfileHash, PolicyVersion,
+    };
+
+    fn test_auditor_cfg(
+        base_url: String,
+        require_mtls: bool,
+        identity: Option<IdentityProfile>,
+        timeout_secs: u64,
+    ) -> EffectiveAuditorConfig {
+        // Construct via serde round-trip so private fields stay encapsulated in swarm-core.
+        let val = json!({
+            "provenance": {
+                "policy_version": 1,
+                "host_profile_hash": "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                "username": "imdahls",
+                "hostname": "localhost"
+            },
+            "project_dir": "/tmp/proj",
+            "model": "inkling-2-mini",
+            "harness": {
+                "kind": "pi",
+                "bin": "/usr/bin/true"
+            },
+            "upstream": {
+                "base_url": base_url,
+                "require_mtls": require_mtls,
+                "identity": identity,
+                "api_key_source": { "source": "none" }
+            },
+            "sandbox": {
+                "bwrap_bin": "/usr/bin/bwrap",
+                "pasta_bin": "/usr/bin/pasta",
+                "capabilities": {
+                    "bwrap_clearenv": false,
+                    "bwrap_die_with_parent": true,
+                    "user_namespaces_enabled": true
+                },
+                "scratch_dir": "/tmp/scratch",
+                "agent_root_dir": null,
+                "runtime_ro_dirs": [],
+                "additional_mounts": [],
+                "rlimits": {
+                    "max_memory_bytes": 1073741824_u64,
+                    "max_cpu_secs": 60,
+                    "max_open_files": 256,
+                    "max_processes": 64
+                },
+                "mcp_servers": [],
+                "env": {}
+            },
+            "timeout_secs": timeout_secs,
+            "reviewed_tools": ["shell_exec", "file_delete"],
+            "fail_closed_on_error": true
+        });
+        let _ = (
+            ConfigProvenance {
+                policy_version: PolicyVersion(1),
+                host_profile_hash: HostProfileHash("h".into()),
+                username: "u".into(),
+                hostname: "h".into(),
+            },
+            FsAccessMode::ReadOnly,
+            HarnessKind::Pi,
+        );
+        serde_json::from_value(val).expect("valid EffectiveAuditorConfig test fixture")
+    }
+
+    async fn spawn_scripted_http_server<F>(handler: F) -> (String, tokio::task::JoinHandle<()>)
+    where
+        F: Fn(usize) -> (u16, &'static str, &'static str) + Send + Sync + 'static,
+    {
+        let listener = TcpListener::bind(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let handler = Arc::new(handler);
+
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let n = hits.fetch_add(1, Ordering::SeqCst);
+                let (code, extra_hdr, body) = handler(n);
+                let status_text = match code {
+                    200 => "OK",
+                    401 => "Unauthorized",
+                    429 => "Too Many Requests",
+                    503 => "Service Unavailable",
+                    _ => "Error",
+                };
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 {code} {status_text}\r\nContent-Type: application/json\r\n{extra_hdr}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+
+        (format!("http://127.0.0.1:{}/v1", addr.port()), task)
+    }
+
+    fn ok_completion_body(verdict_json: &str) -> &'static str {
+        let escaped = verdict_json.replace('"', "\\\"");
+        Box::leak(
+            format!(
+                r#"{{"choices":[{{"message":{{"role":"assistant","content":"{escaped}"}}}}]}}"#
+            )
+            .into_boxed_str(),
+        )
+    }
+
+    #[tokio::test]
+    async fn direct_http_auditor_approves_and_denies_clean_verdicts() {
+        let (base_url, handle) = spawn_scripted_http_server(|n| {
+            if n == 0 {
+                (200, "", ok_completion_body(r#"{"verdict":"approved"}"#))
+            } else {
+                (
+                    200,
+                    "",
+                    ok_completion_body(
+                        r#"{"verdict":"denied","reason":"unsafe rm","violated_rules":["no-rm"]}"#,
+                    ),
+                )
+            }
+        })
+        .await;
+
+        let model = ModelId("inkling-2-mini".into());
+        let upstream = ResolvedUpstream {
+            base_url: base_url.clone(),
+            require_mtls: false,
+            identity: None,
+            api_key_source: ApiKeySource::None,
+        };
+        let secrets = HostSecrets::default();
+
+        let approved = run_direct_http_audit(&model, &upstream, &secrets, "check safe command")
+            .await
+            .unwrap();
+        assert_eq!(approved.decision, AuditDecision::Approved);
+        assert_eq!(approved.trace["retries"], json!(0));
+
+        let denied = run_direct_http_audit(&model, &upstream, &secrets, "check rm -rf")
+            .await
+            .unwrap();
+        assert!(matches!(
+            denied.decision,
+            AuditDecision::Denied { ref reason, .. } if reason == "unsafe rm"
+        ));
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn direct_http_auditor_retries_429_and_503_and_fails_closed_on_401() {
+        let (base_url, handle) = spawn_scripted_http_server(|n| match n {
+            0 => (429, "Retry-After: 0\r\n", r#"{"error":"rate limited"}"#),
+            1 => (503, "", r#"{"error":"upstream busy"}"#),
+            _ => (200, "", ok_completion_body(r#"{"verdict":"approved"}"#)),
+        })
+        .await;
+
+        let model = ModelId("inkling-2-mini".into());
+        let upstream = ResolvedUpstream {
+            base_url,
+            require_mtls: false,
+            identity: None,
+            api_key_source: ApiKeySource::None,
+        };
+        let out = run_direct_http_audit(&model, &upstream, &HostSecrets::default(), "prompt")
+            .await
+            .unwrap();
+        assert_eq!(out.decision, AuditDecision::Approved);
+        assert_eq!(out.trace["retries"], json!(2));
+        handle.abort();
+
+        // Non-retryable 401 returns Err -> caller fails closed with Denied
+        let (auth_err_url, handle2) =
+            spawn_scripted_http_server(|_| (401, "", r#"{"error":"unauthorized"}"#)).await;
+        let upstream401 = ResolvedUpstream {
+            base_url: auth_err_url,
+            require_mtls: false,
+            identity: None,
+            api_key_source: ApiKeySource::None,
+        };
+        let err = run_direct_http_audit(&model, &upstream401, &HostSecrets::default(), "prompt")
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            AgentError::ServerStatus {
+                status: StatusCode::UNAUTHORIZED,
+                ..
+            }
+        ));
+        let denied = fail_closed_denial(format!("auditor execution failed (fail-closed): {err}"));
+        assert!(matches!(denied, AuditDecision::Denied { .. }));
+        handle2.abort();
+    }
+
+    #[tokio::test]
+    async fn direct_http_auditor_fails_closed_on_malformed_model_output() {
+        let (base_url, handle) = spawn_scripted_http_server(|_| {
+            (200, "", ok_completion_body("not valid json and no verdict"))
+        })
+        .await;
+
+        let model = ModelId("inkling-2-mini".into());
+        let upstream = ResolvedUpstream {
+            base_url,
+            require_mtls: false,
+            identity: None,
+            api_key_source: ApiKeySource::None,
+        };
+        let err = run_direct_http_audit(&model, &upstream, &HostSecrets::default(), "prompt")
+            .await
+            .unwrap_err();
+        assert!(matches!(err, AgentError::InvalidHarnessOutput(_)));
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn direct_http_auditor_honors_cancellation() {
+        let (base_url, handle) = spawn_scripted_http_server(|_| {
+            // Hang briefly; kill_rx should cancel well before completion
+            (200, "", ok_completion_body(r#"{"verdict":"approved"}"#))
+        })
+        .await;
+
+        let cfg = test_auditor_cfg(base_url, false, None, 30);
+        let (tx, rx) = oneshot::channel();
+        let _ = tx.send("test cancel".to_string());
+
+        let err = invoke_auditor(&cfg, &HostSecrets::default(), "prompt", Some(rx))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, AgentError::Cancelled(_)));
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn direct_http_auditor_supports_upstream_mtls() {
+        ensure_rustls_provider();
+        let dir = TempDir::new().unwrap();
+
+        let mut ca_params = CertificateParams::default();
+        ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        ca_params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+        ca_params
+            .distinguished_name
+            .push(DnType::CommonName, "Upstream CA");
+        let ca_key = KeyPair::generate().unwrap();
+        let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+
+        let mut srv_params = CertificateParams::new(vec!["localhost".into()]).unwrap();
+        srv_params
+            .subject_alt_names
+            .push(SanType::IpAddress(Ipv4Addr::LOCALHOST.into()));
+        srv_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+        let srv_key = KeyPair::generate().unwrap();
+        let srv_cert = srv_params.signed_by(&srv_key, &ca_cert, &ca_key).unwrap();
+
+        let mut cli_params = CertificateParams::default();
+        cli_params
+            .distinguished_name
+            .push(DnType::CommonName, "auditor-client");
+        cli_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
+        let cli_key = KeyPair::generate().unwrap();
+        let cli_cert = cli_params.signed_by(&cli_key, &ca_cert, &ca_key).unwrap();
+
+        let ca_path: PathBuf = dir.path().join("ca.pem");
+        std::fs::write(&ca_path, ca_cert.pem()).unwrap();
+
+        // Build PKCS#12 bundle using p12_keystore (matches build_upstream_client_tls)
+        let pfx_path: PathBuf = dir.path().join("client.pfx");
+        let mut ks = p12_keystore::KeyStore::new();
+        let pkey = p12_keystore::PrivateKey::from_der(&cli_key.serialize_der()).unwrap();
+        let entry = p12_keystore::PrivateKeyChain::new(
+            "client-key",
+            pkey,
+            vec![p12_keystore::Certificate::from_der(cli_cert.der().as_ref()).unwrap()],
+        );
+        ks.add_entry(
+            "client",
+            p12_keystore::KeyStoreEntry::PrivateKeyChain(entry),
+        );
+        let pfx_bytes = ks.writer("secret-pass").write().unwrap();
+        std::fs::write(&pfx_path, pfx_bytes).unwrap();
+
+        let mut roots = RootCertStore::empty();
+        roots.add(ca_cert.der().clone()).unwrap();
+        let verifier = WebPkiClientVerifier::builder(Arc::new(roots))
+            .build()
+            .unwrap();
+        let srv_cfg = rustls::ServerConfig::builder()
+            .with_client_cert_verifier(verifier)
+            .with_single_cert(
+                vec![srv_cert.der().clone(), ca_cert.der().clone()],
+                rustls_pki_types::PrivateKeyDer::Pkcs8(rustls_pki_types::PrivatePkcs8KeyDer::from(
+                    srv_key.serialize_der(),
+                )),
+            )
+            .unwrap();
+        let acceptor = TlsAcceptor::from(Arc::new(srv_cfg));
+
+        let listener = TcpListener::bind(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            if let Ok((tcp, _)) = listener.accept().await
+                && let Ok(mut tls) = acceptor.accept(tcp).await
+            {
+                let mut buf = [0u8; 2048];
+                let _ = tls.read(&mut buf).await;
+                let body = r#"{"choices":[{"message":{"role":"assistant","content":"{\"verdict\":\"approved\"}"}}]}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = tls.write_all(resp.as_bytes()).await;
+                let _ = tls.shutdown().await;
+            }
+        });
+
+        let model = ModelId("corp-model".into());
+        let identity = IdentityProfile {
+            ca_bundle_path: ca_path,
+            pfx_path,
+        };
+        let upstream = ResolvedUpstream {
+            base_url: format!("https://127.0.0.1:{}/v1", addr.port()),
+            require_mtls: true,
+            identity: Some(identity),
+            api_key_source: ApiKeySource::None,
+        };
+        let mut secrets = HostSecrets::default();
+        secrets.pfx_password = Some(SecretString::new("secret-pass"));
+        let _ = BTreeSet::<String>::new();
+        let _ = BTreeMap::<String, String>::new();
+
+        let out = run_direct_http_audit(&model, &upstream, &secrets, "audit over mTLS")
+            .await
+            .unwrap();
+        assert_eq!(out.decision, AuditDecision::Approved);
+        let _ = server_task.await;
     }
 }
