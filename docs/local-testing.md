@@ -1,45 +1,139 @@
-This walkthrough runs `swarm-server` and `swarm-agent` on a single Linux box
-against a local OpenAI/Anthropic-compatible server (e.g., `llama-server` or
-Ollama on `127.0.0.1:8080`) with zero mTLS certs required.
+# End-to-End mTLS & Direct-HTTP Auditor Testing Runbook
 
----
+## 1. Directory Layout and Required Files
 
-## 1. Create a Sandbox Target Repo & Minimal `host.toml`
-
-Create a small scratch project directory (must not be `/home/$USER` itself or
-overlap `default_scratch_dir`):
+Keep all temporary test state isolated under a throwaway directory so it can be
+wiped and recreated cleanly:
 
 ```bash
-mkdir -p /tmp/swarm-demo-repo /var/tmp/swarm-scratch
-printf 'hello from swarm\n' > /tmp/swarm-demo-repo/README.md
+export BASE="/path/to/project/dir"
+mkdir -p "$BASE"/{mtls,db,scratch,projdir}
+chmod 700 "$BASE/mtls"
+printf 'hello from swarm\n' > "$BASE/projdir/README.md"
 
 ```
 
-Save the following as `/tmp/swarm-host.toml` (replace `youruser`, `yourhost`,
-the harness kind/binary path, and model ID to match your machine):
+### Files Created in `$BASE`
+
+* **`$BASE/mtls/ca.pem` & `ca.key**` — Dev CA for control-plane mTLS
+  (`swarm-server` <-> `swarm-agent` and `mcurl`) and upstream mTLS client
+  verification (`9932`).
+* **`$BASE/mtls/server.pem` & `server.key**` — Server certificate (`SAN:
+  IP:127.0.0.1, DNS:localhost`, `extendedKeyUsage=serverAuth`) for
+  `swarm-server`.
+* **`$BASE/mtls/client.pem`, `client.key`, `client.pfx**` — Client identity
+  (`CN=imdahls@localhost`, `extendedKeyUsage=clientAuth`) used by `mcurl` and
+  `swarm-agent` (`[identity]`).
+* **`$BASE/mtls/up-server.pem` & `up-server.key**` — Server certificate (`SAN:
+  IP:127.0.0.1, DNS:localhost`, `extendedKeyUsage=serverAuth`) for the local
+  upstream mTLS proxy on `127.0.0.1:9932`.
+* **`$BASE/mtls/up-client.pem`, `up-client.key`, `up-client.pfx**` — Optional
+  client certificate (`CN=imdahls-upstream@localhost`,
+  `extendedKeyUsage=clientAuth`) for direct `curl` tests against
+  `127.0.0.1:9932` (`swarm-agent` uses `[identity].pfx_path` when
+  `require_upstream_mtls = true`).
+* **`$BASE/host.toml`** — Agent configuration for `imdahls@localhost`.
+* **`$BASE/db/swarm-direct-http.db`** — SQLite database for `swarm-server`.
+* **`$BASE/scratch/`** — Per-turn ephemeral sandboxes (`run-*`).
+* **`$BASE/projdir/`** — Target project workspace mounted into Planner/Worker
+  sandboxes.
+
+---
+
+## 2. Generate the mTLS Certificates
+
+```bash
+export BASE="/path/to/project/dir"
+cd "$BASE/mtls"
+
+# 1. Dev CA
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
+  -keyout ca.key -out ca.pem -days 30 -subj "/CN=Swarm Dev CA"
+
+# 2. Control-plane server cert (swarm-server on 127.0.0.1:8090)
+openssl req -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
+  -keyout server.key -out server.csr -subj "/CN=127.0.0.1"
+cat > server.ext <<'EOF'
+basicConstraints=CA:FALSE
+keyUsage=critical,digitalSignature
+extendedKeyUsage=serverAuth
+subjectAltName=IP:127.0.0.1,DNS:localhost
+EOF
+openssl x509 -req -in server.csr -CA ca.pem -CAkey ca.key -CAcreateserial \
+  -out server.pem -days 30 -extfile server.ext
+
+# 3. Control-plane / agent client cert + PKCS#12 bundle
+openssl req -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
+  -keyout client.key -out client.csr -subj "/CN=$USER@$HOSTNAME"
+cat > client.ext <<'EOF'
+basicConstraints=CA:FALSE
+keyUsage=critical,digitalSignature
+extendedKeyUsage=clientAuth
+EOF
+openssl x509 -req -in client.csr -CA ca.pem -CAkey ca.key -CAcreateserial \
+  -out client.pem -days 30 -extfile client.ext
+
+openssl pkcs12 -export \
+  -in client.pem -inkey client.key -certfile ca.pem \
+  -out client.pfx -passout pass:dev-pfx-pass
+
+# 4. Upstream mTLS proxy server cert (127.0.0.1:9932)
+openssl req -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
+  -keyout up-server.key -out up-server.csr -subj "/CN=127.0.0.1"
+cat > up-server.ext <<'EOF'
+basicConstraints=CA:FALSE
+keyUsage=critical,digitalSignature
+extendedKeyUsage=serverAuth
+subjectAltName=IP:127.0.0.1,DNS:localhost
+EOF
+openssl x509 -req -in up-server.csr -CA ca.pem -CAkey ca.key -CAcreateserial \
+  -out up-server.pem -days 30 -extfile up-server.ext
+
+# 5. Optional upstream client cert + PKCS#12 bundle for standalone curl checks
+openssl req -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
+  -keyout up-client.key -out up-client.csr -subj "/CN=imdahls-upstream@localhost"
+cat > up-client.ext <<'EOF'
+basicConstraints=CA:FALSE
+keyUsage=critical,digitalSignature
+extendedKeyUsage=clientAuth
+EOF
+openssl x509 -req -in up-client.csr -CA ca.pem -CAkey ca.key -CAcreateserial \
+  -out up-client.pem -days 30 -extfile up-client.ext
+
+openssl pkcs12 -export \
+  -in up-client.pem -inkey up-client.key -certfile ca.pem \
+  -out up-client.pfx -passout pass:dev-pfx-pass
+
+chmod 600 ca.key server.key client.key client.pfx up-server.key up-client.key up-client.pfx
+openssl verify -CAfile ca.pem server.pem client.pem up-server.pem up-client.pem
+
+```
+
+---
+
+## 3. Write `host.toml`
+
+Create `$BASE/host.toml` (`chmod 600`):
 
 ```toml
-server_url = "http://127.0.0.1:8090"
-username = "youruser"
-hostname = "yourhost"
+server_url = "https://127.0.0.1:8090"
+username = "username"
+hostname = "hostname"
 
-# Required by schema, but never read on disk while server_mtls = false and
-# AdminPolicy require_upstream_mtls = false. Keep outside project_directory.
 [identity]
-ca_bundle_path = "/etc/ssl/certs/ca-certificates.crt"
-pfx_path = "/var/tmp/swarm-unused.pfx"
+ca_bundle_path = "/path/to/project/dir/mtls/ca.pem"
+pfx_path = "/path/to/project/dir/mtls/client.pfx"
+pfx_password = "dev-pfx-pass"
 
 [sandbox]
 bwrap_bin = "/usr/bin/bwrap"
 pasta_bin = "/usr/bin/pasta"
-default_scratch_dir = "/var/tmp/swarm-scratch"
+default_scratch_dir = "/path/to/project/dir/scratch"
 
-# Pick the harness you have installed: claude | codex | pi
-# If the binary or node lives outside /usr or /bin (e.g. NVM, ~/.local),
-# add its root dir to `runtime_ro_dirs` so bwrap mounts it and adds `<dir>/bin` to PATH.
 [harnesses.pi]
-bin = "/usr/local/bin/pi"
-# runtime_ro_dirs = ["/home/youruser/.nvm/versions/node/v22.14.0"]
+bin = "/home/$USER/.pi/agent/bin/pi"
+runtime_ro_dirs = [
+]
 
 [planner]
 model = "local-model"
@@ -54,169 +148,290 @@ model = "local-model"
 harness = "pi"
 
 [models."local-model"]
-# URL convention by harness:
-#   pi / codex -> include /v1   (e.g. "http://127.0.0.1:8080/v1")
-#   claude     -> omit /v1      (e.g. "http://127.0.0.1:8080", since Claude appends /v1/messages)
-base_url = "http://127.0.0.1:8080/v1"
-
-```
-
-Lock down file permissions so `swarm-agent` doesn't warn on startup:
-
-```bash
-chmod 600 /tmp/swarm-host.toml
+base_url = "https://127.0.0.1:9932/v1"
 
 ```
 
 ---
 
-## 2. Terminal 1 — Start `swarm-server`
+## 4. Start Services
+
+### A. Upstream mTLS Proxy (`[https://127.0.0.1:9932](https://127.0.0.1:9932)` -> `[http://127.0.0.1:9931](http://127.0.0.1:9931)`)
+
+Ensure your local LLM backend is reachable on `127.0.0.1:9931` (e.g., via SSH
+tunnel), then start the mTLS proxy reading `Content-Length` or
+`Transfer-Encoding: chunked` bodies reliably:
 
 ```bash
+export BASE="/path/to/project/dir"
+python3 - <<'EOF' &
+import http.client
+import os
+import ssl
+import sys
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+base = os.environ["BASE"]
+upstream_host = "127.0.0.1"
+upstream_port = 9931
+
+ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+ctx.load_cert_chain(
+    f"{base}/mtls/up-server.pem",
+    f"{base}/mtls/up-server.key",
+)
+ctx.verify_mode = ssl.CERT_REQUIRED
+ctx.load_verify_locations(f"{base}/mtls/ca.pem")
+
+
+def read_request_body(handler: BaseHTTPRequestHandler) -> bytes:
+    te = (handler.headers.get("Transfer-Encoding") or "").lower()
+    if "chunked" in te:
+        chunks = []
+        while True:
+            line = handler.rfile.readline()
+            if not line:
+                break
+            size = int(line.split(b";", 1)[0].strip(), 16)
+            if size == 0:
+                handler.rfile.readline()
+                break
+            data = bytearray()
+            while len(data) < size:
+                part = handler.rfile.read(size - len(data))
+                if not part:
+                    break
+                data.extend(part)
+            chunks.append(bytes(data))
+            handler.rfile.readline()
+        return b"".join(chunks)
+
+    length = int(handler.headers.get("Content-Length") or "0")
+    if length <= 0:
+        return b""
+    buf = bytearray()
+    while len(buf) < length:
+        part = handler.rfile.read(min(65536, length - len(buf)))
+        if not part:
+            break
+        buf.extend(part)
+    return bytes(buf)
+
+
+class MTLSProxy(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def do_POST(self):
+        t0 = time.monotonic()
+        body = read_request_body(self)
+        print(f"[9932] -> POST {self.path} bytes={len(body)}", file=sys.stderr, flush=True)
+        conn = None
+        try:
+            conn = http.client.HTTPConnection(upstream_host, upstream_port, timeout=300)
+            hdrs = {
+                k: v
+                for k, v in self.headers.items()
+                if k.lower() not in ("host", "content-length", "transfer-encoding", "connection")
+            }
+            hdrs["Connection"] = "close"
+            conn.request("POST", self.path, body=body, headers=hdrs)
+            resp = conn.getresponse()
+            data = resp.read()
+            dt = time.monotonic() - t0
+            print(
+                f"[9932] <- {resp.status} bytes={len(data)} elapsed={dt:.2f}s",
+                file=sys.stderr,
+                flush=True,
+            )
+            self.send_response(resp.status)
+            self.send_header("Content-Type", resp.getheader("Content-Type") or "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(data)
+            self.wfile.flush()
+        except Exception as exc:
+            dt = time.monotonic() - t0
+            print(f"[9932] ERROR after {dt:.2f}s: {exc!r}", file=sys.stderr, flush=True)
+            msg = f'{{"error":"proxy error: {exc}"}}'.encode("utf-8")
+            self.send_response(502)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(msg)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(msg)
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+    def log_message(self, *args):
+        pass
+
+
+class ReusableTLSServer(ThreadingHTTPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+
+srv = ReusableTLSServer(("127.0.0.1", 9932), MTLSProxy)
+srv.socket = ctx.wrap_socket(srv.socket, server_side=True)
+print("[9932] Listening on https://127.0.0.1:9932 -> http://127.0.0.1:9931", file=sys.stderr, flush=True)
+srv.serve_forever()
+EOF
+
+```
+
+### B. Control-Plane Server (`swarm-server` on `127.0.0.1:8090`)
+
+```bash
+export BASE="/path/to/project/dir"
 SWARM_BIND_ADDR="127.0.0.1:8090" \
-SWARM_DB_PATH="/var/tmp/swarm-test.db" \
-SWARM_DEFAULT_UPSTREAM_URL="http://127.0.0.1:8080/v1" \
+SWARM_DB_PATH="$BASE/db/swarm-direct-http.db" \
+SWARM_DEFAULT_UPSTREAM_URL="https://127.0.0.1:9932/v1" \
+SWARM_TLS_CERT="$BASE/mtls/server.pem" \
+SWARM_TLS_KEY="$BASE/mtls/server.key" \
+SWARM_TLS_CLIENT_CA="$BASE/mtls/ca.pem" \
 RUST_LOG="swarm_server=info,tower_http=info" \
 cargo run -p swarm-server
 
 ```
 
----
-
-## 3. Terminal 2 — Publish Local Dev Policy (v2)
-
-The seeded v1 bootstrap policy is fail-closed (`require_upstream_mtls = true`
-and zero enabled models). Patch it directly from `/policy/latest` via `jq` so
-it keeps your updated V8 rlimit defaults while enabling `local-model` over
-plain loopback HTTP:
+### C. Agent (`swarm-agent`)
 
 ```bash
-export SERVER="http://127.0.0.1:8090/api/v1"
-export MODEL_ID="local-model"
-export LLM_BASE_URL="http://127.0.0.1:8080/v1"   # omit /v1 if using claude
+export BASE="/path/to/project/dir"
+RUST_LOG="swarm_agent=info,swarm_sandbox=info" \
+cargo run -p swarm-agent -- "$BASE/host.toml"
 
-curl -sS "$SERVER/policy/latest" | jq --arg m "$MODEL_ID" --arg url "$LLM_BASE_URL" '
-  .models.require_upstream_mtls = false
-  | .models.default_base_url = $url
-  | .mcp.require_upstream_mtls = false
-  | .models.models[$m] = {
+```
+
+---
+
+## 5. Publish Policy With Upstream mTLS Enabled
+
+Define the `mcurl` helper and publish a policy revision enabling
+`require_upstream_mtls` and registering `local-model`:
+
+```bash
+export BASE="/path/to/project/dir"
+export SERVER="https://127.0.0.1:8090/api/v1"
+mcurl() {
+  curl -sS \
+    --cacert "$BASE/mtls/ca.pem" \
+    --cert "$BASE/mtls/client.pem" \
+    --key "$BASE/mtls/client.key" \
+    "$@"
+}
+
+mcurl "$SERVER/policy/latest" | jq '
+  .models.require_upstream_mtls = true
+  | .models.default_base_url = "https://127.0.0.1:9932/v1"
+  | .mcp.require_upstream_mtls = true
+  | .models.models["local-model"] = {
       enabled: true,
       allowed_roles: { mode: "locked", values: ["planner", "worker", "auditor"] },
       description: "Local test model",
-      fs_access_mode: { mode: "bounded", default: "read_only", min: "read_only", max: "read_write" }
+      fs_access_mode: { mode: "bounded", default: "read_only", min: "read_only", max: "read_write" },
+      base_url: "https://127.0.0.1:9932/v1"
     }
   | { created_by: "local-admin", policy: . }
-' | curl -sS -X POST "$SERVER/policy" \
+' | mcurl -X POST "$SERVER/policy" \
     -H 'Content-Type: application/json' \
-    --data-binary @- | jq '{ version, require_mtls: .models.require_upstream_mtls, models: (.models.models | keys) }'
-
-```
-
-Expected output shows `"version": 2`, `"require_mtls": false`, and `["local-model"]`.
-
----
-
-## 4. Terminal 3 — Start `swarm-agent`
-
-```bash
-RUST_LOG="swarm_agent=info,swarm_sandbox=info" \
-cargo run -p swarm-agent -- /tmp/swarm-host.toml
-
-```
-
-Watch for:
-
-1. `registered swarm node with control plane` (`policy_version = 2`)
-2. `connecting to control-plane SSE stream`
-
-Confirm registration from Terminal 2:
-
-```bash
-curl -sS "$SERVER/nodes" | jq '.[].node_id'
+    --data-binary @- | jq '{ version, require_upstream_mtls: .models.require_upstream_mtls }'
 
 ```
 
 ---
 
-## 5. Terminal 2 — Submit & Inspect a Problem
+## 6. Submit, Monitor, Inspect, and Cancel Problems
 
-Set `NODE_ID` to match `"{username}@{hostname}"` from `host.toml`:
-
-```bash
-export NODE_ID="youruser@yourhost"
-
-```
-
-### Submit a problem
+### Submit a Problem
 
 ```bash
-PROBLEM_ID=$(curl -sS -X POST "$SERVER/problems" \
+PROB_ID=$(mcurl -X POST "$SERVER/problems" \
   -H 'Content-Type: application/json' \
   -d "{
-    \"target_node_id\": \"$NODE_ID\",
+    \"target_node_id\": \"imdahls@localhost\",
     \"created_by\": \"local-admin\",
     \"spec\": {
-      \"statement\": \"Inspect README.md, spawn one read-only worker to summarize it, then finish with the summary.\",
-      \"project_directory\": \"/tmp/swarm-demo-repo\"
+      \"statement\": \"Spawn one read_write worker to create notes.txt with a one-line summary of README.md, then finish.\",
+      \"project_directory\": \"$BASE/projdir\",
+      \"task_timeout_secs\": 3600
     }
   }" | jq -r '.id')
-
-echo "PROBLEM_ID=$PROBLEM_ID"
+echo "PROB_ID=$PROB_ID"
 
 ```
 
-### Watch progress (poll aggregate, tasks, messages, and audit trail)
+### Check Status, Tasks, Audit Events, and Messages
 
 ```bash
-curl -sS "$SERVER/problems/$PROBLEM_ID" | jq '{
+mcurl "$SERVER/problems/$PROB_ID" | jq '{
   status: .aggregate.status,
   planner: .aggregate.planner,
   turns_used: .aggregate.turns_used,
-  messages: [.messages[] | { sender, blocking, body }],
-  tasks: [.tasks[] | { task_id, role: .spec.role, state, output }],
-  audit_events: [.audit_events[] | { phase, tool_category, approved, reason }]
+  tasks: [.tasks[] | { task_id, state }],
+  audit_events: [.audit_events[] | { id, phase, tool_category, approved, reason }],
+  messages: [.messages[] | { sender, body }]
 }'
 
 ```
 
-### Optional: tail raw SSE events in another terminal
+### List Active Problems and In-Flight Tasks
 
 ```bash
-curl -N "$SERVER/nodes/$NODE_ID/events"
+mcurl "$SERVER/problems?limit=100" | jq '
+  [.[] | select(.status == "active" or .planner_status == "running" or .planner_status == "wake_pending")]
+'
+
+for pid in $(mcurl "$SERVER/problems?limit=100" | jq -r '.[] | select(.status == "active") | .problem_id'); do
+  mcurl "$SERVER/problems/$pid" | jq '{
+    problem_id,
+    status: .aggregate.status,
+    planner: .aggregate.planner,
+    active_tasks: [
+      .tasks[]
+      | select(.state | test("^(auditing_proposal|queued|dispatched|running|cancelling)"))
+      | { task_id, state, created_at, updated_at }
+    ]
+  }'
+done
 
 ```
 
-### Reply to a suspended/finished problem (resumes & refills turns if needed)
+### Cancel a Specific Problem or All Active Problems
 
 ```bash
-curl -sS -X POST "$SERVER/problems/$PROBLEM_ID/messages" \
+# Cancel one problem
+mcurl -X POST "$SERVER/problems/$PROB_ID/cancel" \
   -H 'Content-Type: application/json' \
-  -d '{"body": "Now create a file notes.txt with a one-line summary."}' | jq '.aggregate.status'
+  -d '{}' | jq '{ id, status, planner, revision }'
 
-```
-
-### Cancel a running problem (triggers `KillWorker` + process-group `SIGKILL`)
-
-```bash
-curl -sS -X POST "$SERVER/problems/$PROBLEM_ID/cancel" \
-  -H 'Content-Type: application/json' \
-  -d '{}' | jq '.status'
+# Cancel all active problems
+for pid in $(mcurl "$SERVER/problems?limit=100" | jq -r '.[] | select(.status == "active") | .problem_id'); do
+  mcurl -X POST "$SERVER/problems/$pid/cancel" \
+    -H 'Content-Type: application/json' \
+    -d '{}' | jq '{ id, status }'
+done
 
 ```
 
 ---
 
-### Quick Troubleshooting Notes
+## 7. Quick Troubleshooting & Cleanup
 
-* **Startup probe fails (`pasta + bwrap smoke test failed`):** Check `which
-  bwrap pasta` and verify unprivileged user namespaces are enabled (`sysctl
-  kernel.unprivileged_userns_clone` or AppArmor
-  `kernel.apparmor_restrict_unprivileged_userns`).
-* **Worker/Planner fails immediately with `ECONNREFUSED` or `404`:**
-  Double-check whether your local model server expects `/v1` in `base_url` for
-  the harness you picked.
-* **Want to test the synchronous `PreToolUse` / `tool_call` kill path
-  quickly:** Ask the problem to spawn a `read_write` worker that runs `rm -rf
-  /tmp/swarm-demo-repo`—you should see a `RuntimeTool` denied entry in
-  `.audit_events` and the task state flip to `failed (runtime_audit_killed):
-  ...` without the file being deleted.
+* **Verify mTLS handshake on `9932`:** Unauthenticated `curl` (`--cacert
+  ca.pem` without client cert) fails TLS handshake; authenticated `curl`
+  (`--cert client.pem --key client.key` or `up-client.pem` / `up-client.key`)
+  reaches the upstream.
+* **Clean up orphaned sandbox processes after cancelling problems:**
+```bash
+pgrep -af '(^|/)pi( |$)|bwrap|pasta' || true
+pkill -x pi || true
+pkill -x bwrap || true
+pkill -x pasta || true
+```
