@@ -16,6 +16,7 @@ pub struct AdminPolicy {
     pub rlimits: RLimitPolicy,
     pub problems: ProblemPolicy,
     pub mcp: McpPolicy,
+    pub access: AccessPolicy,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -107,4 +108,11 @@ pub struct McpServerPolicy {
     pub allowed_tools: Option<BTreeSet<String>>,
     #[serde(default)]
     pub api_key_ref: Option<SecretRef>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AccessPolicy {
+    /// Approved corporate email identities (normalized lowercase) permitted to use the control plane.
+    pub allowed_users: SetPolicy<String>,
 }

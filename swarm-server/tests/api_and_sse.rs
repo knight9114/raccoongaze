@@ -3,6 +3,9 @@ use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::path::PathBuf;
 use std::time::Duration;
 
+use axum::extract::Request;
+use axum::middleware::{self, Next};
+use swarm_server::tls::AuthenticatedClient;
 use futures_util::StreamExt;
 use reqwest::StatusCode;
 use serde_json::{Value, json};
@@ -70,7 +73,14 @@ async fn start_test_server(broadcast_capacity: usize) -> TestServer {
 
     let (state, shutdown_tx) = AppState::new(store, broadcast_capacity);
     let mut shutdown_rx = state.shutdown.clone();
-    let app = build_api_app(state);
+    let app = build_api_app(state).layer(middleware::from_fn(
+        |mut req: Request, next: Next| async move {
+            req.extensions_mut().insert(AuthenticatedClient {
+                email: "admin@localhost".to_string(),
+            });
+            next.run(req).await
+        },
+    ));
 
     let listener = TcpListener::bind(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)))
         .await

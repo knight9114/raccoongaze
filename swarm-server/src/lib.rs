@@ -22,6 +22,7 @@ use tower_service::Service;
 use swarm_store::SwarmStore;
 
 use crate::state::AppState;
+use crate::tls::{AuthenticatedClient, extract_client_email};
 
 /// Upper bound on JSON request payloads (accommodates large worker outputs & audit traces).
 const MAX_REQUEST_BODY_BYTES: usize = 4 * 1024 * 1024;
@@ -99,25 +100,33 @@ pub async fn serve_tls_with_shutdown<S: SwarmStore + Clone + 'static>(
                 return;
             }
 
-            let tls_stream = match tokio::time::timeout(
-                Duration::from_secs(10),
-                tls_acceptor.accept(tcp),
-            )
-            .await
-            {
-                Ok(Ok(s)) => s,
-                Ok(Err(err)) => {
-                    tracing::warn!(%peer, error = %err, "mTLS handshake rejected");
-                    return;
-                }
-                Err(_) => {
-                    tracing::warn!(%peer, "mTLS handshake timed out");
+            let tls_stream =
+                match tokio::time::timeout(Duration::from_secs(10), tls_acceptor.accept(tcp)).await
+                {
+                    Ok(Ok(s)) => s,
+                    Ok(Err(err)) => {
+                        tracing::warn!(%peer, error = %err, "mTLS handshake rejected");
+                        return;
+                    }
+                    Err(_) => {
+                        tracing::warn!(%peer, "mTLS handshake timed out");
+                        return;
+                    }
+                };
+
+            let peer_certs = tls_stream.get_ref().1.peer_certificates().unwrap_or(&[]);
+            let client_identity = match extract_client_email(peer_certs) {
+                Ok(email) => AuthenticatedClient { email },
+                Err(err) => {
+                    tracing::warn!(%peer, error = %err, "client certificate identity extraction failed");
                     return;
                 }
             };
 
             let io = TokioIo::new(tls_stream);
-            let hyper_service = hyper::service::service_fn(move |req: Request<Incoming>| {
+            let client_id = client_identity.clone();
+            let hyper_service = hyper::service::service_fn(move |mut req: Request<Incoming>| {
+                req.extensions_mut().insert(client_id.clone());
                 tower_service.clone().call(req)
             });
 

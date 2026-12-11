@@ -348,6 +348,12 @@ pub fn validate_admin_policy(policy: &AdminPolicy) -> Result<(), ConfigError> {
         &policy.audit.reviewed_tools,
         None,
     )?;
+    resolve_set(
+        "access.allowed_users",
+        policy.version,
+        &policy.access.allowed_users,
+        None,
+    )?;
     worker_fs_ceiling(policy.version, &policy.models.unlisted_fs_access_mode, None)?;
 
     // 2. Upstream port ranges
@@ -1730,7 +1736,7 @@ mod tests {
         SingleModelAgentConfig,
     };
     use crate::config::jobs::{AuditorSpec, PlannerSpec, WorkerSpec};
-    use crate::config::policy::{AuditPolicy, ModelsPolicy, ProblemPolicy};
+    use crate::config::policy::{AccessPolicy, AuditPolicy, ModelsPolicy, ProblemPolicy};
     use crate::config::primitives::{SecretRef, ToolCategory};
 
     fn sample_policy() -> AdminPolicy {
@@ -1883,6 +1889,12 @@ mod tests {
                         },
                     ),
                 ]),
+            },
+            access: AccessPolicy {
+                allowed_users: SetPolicy::SupersetOf {
+                    default: BTreeSet::from(["admin@localhost".into()]),
+                    required: BTreeSet::new(),
+                },
             },
         }
     }

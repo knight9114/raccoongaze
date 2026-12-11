@@ -8,6 +8,7 @@ use swarm_store::StoreError;
 #[derive(Debug)]
 pub enum ApiError {
     BadRequest(String),
+    Forbidden(String),
     Store(StoreError),
 }
 
@@ -20,6 +21,7 @@ impl From<StoreError> for ApiError {
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let (status, code, message) = match &self {
+            Self::Forbidden(msg) => (StatusCode::FORBIDDEN, "forbidden", msg.clone()),
             Self::BadRequest(msg) => (StatusCode::BAD_REQUEST, "bad_request", msg.clone()),
             Self::Store(err) => match err {
                 StoreError::NotFound(_) => (StatusCode::NOT_FOUND, "not_found", err.to_string()),

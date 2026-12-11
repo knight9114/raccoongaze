@@ -1,13 +1,14 @@
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::routing::{get, post, put};
-use axum::{Json, Router};
+use axum::{Extension, Json, Router};
 use serde::{Deserialize, Serialize};
 
 use swarm_core::config::host::HostProfile;
 use swarm_core::config::jobs::{ProblemSpec, TaskSpec};
 use swarm_core::config::policy::AdminPolicy;
 use swarm_core::config::primitives::HostProfileHash;
+use swarm_core::config::resolver::resolve_set;
 use swarm_core::protocol::{MessageId, NodeId, PlannerOutput, ProblemId, TaskId};
 use swarm_core::state::{ProblemAggregate, ProblemEvent};
 use swarm_store::store::{AuditEventResult, ClaimedPlannerTurn, PlannerTurnResult};
@@ -19,6 +20,7 @@ use swarm_store::{
 use crate::errors::ApiError;
 use crate::sse::node_events_sse;
 use crate::state::AppState;
+use crate::tls::AuthenticatedClient;
 
 pub fn api_router<S: SwarmStore + Clone + 'static>() -> Router<AppState<S>> {
     Router::new()
@@ -122,12 +124,14 @@ async fn get_latest_policy<S: SwarmStore>(
 
 async fn publish_policy<S: SwarmStore>(
     State(state): State<AppState<S>>,
+    Extension(client): Extension<AuthenticatedClient>,
     Json(req): Json<PublishPolicyRequest>,
 ) -> Result<(StatusCode, Json<AdminPolicy>), ApiError> {
+    let actor = ensure_user_allowed(&state.store, &client).await?;
     require_non_empty("created_by", &req.created_by)?;
     let (policy, envelope) = state
         .store
-        .publish_policy(req.policy, req.created_by.trim())
+        .publish_policy(req.policy, &actor)
         .await?;
     state.hub.publish(envelope);
     Ok((StatusCode::CREATED, Json(policy)))
@@ -165,15 +169,17 @@ async fn list_problems<S: SwarmStore>(
 
 async fn create_problem<S: SwarmStore>(
     State(state): State<AppState<S>>,
+    Extension(client): Extension<AuthenticatedClient>,
     Json(req): Json<CreateProblemRequest>,
 ) -> Result<(StatusCode, Json<ProblemAggregate>), ApiError> {
+    let actor = ensure_user_allowed(&state.store, &client).await?;
     require_identifier("target_node_id", &req.target_node_id.0)?;
     require_non_empty("created_by", &req.created_by)?;
     require_non_empty("spec.statement", &req.spec.statement)?;
 
     let (agg, outbox) = state
         .store
-        .create_problem(&req.target_node_id, req.created_by.trim(), req.spec)
+        .create_problem(&req.target_node_id, &actor, req.spec)
         .await?;
     state.hub.publish_all(outbox);
     Ok((StatusCode::CREATED, Json(agg)))
@@ -332,4 +338,21 @@ fn require_identifier(field: &str, value: &str) -> Result<(), ApiError> {
         return Err(ApiError::BadRequest(format!("invalid {field} '{value}'")));
     }
     Ok(())
+}
+
+async fn ensure_user_allowed<S: SwarmStore>(
+    store: &S,
+    client: &AuthenticatedClient,
+) -> Result<String, ApiError> {
+    let policy = store.latest_policy().await?;
+    let approved = resolve_set("access.allowed_users", policy.version, &policy.access.allowed_users, None)
+        .map_err(|err| ApiError::Forbidden(err.to_string()))?;
+    let normalized = client.email.trim().to_ascii_lowercase();
+    if !approved.contains(&normalized) {
+        return Err(ApiError::Forbidden(format!(
+            "user '{}' is not in approved users for policy v{}",
+            normalized, policy.version.0
+        )));
+    }
+    Ok(normalized)
 }

@@ -1,7 +1,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::config::{
-    policy::{AdminPolicy, AuditPolicy, McpPolicy, ModelsPolicy, ProblemPolicy, RLimitPolicy},
+    policy::{
+        AccessPolicy, AdminPolicy, AuditPolicy, McpPolicy, ModelsPolicy, ProblemPolicy,
+        RLimitPolicy,
+    },
     primitives::{
         AgentRole, AllowedScheme, AllowedUpstream, FsAccessMode, McpAccessTier, PolicyVersion,
         PortRule, ScalarPolicy, SetPolicy, TogglePolicy, ToolCategory,
@@ -18,13 +21,13 @@ pub const MIN_MAX_MEMORY_BYTES: u64 = 512 * 1024 * 1024; // 512 MiB
 pub const MAX_MAX_MEMORY_BYTES: u64 = 128 * GIB;
 
 // Multi-hour timeout bounds for large models and deep tasks.
-pub const DEFAULT_TASK_TIMEOUT_SECS: u64 = 30 * 60;      // 30 minutes
-pub const MIN_TASK_TIMEOUT_SECS: u64 = 60;               // 1 minute
-pub const MAX_TASK_TIMEOUT_SECS: u64 = 6 * 60 * 60;      // 6 hours
+pub const DEFAULT_TASK_TIMEOUT_SECS: u64 = 30 * 60; // 30 minutes
+pub const MIN_TASK_TIMEOUT_SECS: u64 = 60; // 1 minute
+pub const MAX_TASK_TIMEOUT_SECS: u64 = 6 * 60 * 60; // 6 hours
 
-pub const DEFAULT_PLANNER_TIMEOUT_SECS: u64 = 15 * 60;   // 15 minutes
-pub const MIN_PLANNER_TIMEOUT_SECS: u64 = 60;            // 1 minute
-pub const MAX_PLANNER_TIMEOUT_SECS: u64 = 2 * 60 * 60;   // 2 hours
+pub const DEFAULT_PLANNER_TIMEOUT_SECS: u64 = 15 * 60; // 15 minutes
+pub const MIN_PLANNER_TIMEOUT_SECS: u64 = 60; // 1 minute
+pub const MAX_PLANNER_TIMEOUT_SECS: u64 = 2 * 60 * 60; // 2 hours
 
 /// Generates a fail-closed seed `AdminPolicy` v1 for bootstrapping an empty database.
 /// Admins should add their organization's models and corporate upstream host via the UI/CLI.
@@ -117,6 +120,13 @@ pub fn bootstrap_admin_policy(default_base_url: impl Into<String>) -> AdminPolic
             unlisted_access_tier: McpAccessTier::Mutating,
             unlisted_allowed_roles: BTreeSet::from([AgentRole::Worker]),
             servers: BTreeMap::new(),
+        },
+        access: AccessPolicy {
+            allowed_users: SetPolicy::SupersetOf {
+                // TODO: update with actual admin creds
+                default: BTreeSet::from(["admin@localhost".to_string()]),
+                required: BTreeSet::new(),
+            },
         },
     }
 }
