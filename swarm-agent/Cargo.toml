@@ -11,6 +11,8 @@ swarm-store = { path = "../swarm-store" }
 
 bytes = { workspace = true }
 futures-util = { workspace = true }
+httpdate = "1"
+rand = "0.9"
 reqwest = { workspace = true, features = ["rustls", "json", "stream"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
