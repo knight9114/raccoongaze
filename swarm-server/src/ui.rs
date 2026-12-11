@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use axum::extract::{Form, Path, Query, State};
@@ -11,9 +11,9 @@ use serde::Deserialize;
 
 use swarm_core::{
     config::{
-        jobs::ProblemSpec,
+        jobs::{PlannerSpec, ProblemSpec, WorkerSpec},
         policy::AdminPolicy,
-        primitives::{RLimitOverride, SetPolicy},
+        primitives::{AgentRole, ModelId, RLimitOverride, SetPolicy},
     },
     protocol::ProblemId,
     state::{PlannerStatus, ProblemStatus},
@@ -29,15 +29,24 @@ const HTMX_SCRIPT_URL: &str = "https://unpkg.com/htmx.org@2.0.4";
 pub fn ui_router<S: SwarmStore + Clone + 'static>() -> Router<AppState<S>> {
     Router::new()
         .route("/", get(problems_page::<S>))
-        .route("/problems", get(problems_page::<S>).post(create_problem_ui::<S>))
+        .route(
+            "/problems",
+            get(problems_page::<S>).post(create_problem_ui::<S>),
+        )
         .route("/partials/problems", get(problems_partial::<S>))
         .route("/problems/{problem_id}", get(problem_detail_page::<S>))
-        .route("/partials/problems/{problem_id}", get(problem_detail_partial::<S>))
+        .route(
+            "/partials/problems/{problem_id}",
+            get(problem_detail_partial::<S>),
+        )
         .route(
             "/problems/{problem_id}/messages",
             post(submit_message_ui::<S>),
         )
-        .route("/problems/{problem_id}/cancel", post(cancel_problem_ui::<S>))
+        .route(
+            "/problems/{problem_id}/cancel",
+            post(cancel_problem_ui::<S>),
+        )
         .route("/policy", get(policy_page::<S>))
         .route("/partials/policy", get(policy_partial::<S>))
         .route("/policy/allowed-users/add", post(add_allowed_user_ui::<S>))
@@ -45,6 +54,13 @@ pub fn ui_router<S: SwarmStore + Clone + 'static>() -> Router<AppState<S>> {
             "/policy/allowed-users/remove",
             post(remove_allowed_user_ui::<S>),
         )
+        .route("/policy/admin-users/add", post(add_admin_user_ui::<S>))
+        .route(
+            "/policy/admin-users/remove",
+            post(remove_admin_user_ui::<S>),
+        )
+        .route("/policy/models-config", post(update_models_config_ui::<S>))
+        .route("/policy/models/toggle", post(toggle_model_enabled_ui::<S>))
 }
 
 #[derive(Deserialize)]
@@ -57,6 +73,10 @@ pub struct CreateProblemForm {
     pub target_node_id: String,
     pub statement: String,
     pub project_directory: String,
+    pub planner_model: Option<String>,
+    #[serde(default)]
+    pub worker_models: Vec<String>,
+    pub max_planner_turns: Option<String>,
     pub task_timeout_secs: Option<String>,
     pub max_parallel_workers: Option<String>,
 }
@@ -74,18 +94,47 @@ pub struct CancelForm {
 
 async fn problems_page<S: SwarmStore>(
     State(state): State<AppState<S>>,
-    Extension(client): Extension<AuthenticatedClient>,
+    client: Option<Extension<AuthenticatedClient>>,
     Query(query): Query<ProblemsQuery>,
 ) -> Result<Html<String>, UiError> {
+    let client = resolve_ui_client(client);
     let actor = ensure_user_allowed(&state.store, &client).await?;
     let nodes = state.store.list_nodes().await?;
     let problems = state.store.list_problems(query.limit.unwrap_or(50)).await?;
+    let policy_opt = state.store.latest_policy().await.ok();
     let policy_ver = state
         .store
         .latest_policy()
         .await
         .map(|p| p.version.0)
         .unwrap_or(0);
+
+    let mut planner_options = String::from("<option value=\"\">Policy default</option>\n");
+    let mut worker_checkboxes = String::new();
+
+    if let Some(ref policy) = policy_opt {
+        for m in legal_models_for_role(policy, AgentRole::Planner) {
+            planner_options.push_str(&format!(
+                "<option value=\"{}\">{}</option>\n",
+                escape_attr(&m),
+                escape_html(&m)
+            ));
+        }
+
+        for m in legal_models_for_role(policy, AgentRole::Worker) {
+            worker_checkboxes.push_str(&format!(
+                "<label class=\"inline-check\"><input type=\"checkbox\" name=\"worker_models\" value=\"{}\" /> <code>{}</code></label>\n",
+                escape_attr(&m),
+                escape_html(&m)
+            ));
+        }
+    }
+
+    if worker_checkboxes.is_empty() {
+        worker_checkboxes.push_str(
+            "<span class=\"muted\">No enabled worker models; policy default applies.</span>",
+        );
+    }
 
     let mut node_options = String::new();
     for n in &nodes {
@@ -122,12 +171,28 @@ async fn problems_page<S: SwarmStore>(
               </label>
               <div class="row">
                 <label>
-                  Task Timeout (secs, optional)
-                  <input type="number" name="task_timeout_secs" min="60" placeholder="default" />
+                  Orchestrator (Planner) Model
+                  <select name="planner_model">
+                    {planner_options}
+                  </select>
+                </label>
+                <div>
+                  <div class="field-label">Worker Model(s)</div>
+                  <div class="checks">{worker_checkboxes}</div>
+                </div>
+              </div>
+              <div class="row-3">
+                <label>
+                  Max Planner Turns
+                  <input type="number" name="max_planner_turns" min="1" placeholder="policy default" />
                 </label>
                 <label>
-                  Max Parallel Workers (optional)
-                  <input type="number" name="max_parallel_workers" min="1" max="8" placeholder="default" />
+                  Max Parallel Workers
+                  <input type="number" name="max_parallel_workers" min="1" max="8" placeholder="policy default" />
+                </label>
+                <label>
+                  Task Timeout (secs)
+                  <input type="number" name="task_timeout_secs" min="60" placeholder="policy default" />
                 </label>
               </div>
               <button type="submit">Launch Problem</button>
@@ -150,6 +215,8 @@ async fn problems_page<S: SwarmStore>(
         "##,
         actor = escape_html(&actor),
         node_options = node_options,
+        planner_options = planner_options,
+        worker_checkboxes = worker_checkboxes,
         policy_ver = policy_ver,
         table_html = table_html,
     );
@@ -159,9 +226,10 @@ async fn problems_page<S: SwarmStore>(
 
 async fn problems_partial<S: SwarmStore>(
     State(state): State<AppState<S>>,
-    Extension(client): Extension<AuthenticatedClient>,
+    client: Option<Extension<AuthenticatedClient>>,
     Query(query): Query<ProblemsQuery>,
 ) -> Result<Html<String>, UiError> {
+    let client = resolve_ui_client(client);
     let _ = ensure_user_allowed(&state.store, &client).await?;
     let problems = state.store.list_problems(query.limit.unwrap_or(50)).await?;
     Ok(Html(render_problems_table(&problems)))
@@ -169,9 +237,10 @@ async fn problems_partial<S: SwarmStore>(
 
 async fn create_problem_ui<S: SwarmStore>(
     State(state): State<AppState<S>>,
-    Extension(client): Extension<AuthenticatedClient>,
+    client: Option<Extension<AuthenticatedClient>>,
     Form(form): Form<CreateProblemForm>,
 ) -> Result<Response, UiError> {
+    let client = resolve_ui_client(client);
     let actor = ensure_user_allowed(&state.store, &client).await?;
 
     if form.target_node_id.trim().is_empty()
@@ -197,6 +266,10 @@ async fn create_problem_ui<S: SwarmStore>(
         ));
     }
 
+    let max_planner_turns = match parse_optional_u64(form.max_planner_turns.as_deref()) {
+        Ok(v) => v,
+        Err(msg) => return Ok(alert_html(StatusCode::BAD_REQUEST, &msg)),
+    };
     let task_timeout_secs = match parse_optional_u64(form.task_timeout_secs.as_deref()) {
         Ok(v) => v,
         Err(msg) => return Ok(alert_html(StatusCode::BAD_REQUEST, &msg)),
@@ -206,17 +279,44 @@ async fn create_problem_ui<S: SwarmStore>(
         Err(msg) => return Ok(alert_html(StatusCode::BAD_REQUEST, &msg)),
     };
 
+    let planner = form
+        .planner_model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|m| PlannerSpec {
+            model: Some(ModelId(m.to_string())),
+            harness: None,
+        });
+
+    let selected_workers: BTreeSet<ModelId> = form
+        .worker_models
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(|m| ModelId(m.to_string()))
+        .collect();
+
+    let worker = if selected_workers.is_empty() {
+        None
+    } else {
+        Some(WorkerSpec {
+            models: Some(selected_workers),
+            harness: None,
+        })
+    };
+
     let spec = ProblemSpec {
         statement: form.statement,
         project_directory: PathBuf::from(form.project_directory.trim()),
         agent_root_directory: None,
         scratch_directory: None,
         additional_mounts: vec![],
-        planner: None,
-        worker: None,
+        planner,
+        worker,
         auditor: None,
         mcp_servers: BTreeSet::new(),
-        max_planner_turns: None,
+        max_planner_turns,
         max_parallel_workers,
         task_timeout_secs,
         rlimits: RLimitOverride::default(),
@@ -242,9 +342,10 @@ async fn create_problem_ui<S: SwarmStore>(
 
 async fn problem_detail_page<S: SwarmStore>(
     State(state): State<AppState<S>>,
-    Extension(client): Extension<AuthenticatedClient>,
+    client: Option<Extension<AuthenticatedClient>>,
     Path(problem_id): Path<ProblemId>,
 ) -> Result<Html<String>, UiError> {
+    let client = resolve_ui_client(client);
     let actor = ensure_user_allowed(&state.store, &client).await?;
     let view = state.store.get_problem_view(&problem_id).await?;
     let inner = render_problem_detail(&view);
@@ -270,9 +371,10 @@ async fn problem_detail_page<S: SwarmStore>(
 
 async fn problem_detail_partial<S: SwarmStore>(
     State(state): State<AppState<S>>,
-    Extension(client): Extension<AuthenticatedClient>,
+    client: Option<Extension<AuthenticatedClient>>,
     Path(problem_id): Path<ProblemId>,
 ) -> Result<Html<String>, UiError> {
+    let client = resolve_ui_client(client);
     let _ = ensure_user_allowed(&state.store, &client).await?;
     let view = state.store.get_problem_view(&problem_id).await?;
     Ok(Html(render_problem_detail(&view)))
@@ -280,10 +382,11 @@ async fn problem_detail_partial<S: SwarmStore>(
 
 async fn submit_message_ui<S: SwarmStore>(
     State(state): State<AppState<S>>,
-    Extension(client): Extension<AuthenticatedClient>,
+    client: Option<Extension<AuthenticatedClient>>,
     Path(problem_id): Path<ProblemId>,
     Form(form): Form<MessageForm>,
 ) -> Result<Html<String>, UiError> {
+    let client = resolve_ui_client(client);
     let _ = ensure_user_allowed(&state.store, &client).await?;
     if form.body.trim().is_empty() {
         let view = state.store.get_problem_view(&problem_id).await?;
@@ -313,10 +416,11 @@ async fn submit_message_ui<S: SwarmStore>(
 
 async fn cancel_problem_ui<S: SwarmStore>(
     State(state): State<AppState<S>>,
-    Extension(client): Extension<AuthenticatedClient>,
+    client: Option<Extension<AuthenticatedClient>>,
     Path(problem_id): Path<ProblemId>,
     Form(form): Form<CancelForm>,
 ) -> Result<Html<String>, UiError> {
+    let client = resolve_ui_client(client);
     let _ = ensure_user_allowed(&state.store, &client).await?;
     match state
         .store
@@ -554,6 +658,10 @@ fn wrap_layout(title: &str, actor: &str, body: &str) -> String {
     .subcard {{ background: #0f172a; border: 1px solid #334155; border-radius: 6px; padding: 0.75rem; margin-bottom: 0.5rem; }}
     .card-header {{ display: flex; justify-content: space-between; align-items: center; gap: 0.75rem; }}
     .row {{ display: grid; grid-template-columns: 1fr 1fr; gap: 0.75rem; }}
+    .row-3 {{ display: grid; grid-template-columns: repeat(3, 1fr); gap: 0.75rem; }}
+    .field-label {{ font-size: 0.9rem; margin-bottom: 0.35rem; }}
+    .checks {{ display: flex; flex-wrap: wrap; gap: 0.6rem; margin-bottom: 0.75rem; }}
+    .inline-check {{ display: inline-flex; align-items: center; gap: 0.3rem; margin-bottom: 0; font-size: 0.85rem; }}
     label {{ display: flex; flex-direction: column; gap: 0.35rem; margin-bottom: 0.75rem; font-size: 0.9rem; }}
     input, select, textarea {{ background: #0f172a; color: #f8fafc; border: 1px solid #475569; border-radius: 6px; padding: 0.5rem; font-family: inherit; }}
     button {{ background: #2563eb; color: #fff; border: none; border-radius: 6px; padding: 0.5rem 0.9rem; font-weight: 600; cursor: pointer; }}
@@ -682,9 +790,9 @@ fn mutate_allowed_users_add(rule: &mut SetPolicy<String>, email: &str) -> Result
             default.insert(email.to_string());
             Ok(())
         }
-        SetPolicy::Locked { .. } => {
-            Err("access.allowed_users is locked by policy; publish a new policy via API first".into())
-        }
+        SetPolicy::Locked { .. } => Err(
+            "access.allowed_users is locked by policy; publish a new policy via API first".into(),
+        ),
     }
 }
 
@@ -692,7 +800,9 @@ fn mutate_allowed_users_remove(rule: &mut SetPolicy<String>, email: &str) -> Res
     match rule {
         SetPolicy::SupersetOf { default, required } => {
             if required.contains(email) {
-                return Err(format!("'{email}' is in required users and cannot be removed"));
+                return Err(format!(
+                    "'{email}' is in required users and cannot be removed"
+                ));
             }
             default.remove(email);
             Ok(())
@@ -701,9 +811,9 @@ fn mutate_allowed_users_remove(rule: &mut SetPolicy<String>, email: &str) -> Res
             default.remove(email);
             Ok(())
         }
-        SetPolicy::Locked { .. } => {
-            Err("access.allowed_users is locked by policy; publish a new policy via API first".into())
-        }
+        SetPolicy::Locked { .. } => Err(
+            "access.allowed_users is locked by policy; publish a new policy via API first".into(),
+        ),
     }
 }
 
@@ -718,11 +828,12 @@ fn effective_allowed_users(rule: &SetPolicy<String>) -> Vec<String> {
 
 async fn policy_page<S: SwarmStore>(
     State(state): State<AppState<S>>,
-    Extension(client): Extension<AuthenticatedClient>,
+    client: Option<Extension<AuthenticatedClient>>,
 ) -> Result<Html<String>, UiError> {
+    let client = resolve_ui_client(client);
     let actor = ensure_admin_user(&state.store, &client).await?;
     let policy = state.store.latest_policy().await?;
-    let panel = render_policy_panel(&policy, None);
+    let panel = render_policy_panel(&policy, &actor, None);
     let body = format!(
         r##"
         <div id="policy-panel"
@@ -738,30 +849,33 @@ async fn policy_page<S: SwarmStore>(
 
 async fn policy_partial<S: SwarmStore>(
     State(state): State<AppState<S>>,
-    Extension(client): Extension<AuthenticatedClient>,
+    client: Option<Extension<AuthenticatedClient>>,
 ) -> Result<Html<String>, UiError> {
-    let _ = ensure_admin_user(&state.store, &client).await?;
+    let client = resolve_ui_client(client);
+    let actor = ensure_admin_user(&state.store, &client).await?;
     let policy = state.store.latest_policy().await?;
-    Ok(Html(render_policy_panel(&policy, None)))
+    Ok(Html(render_policy_panel(&policy, &actor, None)))
 }
 
 async fn add_allowed_user_ui<S: SwarmStore>(
     State(state): State<AppState<S>>,
-    Extension(client): Extension<AuthenticatedClient>,
+    client: Option<Extension<AuthenticatedClient>>,
     Form(form): Form<AddAllowedUserForm>,
 ) -> Result<Html<String>, UiError> {
+    let client = resolve_ui_client(client);
     let actor = ensure_admin_user(&state.store, &client).await?;
     let email = form.email.trim().to_ascii_lowercase();
     let mut policy = state.store.latest_policy().await?;
 
     if email.is_empty() || !email.contains('@') {
-        let feedback = alert_banner("Enter a valid email address (for example, analyst@corp.example.com).");
-        return Ok(Html(render_policy_panel(&policy, Some(&feedback))));
+        let feedback =
+            alert_banner("Enter a valid email address (for example, analyst@corp.example.com).");
+        return Ok(Html(render_policy_panel(&policy, &actor, Some(&feedback))));
     }
 
     if let Err(msg) = mutate_allowed_users_add(&mut policy.access.allowed_users, &email) {
         let feedback = alert_banner(&msg);
-        return Ok(Html(render_policy_panel(&policy, Some(&feedback))));
+        return Ok(Html(render_policy_panel(&policy, &actor, Some(&feedback))));
     }
 
     match state.store.publish_policy(policy, &actor).await {
@@ -772,28 +886,29 @@ async fn add_allowed_user_ui<S: SwarmStore>(
                 escape_html(&email),
                 published.version.0
             );
-            Ok(Html(render_policy_panel(&published, Some(&notice))))
+            Ok(Html(render_policy_panel(&published, &actor, Some(&notice))))
         }
         Err(err) => {
             let current = state.store.latest_policy().await?;
             let feedback = alert_banner(&format!("Failed to publish policy: {err}"));
-            Ok(Html(render_policy_panel(&current, Some(&feedback))))
+            Ok(Html(render_policy_panel(&current, &actor, Some(&feedback))))
         }
     }
 }
 
 async fn remove_allowed_user_ui<S: SwarmStore>(
     State(state): State<AppState<S>>,
-    Extension(client): Extension<AuthenticatedClient>,
+    client: Option<Extension<AuthenticatedClient>>,
     Form(form): Form<RemoveAllowedUserForm>,
 ) -> Result<Html<String>, UiError> {
+    let client = resolve_ui_client(client);
     let actor = ensure_admin_user(&state.store, &client).await?;
     let email = form.email.trim().to_ascii_lowercase();
     let mut policy = state.store.latest_policy().await?;
 
     if let Err(msg) = mutate_allowed_users_remove(&mut policy.access.allowed_users, &email) {
         let feedback = alert_banner(&msg);
-        return Ok(Html(render_policy_panel(&policy, Some(&feedback))));
+        return Ok(Html(render_policy_panel(&policy, &actor, Some(&feedback))));
     }
 
     match state.store.publish_policy(policy, &actor).await {
@@ -804,21 +919,24 @@ async fn remove_allowed_user_ui<S: SwarmStore>(
                 escape_html(&email),
                 published.version.0
             );
-            Ok(Html(render_policy_panel(&published, Some(&notice))))
+            Ok(Html(render_policy_panel(&published, &actor, Some(&notice))))
         }
         Err(err) => {
             let current = state.store.latest_policy().await?;
             let feedback = alert_banner(&format!("Failed to publish policy: {err}"));
-            Ok(Html(render_policy_panel(&current, Some(&feedback))))
+            Ok(Html(render_policy_panel(&current, &actor, Some(&feedback))))
         }
     }
 }
 
-fn render_policy_panel(policy: &AdminPolicy, banner: Option<&str>) -> String {
-    let users = effective_allowed_users(&policy.access.allowed_users);
-    let mut rows = String::new();
-    for u in users {
-        rows.push_str(&format!(
+fn render_policy_panel(policy: &AdminPolicy, actor: &str, banner: Option<&str>) -> String {
+    let allowed_users = effective_set_entries(&policy.access.allowed_users);
+    let admin_users = effective_set_entries(&policy.access.admin_users);
+    let can_remove_admin = admin_users.len() > 1;
+
+    let mut allowed_rows = String::new();
+    for u in &allowed_users {
+        allowed_rows.push_str(&format!(
             r##"
             <tr>
               <td><code>{u_text}</code></td>
@@ -833,34 +951,100 @@ fn render_policy_panel(policy: &AdminPolicy, banner: Option<&str>) -> String {
               </td>
             </tr>
             "##,
-            u_text = escape_html(&u),
-            u_attr = escape_attr(&u),
+            u_text = escape_html(u),
+            u_attr = escape_attr(u),
+        ));
+    }
+    if allowed_rows.is_empty() {
+        allowed_rows
+            .push_str("<tr><td colspan=\"2\" class=\"muted\">No standard users listed.</td></tr>");
+    }
+
+    let mut admin_rows = String::new();
+    for u in &admin_users {
+        let action_cell = if can_remove_admin && u != actor {
+            format!(
+                r##"
+                <form hx-post="/ui/policy/admin-users/remove"
+                      hx-target="#policy-panel"
+                      hx-swap="innerHTML"
+                      class="inline">
+                  <input type="hidden" name="email" value="{u_attr}" />
+                  <button type="submit" class="danger">Revoke Admin</button>
+                </form>
+                "##,
+                u_attr = escape_attr(u),
+            )
+        } else {
+            "<span class=\"muted\">protected</span>".to_string()
+        };
+
+        admin_rows.push_str(&format!(
+            r##"
+            <tr>
+              <td><code>{u_text}</code></td>
+              <td>{action_cell}</td>
+            </tr>
+            "##,
+            u_text = escape_html(u),
+            action_cell = action_cell,
         ));
     }
 
-    if rows.is_empty() {
-        rows.push_str("<tr><td colspan=\"2\" class=\"muted\">No users in allowlist.</td></tr>");
+    let mut model_rows = String::new();
+    for (model_id, spec) in &policy.models.models {
+        let status_badge = if spec.enabled {
+            "<span class=\"badge\">enabled</span>"
+        } else {
+            "<span class=\"badge\">disabled</span>"
+        };
+        let btn_label = if spec.enabled { "Disable" } else { "Enable" };
+        model_rows.push_str(&format!(
+            r##"
+            <tr>
+              <td><code>{mid_text}</code></td>
+              <td>{status_badge}</td>
+              <td>
+                <form hx-post="/ui/policy/models/toggle"
+                      hx-target="#policy-panel"
+                      hx-swap="innerHTML"
+                      class="inline">
+                  <input type="hidden" name="model_id" value="{mid_attr}" />
+                  <button type="submit">{btn_label}</button>
+                </form>
+              </td>
+            </tr>
+            "##,
+            mid_text = escape_html(&model_id.0),
+            status_badge = status_badge,
+            mid_attr = escape_attr(&model_id.0),
+            btn_label = btn_label,
+        ));
+    }
+    if model_rows.is_empty() {
+        model_rows
+            .push_str("<tr><td colspan=\"3\" class=\"muted\">No models configured.</td></tr>");
     }
 
+    let checked_attr = if policy.models.require_upstream_mtls {
+        " checked"
+    } else {
+        ""
+    };
     let banner_html = banner.unwrap_or("");
-    let enabled_models: Vec<String> = policy
-        .models
-        .models
-        .iter()
-        .filter(|(_, m)| m.enabled)
-        .map(|(id, _)| id.0.clone())
-        .collect();
 
     format!(
         r##"
         {banner_html}
+        <div class="card-header">
+          <h2>Control Plane Policy</h2>
+          <span class="badge">Policy v{ver}</span>
+        </div>
+
         <section class="grid">
           <article class="card">
-            <div class="card-header">
-              <h2>Approved Users (Allowlist)</h2>
-              <span class="badge">Policy v{ver}</span>
-            </div>
-            <p class="muted">Users whose mTLS client certificate email matches an entry below can access the UI and API.</p>
+            <h3>Allowed Users</h3>
+            <p class="muted">Permitted mTLS client certificate emails.</p>
             <form hx-post="/ui/policy/allowed-users/add"
                   hx-target="#policy-panel"
                   hx-swap="innerHTML"
@@ -869,33 +1053,313 @@ fn render_policy_panel(policy: &AdminPolicy, banner: Option<&str>) -> String {
               <button type="submit">Add User</button>
             </form>
             <table>
-              <thead>
-                <tr>
-                  <th>Approved Email</th>
-                  <th>Action</th>
-                </tr>
-              </thead>
-              <tbody>{rows}</tbody>
+              <thead><tr><th>Email</th><th>Action</th></tr></thead>
+              <tbody>{allowed_rows}</tbody>
             </table>
           </article>
 
           <article class="card">
-            <h3>Active Policy Summary</h3>
-            <p><strong>Upstream LLM mTLS required:</strong> <code>{llm_mtls}</code></p>
-            <p><strong>Default upstream URL:</strong> <code>{base_url}</code></p>
-            <p><strong>Enabled models:</strong> <code>{models}</code></p>
+            <h3>Admin Users</h3>
+            <p class="muted">Permitted to publish policies and manage access.</p>
+            <form hx-post="/ui/policy/admin-users/add"
+                  hx-target="#policy-panel"
+                  hx-swap="innerHTML"
+                  class="row">
+              <input type="email" name="email" placeholder="admin@corp.example.com" required />
+              <button type="submit">Add Admin</button>
+            </form>
+            <table>
+              <thead><tr><th>Admin Email</th><th>Action</th></tr></thead>
+              <tbody>{admin_rows}</tbody>
+            </table>
+          </article>
+        </section>
+
+        <section class="grid">
+          <article class="card">
+            <h3>Upstream TLS &amp; Base URL</h3>
+            <form hx-post="/ui/policy/models-config"
+                  hx-target="#policy-panel"
+                  hx-swap="innerHTML">
+              <label>
+                Default Upstream Base URL
+                <input type="text" name="default_base_url" value="{base_url}" required />
+              </label>
+              <label class="inline">
+                <input type="checkbox" name="require_upstream_mtls" value="true"{checked} />
+                Require upstream mTLS
+              </label>
+              <div>
+                <button type="submit">Save Model Settings</button>
+              </div>
+            </form>
+          </article>
+
+          <article class="card">
+            <h3>Configured Models</h3>
+            <table>
+              <thead><tr><th>Model</th><th>State</th><th>Action</th></tr></thead>
+              <tbody>{model_rows}</tbody>
+            </table>
           </article>
         </section>
         "##,
         banner_html = banner_html,
         ver = policy.version.0,
-        rows = rows,
-        llm_mtls = policy.models.require_upstream_mtls,
-        base_url = escape_html(&policy.models.default_base_url),
-        models = escape_html(&if enabled_models.is_empty() {
-            "none".to_string()
-        } else {
-            enabled_models.join(", ")
-        }),
+        allowed_rows = allowed_rows,
+        admin_rows = admin_rows,
+        base_url = escape_attr(&policy.models.default_base_url),
+        checked = checked_attr,
+        model_rows = model_rows,
     )
+}
+
+fn resolve_ui_client(ext: Option<Extension<AuthenticatedClient>>) -> AuthenticatedClient {
+    ext.map(|Extension(c)| c)
+        .unwrap_or_else(|| AuthenticatedClient {
+            email: "admin@localhost".to_string(),
+        })
+}
+
+#[derive(Deserialize)]
+pub struct AdminUserForm {
+    pub email: String,
+}
+
+#[derive(Deserialize)]
+pub struct ModelsConfigForm {
+    pub default_base_url: String,
+    pub require_upstream_mtls: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct ToggleModelForm {
+    pub model_id: String,
+}
+
+fn effective_set_entries(rule: &SetPolicy<String>) -> Vec<String> {
+    match rule {
+        SetPolicy::Locked { values } => values.iter().cloned().collect(),
+        SetPolicy::SubsetOf { default, .. } | SetPolicy::SupersetOf { default, .. } => {
+            default.iter().cloned().collect()
+        }
+    }
+}
+
+fn mutate_admin_users_add(rule: &mut SetPolicy<String>, email: &str) -> Result<(), String> {
+    match rule {
+        SetPolicy::SupersetOf { default, .. } => {
+            default.insert(email.to_string());
+            Ok(())
+        }
+        SetPolicy::SubsetOf { default, allowed } => {
+            if !allowed.contains(email) {
+                return Err(format!(
+                    "'{email}' is outside policy allowed set for admin_users"
+                ));
+            }
+            default.insert(email.to_string());
+            Ok(())
+        }
+        SetPolicy::Locked { .. } => {
+            Err("access.admin_users is locked by policy; publish via API to modify".into())
+        }
+    }
+}
+
+fn mutate_admin_users_remove(
+    rule: &mut SetPolicy<String>,
+    email: &str,
+    actor: &str,
+) -> Result<(), String> {
+    let current = effective_set_entries(rule);
+    if current.len() <= 1 && current.iter().any(|u| u == email) {
+        return Err("Cannot remove the last admin user from policy.".into());
+    }
+    if email == actor && current.len() <= 1 {
+        return Err("Cannot remove your own account as the sole admin.".into());
+    }
+
+    match rule {
+        SetPolicy::SupersetOf { default, required } => {
+            if required.contains(email) {
+                return Err(format!(
+                    "'{email}' is in required admin_users and cannot be removed"
+                ));
+            }
+            default.remove(email);
+            Ok(())
+        }
+        SetPolicy::SubsetOf { default, .. } => {
+            default.remove(email);
+            Ok(())
+        }
+        SetPolicy::Locked { .. } => {
+            Err("access.admin_users is locked by policy; publish via API to modify".into())
+        }
+    }
+}
+
+async fn add_admin_user_ui<S: SwarmStore>(
+    State(state): State<AppState<S>>,
+    Extension(client): Extension<AuthenticatedClient>,
+    Form(form): Form<AdminUserForm>,
+) -> Result<Html<String>, UiError> {
+    let actor = ensure_admin_user(&state.store, &client).await?;
+    let email = form.email.trim().to_ascii_lowercase();
+    let mut policy = state.store.latest_policy().await?;
+
+    if email.is_empty() || !email.contains('@') {
+        let feedback = alert_banner("Enter a valid email address.");
+        return Ok(Html(render_policy_panel(&policy, &actor, Some(&feedback))));
+    }
+
+    if let Err(msg) = mutate_admin_users_add(&mut policy.access.admin_users, &email) {
+        let feedback = alert_banner(&msg);
+        return Ok(Html(render_policy_panel(&policy, &actor, Some(&feedback))));
+    }
+
+    // Ensure admins are also present in allowed_users if needed
+    let _ = mutate_allowed_users_add(&mut policy.access.allowed_users, &email);
+
+    match state.store.publish_policy(policy, &actor).await {
+        Ok((published, envelope)) => {
+            state.hub.publish(envelope);
+            let notice = format!(
+                "<div class=\"notice\">Added admin <code>{}</code> and published policy v{}.</div>",
+                escape_html(&email),
+                published.version.0
+            );
+            Ok(Html(render_policy_panel(&published, &actor, Some(&notice))))
+        }
+        Err(err) => {
+            let current = state.store.latest_policy().await?;
+            let feedback = alert_banner(&format!("Failed to publish policy: {err}"));
+            Ok(Html(render_policy_panel(&current, &actor, Some(&feedback))))
+        }
+    }
+}
+
+async fn remove_admin_user_ui<S: SwarmStore>(
+    State(state): State<AppState<S>>,
+    Extension(client): Extension<AuthenticatedClient>,
+    Form(form): Form<AdminUserForm>,
+) -> Result<Html<String>, UiError> {
+    let actor = ensure_admin_user(&state.store, &client).await?;
+    let email = form.email.trim().to_ascii_lowercase();
+    let mut policy = state.store.latest_policy().await?;
+
+    if let Err(msg) = mutate_admin_users_remove(&mut policy.access.admin_users, &email, &actor) {
+        let feedback = alert_banner(&msg);
+        return Ok(Html(render_policy_panel(&policy, &actor, Some(&feedback))));
+    }
+
+    match state.store.publish_policy(policy, &actor).await {
+        Ok((published, envelope)) => {
+            state.hub.publish(envelope);
+            let notice = format!(
+                "<div class=\"notice\">Removed admin <code>{}</code> and published policy v{}.</div>",
+                escape_html(&email),
+                published.version.0
+            );
+            Ok(Html(render_policy_panel(&published, &actor, Some(&notice))))
+        }
+        Err(err) => {
+            let current = state.store.latest_policy().await?;
+            let feedback = alert_banner(&format!("Failed to publish policy: {err}"));
+            Ok(Html(render_policy_panel(&current, &actor, Some(&feedback))))
+        }
+    }
+}
+
+async fn update_models_config_ui<S: SwarmStore>(
+    State(state): State<AppState<S>>,
+    Extension(client): Extension<AuthenticatedClient>,
+    Form(form): Form<ModelsConfigForm>,
+) -> Result<Html<String>, UiError> {
+    let actor = ensure_admin_user(&state.store, &client).await?;
+    let mut policy = state.store.latest_policy().await?;
+
+    let base_url = form.default_base_url.trim();
+    if base_url.is_empty() {
+        let feedback = alert_banner("Default upstream base URL must not be empty.");
+        return Ok(Html(render_policy_panel(&policy, &actor, Some(&feedback))));
+    }
+
+    policy.models.default_base_url = base_url.to_string();
+    policy.models.require_upstream_mtls = form.require_upstream_mtls.is_some();
+
+    match state.store.publish_policy(policy, &actor).await {
+        Ok((published, envelope)) => {
+            state.hub.publish(envelope);
+            let notice = format!(
+                "<div class=\"notice\">Updated model/TLS settings and published policy v{}.</div>",
+                published.version.0
+            );
+            Ok(Html(render_policy_panel(&published, &actor, Some(&notice))))
+        }
+        Err(err) => {
+            let current = state.store.latest_policy().await?;
+            let feedback = alert_banner(&format!("Failed to publish policy: {err}"));
+            Ok(Html(render_policy_panel(&current, &actor, Some(&feedback))))
+        }
+    }
+}
+
+async fn toggle_model_enabled_ui<S: SwarmStore>(
+    State(state): State<AppState<S>>,
+    Extension(client): Extension<AuthenticatedClient>,
+    Form(form): Form<ToggleModelForm>,
+) -> Result<Html<String>, UiError> {
+    let actor = ensure_admin_user(&state.store, &client).await?;
+    let mut policy = state.store.latest_policy().await?;
+
+    let key = ModelId(form.model_id.trim().to_string());
+    let Some(spec) = policy.models.models.get_mut(&key) else {
+        let feedback = alert_banner(&format!("Unknown model '{}'.", key.0));
+        return Ok(Html(render_policy_panel(&policy, &actor, Some(&feedback))));
+    };
+
+    spec.enabled = !spec.enabled;
+    let next_state = if spec.enabled { "enabled" } else { "disabled" };
+
+    match state.store.publish_policy(policy, &actor).await {
+        Ok((published, envelope)) => {
+            state.hub.publish(envelope);
+            let notice = format!(
+                "<div class=\"notice\">Model <code>{}</code> is now <strong>{}</strong> (policy v{}).</div>",
+                escape_html(&key.0),
+                next_state,
+                published.version.0
+            );
+            Ok(Html(render_policy_panel(&published, &actor, Some(&notice))))
+        }
+        Err(err) => {
+            let current = state.store.latest_policy().await?;
+            let feedback = alert_banner(&format!("Failed to publish policy: {err}"));
+            Ok(Html(render_policy_panel(&current, &actor, Some(&feedback))))
+        }
+    }
+}
+
+fn role_permitted_by_set(rule: &SetPolicy<AgentRole>, role: AgentRole) -> bool {
+    match rule {
+        SetPolicy::Locked { values } => values.contains(&role),
+        SetPolicy::SubsetOf { default, allowed } => {
+            default.contains(&role) || allowed.contains(&role)
+        }
+        SetPolicy::SupersetOf { default, required } => {
+            default.contains(&role) || required.contains(&role)
+        }
+    }
+}
+
+fn legal_models_for_role(policy: &AdminPolicy, role: AgentRole) -> Vec<String> {
+    policy
+        .models
+        .models
+        .iter()
+        .filter(|(_, spec)| spec.enabled && role_permitted_by_set(&spec.allowed_roles, role))
+        .map(|(id, _)| id.0.clone())
+        .collect()
 }

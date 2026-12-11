@@ -11,6 +11,8 @@ use std::time::Duration;
 
 use axum::Router;
 use axum::extract::{DefaultBodyLimit, Request};
+use axum::response::Redirect;
+use axum::routing::get;
 use hyper::body::Incoming;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use tokio::net::TcpListener;
@@ -28,6 +30,7 @@ const MAX_REQUEST_BODY_BYTES: usize = 4 * 1024 * 1024;
 
 pub fn build_app<S: SwarmStore + Clone + 'static>(state: AppState<S>) -> Router {
     Router::new()
+        .route("/", get(|| async { Redirect::temporary("/ui") }))
         .nest("/api/v1", api::api_router::<S>())
         .nest("/ui", ui::ui_router::<S>())
         .layer(DefaultBodyLimit::max(MAX_REQUEST_BODY_BYTES))
@@ -48,7 +51,7 @@ pub async fn serve_with_shutdown<S: SwarmStore + Clone + 'static>(
     state: AppState<S>,
     shutdown_tx: tokio::sync::watch::Sender<bool>,
 ) -> std::io::Result<()> {
-    let app = build_api_app(state);
+    let app = build_app(state);
     let listener = TcpListener::bind(addr).await?;
     let bound_addr = listener.local_addr()?;
     tracing::info!(addr = %bound_addr, tls = false, "swarm-server listening");
@@ -69,7 +72,7 @@ pub async fn serve_tls_with_shutdown<S: SwarmStore + Clone + 'static>(
     tls_config: Arc<rustls::ServerConfig>,
 ) -> std::io::Result<()> {
     let mut shutdown_rx = state.shutdown.clone();
-    let app = build_api_app(state);
+    let app = build_app(state);
     let tls_acceptor = TlsAcceptor::from(tls_config);
     let listener = TcpListener::bind(addr).await?;
     let bound_addr = listener.local_addr()?;
