@@ -397,7 +397,7 @@ async fn full_swarm_lifecycle_policy_tightening_and_outbox_replay() {
     );
 
     // 13. Outbox SSE replay returns strictly increasing sequence IDs for this node
-    let replay = store.outbox_since_for_node(&node_id, 0, 100).await.unwrap();
+    let replay = store.outbox_since_for_node(&node_id, 0, 100, true).await.unwrap();
     assert!(replay.len() >= 8);
     assert!(replay.windows(2).all(|w| w[0].seq < w[1].seq));
     assert!(matches!(

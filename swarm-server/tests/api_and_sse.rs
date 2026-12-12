@@ -5,10 +5,10 @@ use std::time::Duration;
 
 use axum::extract::Request;
 use axum::middleware::{self, Next};
-use swarm_server::tls::AuthenticatedClient;
 use futures_util::StreamExt;
 use reqwest::StatusCode;
 use serde_json::{Value, json};
+use swarm_server::tls::AuthenticatedClient;
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
@@ -506,12 +506,19 @@ async fn sse_replays_from_last_event_id_filters_by_node_and_shuts_down_cleanly()
         .unwrap();
     assert_eq!(cancel_resp.status(), StatusCode::OK);
 
-    let live = timeout(Duration::from_secs(2), sse2.next_event())
+    let live_kill = timeout(Duration::from_secs(2), sse2.next_event())
         .await
-        .expect("timed out waiting for live event")
+        .expect("timed out waiting for kill_planner event")
         .expect("SSE closed unexpectedly");
-    assert!(live.id > last_seen);
-    assert_eq!(live.event_name, "problem_updated");
+    assert!(live_kill.id > last_seen);
+    assert_eq!(live_kill.event_name, "kill_planner");
+
+    let live_update = timeout(Duration::from_secs(2), sse2.next_event())
+        .await
+        .expect("timed out waiting for problem_updated event")
+        .expect("SSE closed unexpectedly");
+    assert!(live_update.id > live_kill.id);
+    assert_eq!(live_update.event_name, "problem_updated");
 
     // 5. Graceful shutdown closes the infinite SSE stream promptly.
     let _ = server.shutdown_tx.send(true);

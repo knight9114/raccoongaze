@@ -23,6 +23,8 @@ const REPLAY_PAGE_SIZE: i64 = 500;
 pub struct SseQuery {
     /// Optional fallback for curl/debug clients; standard clients send `Last-Event-ID`.
     pub last_event_id: Option<i64>,
+    #[serde(default)]
+    pub include_problem_updates: Option<bool>,
 }
 
 pub async fn node_events_sse<S: SwarmStore + Clone + 'static>(
@@ -62,7 +64,7 @@ pub async fn node_events_sse<S: SwarmStore + Clone + 'static>(
                         return;
                     }
                     match store
-                        .outbox_since_for_node(&node_id, high_water, REPLAY_PAGE_SIZE)
+                        .outbox_since_for_node(&node_id, high_water, REPLAY_PAGE_SIZE, query.include_problem_updates.unwrap_or(true))
                         .await
                     {
                         Ok(page) => {
@@ -107,7 +109,7 @@ pub async fn node_events_sse<S: SwarmStore + Clone + 'static>(
                 recv = rx.recv() => {
                     match recv {
                         Ok(env) => {
-                            if env.seq <= high_water || !is_targeted_to_node(&env.event, &node_id) {
+                            if env.seq <= high_water || !is_targeted_to_node(&query, &env.event, &node_id) {
                                 continue;
                             }
                             // Drain from SQLite in strict `seq` order so out-of-order broadcast
@@ -144,12 +146,14 @@ pub async fn node_events_sse<S: SwarmStore + Clone + 'static>(
     Ok(resp)
 }
 
-fn is_targeted_to_node(event: &SseEvent, node_id: &NodeId) -> bool {
+fn is_targeted_to_node(query: &SseQuery, event: &SseEvent, node_id: &NodeId) -> bool {
     match event {
-        SseEvent::PolicyUpdated { .. } | SseEvent::ProblemUpdated { .. } => true,
+        SseEvent::PolicyUpdated { .. } => true,
+        SseEvent::ProblemUpdated { .. } => query.include_problem_updates.unwrap_or(true),
         SseEvent::WakePlanner { target_node_id, .. }
         | SseEvent::AuditTaskProposal { target_node_id, .. }
         | SseEvent::DispatchWorker { target_node_id, .. }
+        | SseEvent::KillPlanner { target_node_id, .. }
         | SseEvent::KillWorker { target_node_id, .. } => target_node_id == node_id,
     }
 }
@@ -162,6 +166,7 @@ fn event_name(event: &SseEvent) -> &'static str {
         SseEvent::DispatchWorker { .. } => "dispatch_worker",
         SseEvent::KillWorker { .. } => "kill_worker",
         SseEvent::ProblemUpdated { .. } => "problem_updated",
+        SseEvent::KillPlanner { .. } => "kill_planner",
     }
 }
 

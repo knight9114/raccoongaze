@@ -140,10 +140,7 @@ impl HarnessAdapter for ClaudeAdapter {
             "1".into(),
         );
         if let Some(tok) = req.proxy.audit_token() {
-            env.insert(
-                CLAUDE_AUDIT_TOKEN_ENV.into(),
-                tok.expose().to_string(),
-            );
+            env.insert(CLAUDE_AUDIT_TOKEN_ENV.into(), tok.expose().to_string());
         }
         extend_path_env(&mut env, req.extra_path_dirs);
 

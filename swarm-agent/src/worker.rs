@@ -14,7 +14,7 @@ use swarm_core::state::TaskFailureReason;
 use swarm_harnesses::{NormalizedToolCall, requires_runtime_audit};
 use swarm_store::{WorkerClaimOutcome, WorkerCompletion};
 
-use crate::auditor::{RuntimeAuditParams, audit_runtime_tool_call};
+use crate::auditor::{AuditorClientCache, RuntimeAuditParams, audit_runtime_tool_call};
 use crate::client::ControlPlaneClient;
 use crate::errors::AgentError;
 use crate::exec::{
@@ -28,6 +28,7 @@ use crate::prompts::{worker_system_prompt, worker_task_prompt};
 pub async fn run_worker_task(
     client: &ControlPlaneClient,
     secrets: &HostSecrets,
+    auditor_clients: Arc<AuditorClientCache>,
     problem_id: &ProblemId,
     task_id: &TaskId,
     mut kill_rx: oneshot::Receiver<String>,
@@ -131,6 +132,7 @@ pub async fn run_worker_task(
     let tool_audit_hook: Option<ToolAuditHook> = auditor_cfg.map(|auditor| {
         let client = client.clone();
         let secrets = secrets_arc.clone();
+        let auditor_clients = auditor_clients.clone();
         let problem_id = problem_id.clone();
         let task_id = task_id.clone();
         let problem_spec = problem_spec.clone();
@@ -142,6 +144,7 @@ pub async fn run_worker_task(
                   -> Pin<Box<dyn Future<Output = ToolHookAction> + Send>> {
                 let client = client.clone();
                 let secrets = secrets.clone();
+                let auditor_clients = auditor_clients.clone();
                 let auditor = auditor.clone();
                 let problem_id = problem_id.clone();
                 let task_id = task_id.clone();
@@ -162,6 +165,7 @@ pub async fn run_worker_task(
 
                     match audit_runtime_tool_call(RuntimeAuditParams {
                         client: &client,
+                        http_cache: &auditor_clients,
                         auditor_cfg: &auditor,
                         secrets: &secrets,
                         problem_id: &problem_id,

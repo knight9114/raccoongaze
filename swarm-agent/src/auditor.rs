@@ -1,3 +1,6 @@
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Mutex as StdMutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rand::Rng;
@@ -48,6 +51,7 @@ pub struct PreTaskAuditParams<'a> {
     pub task_id: &'a TaskId,
     pub problem_spec: &'a ProblemSpec,
     pub task_spec: &'a TaskSpec,
+    pub http_cache: &'a AuditorClientCache,
 }
 
 /// Handles `SseEvent::AuditTaskProposal`: runs the Auditor over direct HTTP and submits
@@ -65,32 +69,39 @@ pub async fn handle_pre_task_audit(
     );
 
     let prompt = pre_task_audit_prompt(params.problem_spec, params.task_id, params.task_spec);
-    let (decision, trace) =
-        match invoke_auditor(params.auditor_cfg, params.secrets, &prompt, kill_rx).await {
-            Ok(out) => (out.decision, out.trace),
-            Err(AgentError::Cancelled(reason)) => {
-                // Leave task in AuditingProposal so a restarted node can re-audit cleanly.
-                tracing::info!(
-                    problem = %params.problem_id.0,
-                    task = %params.task_id.0,
-                    %reason,
-                    "pre-task audit cancelled before completion"
-                );
-                return Ok(());
-            }
-            Err(err) => {
-                tracing::error!(
-                    problem = %params.problem_id.0,
-                    task = %params.task_id.0,
-                    error = %err,
-                    "pre-task auditor failed; failing closed with Denied"
-                );
-                (
-                    fail_closed_denial(format!("auditor execution failed (fail-closed): {err}")),
-                    json!({ "auditor_error": err.to_string() }),
-                )
-            }
-        };
+    let (decision, trace) = match invoke_auditor(
+        params.auditor_cfg,
+        params.secrets,
+        params.http_cache,
+        &prompt,
+        kill_rx,
+    )
+    .await
+    {
+        Ok(out) => (out.decision, out.trace),
+        Err(AgentError::Cancelled(reason)) => {
+            // Leave task in AuditingProposal so a restarted node can re-audit cleanly.
+            tracing::info!(
+                problem = %params.problem_id.0,
+                task = %params.task_id.0,
+                %reason,
+                "pre-task audit cancelled before completion"
+            );
+            return Ok(());
+        }
+        Err(err) => {
+            tracing::error!(
+                problem = %params.problem_id.0,
+                task = %params.task_id.0,
+                error = %err,
+                "pre-task auditor failed; failing closed with Denied"
+            );
+            (
+                fail_closed_denial(format!("auditor execution failed (fail-closed): {err}")),
+                json!({ "auditor_error": err.to_string() }),
+            )
+        }
+    };
 
     let approved = matches!(decision, AuditDecision::Approved);
     let retries = trace.get("retries").and_then(Value::as_u64).unwrap_or(0);
@@ -134,6 +145,7 @@ pub async fn handle_pre_task_audit(
 
 pub struct RuntimeAuditParams<'a> {
     pub client: &'a ControlPlaneClient,
+    pub http_cache: &'a AuditorClientCache,
     pub auditor_cfg: &'a EffectiveAuditorConfig,
     pub secrets: &'a HostSecrets,
     pub problem_id: &'a ProblemId,
@@ -165,7 +177,15 @@ pub async fn audit_runtime_tool_call(
         ToolClassification::UnknownFailClosed | ToolClassification::ReadOnlySafe => None,
     };
 
-    let outcome = match invoke_auditor(params.auditor_cfg, params.secrets, &prompt, None).await {
+    let outcome = match invoke_auditor(
+        params.auditor_cfg,
+        params.secrets,
+        params.http_cache,
+        &prompt,
+        None,
+    )
+    .await
+    {
         Ok(out) => {
             let approved = matches!(out.decision, AuditDecision::Approved);
             let retries = out
@@ -255,13 +275,14 @@ struct ChatMessage {
 async fn invoke_auditor(
     cfg: &EffectiveAuditorConfig,
     secrets: &HostSecrets,
+    http_cache: &AuditorClientCache,
     prompt: &str,
     kill_rx: Option<oneshot::Receiver<String>>,
 ) -> Result<AuditOutcome, AgentError> {
     let budget_secs = cfg.timeout_secs().clamp(1, AUDITOR_TIMEOUT_SECS);
     let total_budget = Duration::from_secs(budget_secs);
 
-    let fut = run_direct_http_audit(cfg.model(), cfg.upstream(), secrets, prompt);
+    let fut = run_direct_http_audit(http_cache, cfg.model(), cfg.upstream(), secrets, prompt);
     tokio::pin!(fut);
 
     let result = match kill_rx {
@@ -290,6 +311,7 @@ async fn invoke_auditor(
 }
 
 async fn run_direct_http_audit(
+    http_cache: &AuditorClientCache,
     model: &ModelId,
     upstream: &ResolvedUpstream,
     secrets: &HostSecrets,
@@ -297,7 +319,7 @@ async fn run_direct_http_audit(
 ) -> Result<AuditOutcome, AgentError> {
     let endpoint = chat_completions_url(&upstream.base_url);
     let api_key = resolve_audit_api_key(model, &upstream.api_key_source, secrets)?;
-    let client = build_auditor_http_client(upstream, secrets)?;
+    let client = http_cache.get_or_build(upstream, secrets)?;
 
     let payload = json!({
         "model": model.0,
@@ -448,9 +470,9 @@ fn build_auditor_http_client(
                 url::Url::parse(&upstream.base_url).ok().and_then(|u| u.host().map(|h| h.to_string())),
                 Some(ref h) if h.eq_ignore_ascii_case("localhost"),
             ))
-        {
-            builder = builder.no_proxy();
-        }
+    {
+        builder = builder.no_proxy();
+    }
 
     Ok(builder.build()?)
 }
@@ -572,6 +594,60 @@ pub(crate) fn fail_closed_denial(reason: String) -> AuditDecision {
     AuditDecision::Denied {
         reason,
         violated_rules: Vec::new(),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct AuditorClientKey {
+    require_mtls: bool,
+    is_loopback: bool,
+    ca_bundle_path: Option<PathBuf>,
+    pfx_path: Option<PathBuf>,
+}
+
+#[derive(Default)]
+pub struct AuditorClientCache {
+    clients: StdMutex<HashMap<AuditorClientKey, Client>>,
+}
+
+impl AuditorClientCache {
+    pub fn get_or_build(
+        &self,
+        upstream: &ResolvedUpstream,
+        secrets: &HostSecrets,
+    ) -> Result<Client, AgentError> {
+        let key = AuditorClientKey {
+            require_mtls: upstream.require_mtls,
+            is_loopback: is_loopback_base_url(&upstream.base_url),
+            ca_bundle_path: upstream.identity.as_ref().map(|i| i.ca_bundle_path.clone()),
+            pfx_path: upstream.identity.as_ref().map(|i| i.pfx_path.clone()),
+        };
+
+        if let Some(existing) = self
+            .clients
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+            .cloned()
+        {
+            return Ok(existing);
+        }
+
+        // Build outside the lock (disk I/O + PBKDF2 PFX decryption)
+        let built = build_auditor_http_client(upstream, secrets)?;
+        let mut map = self.clients.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(map.entry(key).or_insert(built).clone())
+    }
+}
+
+fn is_loopback_base_url(base_url: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(base_url) else {
+        return false;
+    };
+    match parsed.host() {
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Domain(d)) => d.eq_ignore_ascii_case("localhost"),
+        _ => false,
     }
 }
 
@@ -741,15 +817,27 @@ mod tests {
         };
         let secrets = HostSecrets::default();
 
-        let approved = run_direct_http_audit(&model, &upstream, &secrets, "check safe command")
-            .await
-            .unwrap();
+        let approved = run_direct_http_audit(
+            &AuditorClientCache::default(),
+            &model,
+            &upstream,
+            &secrets,
+            "check safe command",
+        )
+        .await
+        .unwrap();
         assert_eq!(approved.decision, AuditDecision::Approved);
         assert_eq!(approved.trace["retries"], json!(0));
 
-        let denied = run_direct_http_audit(&model, &upstream, &secrets, "check rm -rf")
-            .await
-            .unwrap();
+        let denied = run_direct_http_audit(
+            &AuditorClientCache::default(),
+            &model,
+            &upstream,
+            &secrets,
+            "check rm -rf",
+        )
+        .await
+        .unwrap();
         assert!(matches!(
             denied.decision,
             AuditDecision::Denied { ref reason, .. } if reason == "unsafe rm"
@@ -774,9 +862,15 @@ mod tests {
             identity: None,
             api_key_source: ApiKeySource::None,
         };
-        let out = run_direct_http_audit(&model, &upstream, &HostSecrets::default(), "prompt")
-            .await
-            .unwrap();
+        let out = run_direct_http_audit(
+            &AuditorClientCache::default(),
+            &model,
+            &upstream,
+            &HostSecrets::default(),
+            "prompt",
+        )
+        .await
+        .unwrap();
         assert_eq!(out.decision, AuditDecision::Approved);
         assert_eq!(out.trace["retries"], json!(2));
         handle.abort();
@@ -790,9 +884,15 @@ mod tests {
             identity: None,
             api_key_source: ApiKeySource::None,
         };
-        let err = run_direct_http_audit(&model, &upstream401, &HostSecrets::default(), "prompt")
-            .await
-            .unwrap_err();
+        let err = run_direct_http_audit(
+            &AuditorClientCache::default(),
+            &model,
+            &upstream401,
+            &HostSecrets::default(),
+            "prompt",
+        )
+        .await
+        .unwrap_err();
         assert!(matches!(
             err,
             AgentError::ServerStatus {
@@ -819,9 +919,15 @@ mod tests {
             identity: None,
             api_key_source: ApiKeySource::None,
         };
-        let err = run_direct_http_audit(&model, &upstream, &HostSecrets::default(), "prompt")
-            .await
-            .unwrap_err();
+        let err = run_direct_http_audit(
+            &AuditorClientCache::default(),
+            &model,
+            &upstream,
+            &HostSecrets::default(),
+            "prompt",
+        )
+        .await
+        .unwrap_err();
         assert!(matches!(err, AgentError::InvalidHarnessOutput(_)));
         handle.abort();
     }
@@ -838,9 +944,15 @@ mod tests {
         let (tx, rx) = oneshot::channel();
         let _ = tx.send("test cancel".to_string());
 
-        let err = invoke_auditor(&cfg, &HostSecrets::default(), "prompt", Some(rx))
-            .await
-            .unwrap_err();
+        let err = invoke_auditor(
+            &cfg,
+            &HostSecrets::default(),
+            &AuditorClientCache::default(),
+            "prompt",
+            Some(rx),
+        )
+        .await
+        .unwrap_err();
         assert!(matches!(err, AgentError::Cancelled(_)));
         handle.abort();
     }
@@ -948,9 +1060,15 @@ mod tests {
         let _ = BTreeSet::<String>::new();
         let _ = BTreeMap::<String, String>::new();
 
-        let out = run_direct_http_audit(&model, &upstream, &secrets, "audit over mTLS")
-            .await
-            .unwrap();
+        let out = run_direct_http_audit(
+            &AuditorClientCache::default(),
+            &model,
+            &upstream,
+            &secrets,
+            "audit over mTLS",
+        )
+        .await
+        .unwrap();
         assert_eq!(out.decision, AuditDecision::Approved);
         let _ = server_task.await;
     }

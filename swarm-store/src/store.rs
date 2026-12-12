@@ -99,6 +99,12 @@ pub struct AuditEventResult {
     pub outbox: Vec<OutboxEnvelope>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PendingNodeWork {
+    pub outbox_head_seq: i64,
+    pub events: Vec<SseEvent>,
+}
+
 pub trait SwarmStore: Send + Sync {
     fn publish_policy(
         &self,
@@ -172,6 +178,7 @@ pub trait SwarmStore: Send + Sync {
         node_id: &NodeId,
         last_seq: i64,
         limit: i64,
+        include_problem_updates: bool,
     ) -> impl Future<Output = Result<Vec<OutboxEnvelope>, StoreError>> + Send;
 
     fn list_nodes(&self) -> impl Future<Output = Result<Vec<NodeSummary>, StoreError>> + Send;
@@ -208,6 +215,16 @@ pub trait SwarmStore: Send + Sync {
         &self,
         node_id: &NodeId,
     ) -> impl Future<Output = Result<Option<String>, StoreError>> + Send;
+
+    fn pending_work_for_node(
+        &self,
+        node_id: &NodeId,
+    ) -> impl Future<Output = Result<PendingNodeWork, StoreError>> + Send;
+
+    fn prune_outbox(
+        &self,
+        keep_latest_rows: i64,
+    ) -> impl Future<Output = Result<u64, StoreError>> + Send;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

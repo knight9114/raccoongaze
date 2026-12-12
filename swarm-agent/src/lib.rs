@@ -55,9 +55,11 @@ fn cleanup_stale_scratch_runs(scratch_dir: &std::path::Path) {
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
-        if name.starts_with("run-") && path.is_dir()
-            && let Err(err) = std::fs::remove_dir_all(&path) {
-                tracing::debug!(path = %path.display(), error = %err, "could not remove stale scratch dir");
-            }
+        if name.starts_with("run-")
+            && path.is_dir()
+            && let Err(err) = std::fs::remove_dir_all(&path)
+        {
+            tracing::debug!(path = %path.display(), error = %err, "could not remove stale scratch dir");
+        }
     }
 }

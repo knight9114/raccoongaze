@@ -250,7 +250,7 @@ pub async fn run_sandboxed_harness(
             biased;
             sig_opt = recv_abort(&mut abort_rx) => {
                 if let Some(sig) = sig_opt {
-                    running.kill_process_group();
+                    running.terminate_gracefully().await;
                     let partial = acc.clone().finish().map(|r| r.text);
                     break Ok(Some(ExecOutcome::AbortedByToolHook {
                         reason: sig.reason,
@@ -262,7 +262,7 @@ pub async fn run_sandboxed_harness(
                 abort_rx = None;
             }
             _ = &mut deadline => {
-                running.kill_process_group();
+                running.terminate_gracefully().await;
                 let partial = acc.clone().finish().map(|r| r.text);
                 break Ok(Some(ExecOutcome::TimedOut {
                     timeout_secs: params.timeout_secs,
@@ -271,7 +271,7 @@ pub async fn run_sandboxed_harness(
             }
             kill_res = recv_kill(&mut kill_rx) => {
                 if let Some(reason) = kill_res {
-                    running.kill_process_group();
+                    running.terminate_gracefully().await;
                     let partial = acc.clone().finish().map(|r| r.text);
                     break Ok(Some(ExecOutcome::Cancelled {
                         reason,
@@ -301,7 +301,7 @@ pub async fn run_sandboxed_harness(
             return Ok(outcome);
         }
         Err(err) => {
-            running.kill_process_group();
+            running.terminate_gracefully().await;
             let _ = tokio::time::timeout(Duration::from_secs(5), running.wait()).await;
             drop(stderr_task);
             return Err(err);

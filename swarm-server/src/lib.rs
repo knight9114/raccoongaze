@@ -185,15 +185,13 @@ pub async fn serve_dev_with_shutdown<S: SwarmStore + Clone + 'static>(
     let dev_client = AuthenticatedClient {
         email: dev_user_email,
     };
-    let app = build_app(state).layer(middleware::from_fn(
-        move |mut req: Request, next: Next| {
-            let dev_client = dev_client.clone();
-            async move {
-                req.extensions_mut().insert(dev_client);
-                next.run(req).await
-            }
-        },
-    ));
+    let app = build_app(state).layer(middleware::from_fn(move |mut req: Request, next: Next| {
+        let dev_client = dev_client.clone();
+        async move {
+            req.extensions_mut().insert(dev_client);
+            next.run(req).await
+        }
+    }));
 
     let listener = TcpListener::bind(addr).await?;
     axum::serve(listener, app)

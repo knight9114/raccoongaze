@@ -15,7 +15,7 @@ use swarm_core::config::primitives::HostProfileHash;
 use swarm_core::protocol::{NodeId, PlannerOutput, ProblemId, SseEvent, TaskId};
 use swarm_core::state::ProblemAggregate;
 use swarm_sandbox::tls::build_upstream_client_tls;
-use swarm_store::store::{AuditEventResult, ClaimedPlannerTurn, PlannerTurnResult};
+use swarm_store::store::{AuditEventResult, ClaimedPlannerTurn, PendingNodeWork, PlannerTurnResult};
 use swarm_store::{NewAuditEvent, ProblemDetailView, WorkerClaimOutcome, WorkerCompletion};
 
 use crate::errors::AgentError;
@@ -57,9 +57,7 @@ impl ControlPlaneClient {
         let base_url = format!("{}/api/v1", server_url.into().trim_end_matches('/'));
 
         let tls_cfg = match mtls_identity {
-            Some((identity, secrets)) => {
-                build_upstream_client_tls(true, Some(identity), secrets)?
-            }
+            Some((identity, secrets)) => build_upstream_client_tls(true, Some(identity), secrets)?,
             None => None,
         };
 
@@ -218,7 +216,7 @@ impl ControlPlaneClient {
         node_id: &NodeId,
         last_event_id: i64,
     ) -> Result<SseStream, AgentError> {
-        let url = format!("{}/nodes/{}/events", self.base_url, node_id.0);
+        let url = format!("{}/nodes/{}/events?include_problem_updates=false", self.base_url, node_id.0);
         let mut req = self.sse_http.get(&url);
         if last_event_id > 0 {
             req = req.header("Last-Event-ID", last_event_id.to_string());
@@ -237,6 +235,12 @@ impl ControlPlaneClient {
             stream: Box::pin(resp.bytes_stream()),
             buf: Vec::new(),
         })
+    }
+
+    pub async fn get_pending_work(&self, node_id: &NodeId) -> Result<PendingNodeWork, AgentError> {
+        let url = format!("{}/nodes/{}/pending-work", self.base_url, node_id.0);
+        let resp = self.http.get(&url).send().await?;
+        parse_json_response(&url, resp).await
     }
 }
 

@@ -161,6 +161,9 @@ pub enum ProblemEvent {
         turn_refill_amount: u64,
     },
     UserCancelledProblem,
+    UserCancelledTask {
+        task_id: TaskId,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -199,6 +202,11 @@ pub enum Effect {
     NotifyProblemStatusChanged {
         problem_id: ProblemId,
         status: ProblemStatus,
+    },
+    KillPlanner {
+        problem_id: ProblemId,
+        target_node_id: NodeId,
+        reason: String,
     },
 }
 
@@ -615,13 +623,27 @@ impl ProblemAggregate {
                     mutated = false;
                 } else {
                     self.cancel_all_non_terminal_tasks("problem cancelled by user", &mut effects);
-                    if let PlannerStatus::Running {
-                        in_flight_inbox, ..
-                    } = std::mem::replace(&mut self.planner, PlannerStatus::Idle)
-                    {
-                        let newer = std::mem::take(&mut self.inbox);
-                        self.inbox = in_flight_inbox;
-                        self.inbox.extend(newer);
+                    match std::mem::replace(&mut self.planner, PlannerStatus::Idle) {
+                        PlannerStatus::Running {
+                            in_flight_inbox, ..
+                        } => {
+                            let newer = std::mem::take(&mut self.inbox);
+                            self.inbox = in_flight_inbox;
+                            self.inbox.extend(newer);
+                            effects.push(Effect::KillPlanner {
+                                problem_id: self.id.clone(),
+                                target_node_id: self.target_node_id.clone(),
+                                reason: "problem cancelled by user".to_string(),
+                            });
+                        }
+                        PlannerStatus::WakePending => {
+                            effects.push(Effect::KillPlanner {
+                                problem_id: self.id.clone(),
+                                target_node_id: self.target_node_id.clone(),
+                                reason: "problem cancelled by user".to_string(),
+                            });
+                        }
+                        PlannerStatus::Idle => {}
                     }
                     self.set_status(
                         ProblemStatus::Failed {
@@ -629,6 +651,36 @@ impl ProblemAggregate {
                         },
                         &mut effects,
                     );
+                }
+            }
+
+            ProblemEvent::UserCancelledTask { task_id } => {
+                let prev_state = self
+                    .tasks
+                    .get(&task_id)
+                    .ok_or_else(|| TransitionError::UnknownTaskId(task_id.clone()))?
+                    .state
+                    .clone();
+
+                match prev_state {
+                    TaskState::AuditingProposal
+                    | TaskState::Queued
+                    | TaskState::Dispatched
+                    | TaskState::Running => {
+                        self.request_task_cancel(&task_id, "cancelled by user", &mut effects)?;
+                        if matches!(prev_state, TaskState::AuditingProposal | TaskState::Queued) {
+                            self.inbox.push(PlannerInboxItem::TaskOutcome { task_id });
+                            self.dispatch_queued_tasks(&mut effects);
+                            self.maybe_wake_planner(&mut effects);
+                        }
+                    }
+                    TaskState::Cancelling
+                    | TaskState::Completed
+                    | TaskState::Denied { .. }
+                    | TaskState::Failed { .. }
+                    | TaskState::Cancelled => {
+                        mutated = false;
+                    }
                 }
             }
         }

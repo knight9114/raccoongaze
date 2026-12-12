@@ -3,7 +3,8 @@ use std::path::Path;
 use std::time::Duration;
 
 use rcgen::{
-    BasicConstraints, Certificate, CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose, IsCa, KeyPair, KeyUsagePurpose, SanType,
+    BasicConstraints, Certificate, CertificateParams, DistinguishedName, DnType,
+    ExtendedKeyUsagePurpose, IsCa, KeyPair, KeyUsagePurpose, SanType,
 };
 use tempfile::TempDir;
 use tokio::net::TcpListener;
@@ -71,9 +72,9 @@ fn generate_test_pki() -> TestPki {
         .distinguished_name
         .push(DnType::CommonName, "admin@localhost");
     cli_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
-    cli_params
-        .subject_alt_names
-        .push(SanType::Rfc822Name("admin@localhost".try_into().expect("valid rfc822Name")));
+    cli_params.subject_alt_names.push(SanType::Rfc822Name(
+        "admin@localhost".try_into().expect("valid rfc822Name"),
+    ));
     let cli_key = KeyPair::generate().expect("cli key");
     let cli_cert = cli_params
         .signed_by(&cli_key, &ca_cert, &ca_key)
@@ -127,15 +128,21 @@ fn generate_test_pki() -> TestPki {
     }
 }
 
-fn build_client_cert_with_email_san(ca_cert: &Certificate, ca_key: &KeyPair, email: &str) -> String {
+fn build_client_cert_with_email_san(
+    ca_cert: &Certificate,
+    ca_key: &KeyPair,
+    email: &str,
+) -> String {
     let mut params = CertificateParams::default();
     params.distinguished_name.push(DnType::CommonName, email);
     params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
-    params
-        .subject_alt_names
-        .push(SanType::Rfc822Name(email.try_into().expect("valid rfc822Name")));
+    params.subject_alt_names.push(SanType::Rfc822Name(
+        email.try_into().expect("valid rfc822Name"),
+    ));
     let key = KeyPair::generate().expect("client key");
-    let cert = params.signed_by(&key, ca_cert, ca_key).expect("sign client cert");
+    let cert = params
+        .signed_by(&key, ca_cert, ca_key)
+        .expect("sign client cert");
     format!("{}\n{}", cert.pem(), key.serialize_pem())
 }
 
@@ -298,7 +305,10 @@ async fn mtls_enforces_user_allowlist_and_derives_created_by_from_cert_email() {
         models: std::collections::BTreeMap::new(),
         local_rlimits_cap: None,
     };
-    store.register_node(&node_id, "analyst@corporate.org", &profile).await.unwrap();
+    store
+        .register_node(&node_id, "analyst@corporate.org", &profile)
+        .await
+        .unwrap();
 
     let (state, shutdown_tx) = AppState::new(store.clone(), 64);
     let tls_cfg = build_mtls_server_config(&pki.server_paths).unwrap();
@@ -312,8 +322,7 @@ async fn mtls_enforces_user_allowlist_and_derives_created_by_from_cert_email() {
     let base_api = format!("https://127.0.0.1:{}/api/v1", addr.port());
     let ca_cert = reqwest::Certificate::from_pem(pki.ca_pem.as_bytes()).unwrap();
 
-    let analyst_pem =
-        build_client_cert_with_email_san(&pki.ca_cert, &pki.ca_key, analyst_email);
+    let analyst_pem = build_client_cert_with_email_san(&pki.ca_cert, &pki.ca_key, analyst_email);
     let analyst_client = reqwest::Client::builder()
         .add_root_certificate(ca_cert.clone())
         .identity(reqwest::Identity::from_pem(analyst_pem.as_bytes()).unwrap())
@@ -395,5 +404,8 @@ async fn mtls_enforces_user_allowlist_and_derives_created_by_from_cert_email() {
 
     let _ = shutdown_tx.send(true);
     let _ = tokio::time::timeout(Duration::from_secs(2), server_handle).await;
-    let _ = (extract_client_email(&[]), build_api_app::<swarm_store::SqliteStore>);
+    let _ = (
+        extract_client_email(&[]),
+        build_api_app::<swarm_store::SqliteStore>,
+    );
 }

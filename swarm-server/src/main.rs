@@ -61,6 +61,25 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let (state, shutdown_tx) = AppState::new(store, broadcast_capacity);
+
+    let prune_store = state.store.clone();
+    let mut prune_shutdown = state.shutdown.clone();
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(std::time::Duration::from_secs(600));
+        loop {
+            tokio::select! {
+                _ = prune_shutdown.changed() => break,
+                _ = interval.tick() => {
+                    match prune_store.prune_outbox(10_000).await {
+                        Ok(n) if n > 0 => tracing::info!(deleted = n, "pruned old outbox_events"),
+                        Ok(_) => {}
+                        Err(err) => tracing::warn!(error = %err, "outbox prune failed"),
+                    }
+                }
+            }
+        }
+    });
+
     if let Some(paths) = mtls_paths {
         let tls_cfg = build_mtls_server_config(&paths)?;
         serve_tls_with_shutdown(bind_addr, state, shutdown_tx, tls_cfg).await?;

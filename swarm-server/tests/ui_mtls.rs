@@ -180,7 +180,11 @@ async fn seed_store_and_node(store: &SqliteStore, ca_path: PathBuf, key_path: Pa
         local_rlimits_cap: None,
     };
     store
-        .register_node(&NodeId("analyst@localhost".into()), "analyst@corporate.org", &profile)
+        .register_node(
+            &NodeId("analyst@localhost".into()),
+            "analyst@corporate.org",
+            &profile,
+        )
         .await
         .unwrap();
 }

@@ -10,7 +10,7 @@ use swarm_core::config::policy::AdminPolicy;
 use swarm_core::config::primitives::HostProfileHash;
 use swarm_core::protocol::{MessageId, NodeId, PlannerOutput, ProblemId, TaskId};
 use swarm_core::state::{ProblemAggregate, ProblemEvent};
-use swarm_store::store::{AuditEventResult, ClaimedPlannerTurn, PlannerTurnResult};
+use swarm_store::store::{AuditEventResult, ClaimedPlannerTurn, PendingNodeWork, PlannerTurnResult};
 use swarm_store::{
     NewAuditEvent, NodeSummary, ProblemDetailView, ProblemSummary, SwarmStore, WorkerClaimOutcome,
     WorkerCompletion,
@@ -19,7 +19,10 @@ use swarm_store::{
 use crate::errors::ApiError;
 use crate::sse::node_events_sse;
 use crate::state::AppState;
-use crate::tls::{AuthenticatedClient, ensure_admin_user, ensure_can_register_node, ensure_node_owner, ensure_user_allowed};
+use crate::tls::{
+    AuthenticatedClient, ensure_admin_user, ensure_can_register_node, ensure_node_owner,
+    ensure_user_allowed,
+};
 
 pub fn api_router<S: SwarmStore + Clone + 'static>(state: AppState<S>) -> Router<AppState<S>> {
     let protected = Router::new()
@@ -28,6 +31,7 @@ pub fn api_router<S: SwarmStore + Clone + 'static>(state: AppState<S>) -> Router
         .route("/nodes", get(list_nodes::<S>))
         .route("/nodes/{node_id}", put(register_node::<S>))
         .route("/nodes/{node_id}/events", get(node_events_sse::<S>))
+        .route("/nodes/{node_id}/pending-work", get(node_pending_work::<S>))
         .route(
             "/problems",
             get(list_problems::<S>).post(create_problem::<S>),
@@ -62,6 +66,10 @@ pub fn api_router<S: SwarmStore + Clone + 'static>(state: AppState<S>) -> Router
         .route(
             "/problems/{problem_id}/tasks/{task_id}/audit",
             post(record_audit_event::<S>),
+        )
+        .route(
+            "/problems/{problem_id}/tasks/{task_id}/cancel",
+            post(cancel_task::<S>),
         )
         .route_layer(middleware::from_fn_with_state(
             state,
@@ -385,4 +393,32 @@ async fn require_allowed_user_mw<S: SwarmStore>(
         .ok_or_else(|| ApiError::Forbidden("mTLS client certificate identity required".into()))?;
     let _ = crate::tls::ensure_user_allowed(&state.store, &client).await?;
     Ok(next.run(req).await)
+}
+
+async fn cancel_task<S: SwarmStore>(
+    State(state): State<AppState<S>>,
+    Path((problem_id, task_id)): Path<(ProblemId, TaskId)>,
+    Json(req): Json<CancelProblemRequest>,
+) -> Result<Json<ProblemAggregate>, ApiError> {
+    let (agg, outbox) = state
+        .store
+        .apply_problem_event(
+            &problem_id,
+            req.expected_revision,
+            ProblemEvent::UserCancelledTask { task_id },
+        )
+        .await?;
+    state.hub.publish_all(outbox);
+    Ok(Json(agg))
+}
+
+async fn node_pending_work<S: SwarmStore>(
+    State(state): State<AppState<S>>,
+    Extension(client): Extension<AuthenticatedClient>,
+    Path(node_id): Path<NodeId>,
+) -> Result<Json<PendingNodeWork>, ApiError> {
+    ensure_node_owner(&state.store, &client, &node_id).await?;
+    Ok(Json(
+        state.store.pending_work_for_node(&node_id).await?
+    ))
 }

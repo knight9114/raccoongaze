@@ -268,9 +268,9 @@ impl HostConfigFile {
 
 fn validate_identifier(field: &str, val: &str) -> Result<(), AgentError> {
     if val.is_empty()
-        || val
-            .chars()
-            .any(|c| matches!(c, '/' | '\\' | '?' | '#' | '%') || c.is_whitespace() || c.is_control())
+        || val.chars().any(|c| {
+            matches!(c, '/' | '\\' | '?' | '#' | '%') || c.is_whitespace() || c.is_control()
+        })
     {
         return Err(AgentError::ConfigValidation(format!(
             "invalid {field} '{val}'"

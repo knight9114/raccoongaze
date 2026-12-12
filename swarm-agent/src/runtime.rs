@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use serde_json::json;
-use tokio::sync::{Mutex, Notify, RwLock, oneshot, watch};
+use tokio::sync::{Mutex, Notify, RwLock, Semaphore, oneshot, watch};
 
 use swarm_core::config::host::{HostProfile, HostSecrets};
 use swarm_core::config::policy::AdminPolicy;
@@ -13,13 +13,16 @@ use swarm_core::config::resolver::resolve_auditor_config;
 use swarm_core::protocol::{NodeId, ProblemId, SseEvent, TaskId};
 use swarm_store::{AuditPhase, NewAuditEvent};
 
-use crate::auditor::{PreTaskAuditParams, fail_closed_denial, handle_pre_task_audit};
+use crate::auditor::{
+    AuditorClientCache, PreTaskAuditParams, fail_closed_denial, handle_pre_task_audit,
+};
 use crate::client::ControlPlaneClient;
 use crate::errors::AgentError;
 use crate::planner::run_planner_turn;
 use crate::worker::run_worker_task;
 
 const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_CONCURRENT_AUDITS: usize = 8;
 
 struct PlannerSlot {
     kill_tx: Option<oneshot::Sender<String>>,
@@ -60,6 +63,7 @@ impl Drop for TaskPermit {
 }
 
 #[derive(Clone)]
+#[allow(clippy::type_complexity)]
 pub struct NodeRuntime {
     node_id: NodeId,
     client: ControlPlaneClient,
@@ -67,8 +71,10 @@ pub struct NodeRuntime {
     profile_hash: HostProfileHash,
     secrets: Arc<HostSecrets>,
     policy: Arc<RwLock<AdminPolicy>>,
+    auditor_clients: Arc<AuditorClientCache>,
+    audit_semaphore: Arc<Semaphore>,
     active_planners: Arc<Mutex<HashMap<ProblemId, PlannerSlot>>>,
-    active_audits: Arc<Mutex<HashMap<TaskId, oneshot::Sender<String>>>>,
+    active_audits: Arc<Mutex<HashMap<TaskId, (ProblemId, oneshot::Sender<String>)>>>,
     active_workers: Arc<Mutex<HashMap<TaskId, oneshot::Sender<String>>>>,
     shutting_down: Arc<AtomicBool>,
     active_tasks: Arc<ActiveTasks>,
@@ -107,13 +113,32 @@ impl NodeRuntime {
             active_workers: Arc::new(Mutex::new(HashMap::new())),
             shutting_down: Arc::new(AtomicBool::new(false)),
             active_tasks: Arc::new(ActiveTasks::default()),
+            auditor_clients: Arc::new(AuditorClientCache::default()),
+            audit_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_AUDITS)),
         })
     }
 
     /// Runs the resilient `Last-Event-ID` SSE loop until `shutdown` becomes `true`,
     /// then terminates and drains all active sandboxes cleanly.
     pub async fn run(&self, mut shutdown: watch::Receiver<bool>) {
-        let mut last_event_id: i64 = 0;
+        let mut last_event_id: i64 = match self.client.get_pending_work(&self.node_id).await {
+            Ok(pending) => {
+                tracing::info!(
+                    node = %self.node_id.0,
+                    outbox_head_seq = pending.outbox_head_seq,
+                    pending_events = pending.events.len(),
+                    "bootstrapped pending node work from control plane"
+                );
+                for ev in pending.events {
+                    self.dispatch_event(ev).await;
+                }
+                pending.outbox_head_seq
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "pending-work bootstrap failed; falling back to seq 0");
+                0
+            }
+        };
         let mut backoff = Duration::from_secs(1);
 
         'outer: loop {
@@ -286,19 +311,41 @@ impl NodeRuntime {
                 if target_node_id != self.node_id {
                     return;
                 }
-                let (kill_tx, kill_rx) = oneshot::channel();
+                let (kill_tx, mut kill_rx) = oneshot::channel();
                 {
                     let mut audits = self.active_audits.lock().await;
                     if audits.contains_key(&task_id) {
                         return;
                     }
-                    audits.insert(task_id.clone(), kill_tx);
+                    audits.insert(task_id.clone(), (problem_id.clone(), kill_tx));
                 }
 
                 let rt = self.clone();
                 let permit = self.active_tasks.acquire();
                 tokio::spawn(async move {
                     let _permit = permit;
+
+                    let _audit_permit = tokio::select! {
+                        biased;
+                        reason = &mut kill_rx => {
+                            tracing::info!(
+                                problem = %problem_id.0,
+                                task = %task_id.0,
+                                reason = %reason.unwrap_or_else(|_| "audit cancelled".into()),
+                                "pre-task audit cancelled while waiting for semaphore"
+                            );
+                            rt.active_audits.lock().await.remove(&task_id);
+                            return;
+                        }
+                        res = rt.audit_semaphore.acquire() => match res {
+                            Ok(p) => p,
+                            Err(_) => {
+                                rt.active_audits.lock().await.remove(&task_id);
+                                return;
+                            }
+                        }
+                    };
+
                     if let Err(err) = rt.run_pre_task_audit(&problem_id, &task_id, kill_rx).await {
                         tracing::error!(
                             problem = %problem_id.0,
@@ -338,6 +385,7 @@ impl NodeRuntime {
                     let res = run_worker_task(
                         &rt.client,
                         &rt.secrets,
+                        rt.auditor_clients.clone(),
                         &problem_id,
                         &task_id,
                         kill_rx,
@@ -372,12 +420,20 @@ impl NodeRuntime {
                 if target_node_id != self.node_id {
                     return;
                 }
+                let killed_audit = if let Some((_, kill_tx)) =
+                    self.active_audits.lock().await.remove(&task_id)
+                {
+                    tracing::info!(task = %task_id.0, %reason, "cancelling active pre-task audit");
+                    let _ = kill_tx.send(reason.clone());
+                    true
+                } else {
+                    false
+                };
+
                 if let Some(kill_tx) = self.active_workers.lock().await.remove(&task_id) {
                     tracing::info!(task = %task_id.0, %reason, "killing active worker process group");
                     let _ = kill_tx.send(reason);
-                } else {
-                    // Task was likely cancelled while Dispatched (never claimed locally).
-                    // Report Cancelled idempotently so the server frees the Cancelling slot.
+                } else if !killed_audit {
                     let client = self.client.clone();
                     let permit = self.active_tasks.acquire();
                     tokio::spawn(async move {
@@ -393,6 +449,44 @@ impl NodeRuntime {
                 }
             }
             SseEvent::ProblemUpdated { .. } => {}
+            SseEvent::KillPlanner {
+                problem_id,
+                target_node_id,
+                reason,
+            } => {
+                if target_node_id != self.node_id {
+                    return;
+                }
+                if let Some(mut slot) = self.active_planners.lock().await.remove(&problem_id) {
+                    slot.rewake_pending = false;
+                    if let Some(kill_tx) = slot.kill_tx.take() {
+                        tracing::info!(problem = %problem_id.0, %reason, "killing active planner process group");
+                        let _ = kill_tx.send(reason.clone());
+                    }
+                }
+                // Also cancel any in-flight pre-task audits belonging to this problem
+                let audit_killers: Vec<(TaskId, oneshot::Sender<String>)> = {
+                    let mut audits = self.active_audits.lock().await;
+                    let matching: Vec<TaskId> = audits
+                        .iter()
+                        .filter(|(_, (pid, _))| pid == &problem_id)
+                        .map(|(tid, _)| tid.clone())
+                        .collect();
+                    matching
+                        .into_iter()
+                        .filter_map(|tid| audits.remove(&tid).map(|(_, tx)| (tid, tx)))
+                        .collect()
+                };
+                for (tid, tx) in audit_killers {
+                    tracing::info!(
+                        problem = %problem_id.0,
+                        task = %tid.0,
+                        %reason,
+                        "cancelling pre-task audit for cancelled problem"
+                    );
+                    let _ = tx.send(reason.clone());
+                }
+            }
         }
     }
 
@@ -452,6 +546,7 @@ impl NodeRuntime {
         handle_pre_task_audit(
             PreTaskAuditParams {
                 client: &self.client,
+                http_cache: &self.auditor_clients,
                 auditor_cfg: &auditor_cfg,
                 secrets: &self.secrets,
                 problem_id,
@@ -478,7 +573,7 @@ impl NodeRuntime {
         }
         {
             let mut audits = self.active_audits.lock().await;
-            for (task_id, tx) in audits.drain() {
+            for (task_id, (_, tx)) in audits.drain() {
                 tracing::info!(task = %task_id.0, %reason, "terminating pre-task audit on shutdown");
                 let _ = tx.send(reason.to_string());
             }

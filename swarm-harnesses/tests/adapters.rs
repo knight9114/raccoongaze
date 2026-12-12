@@ -244,10 +244,7 @@ fn codex_prepare_stages_config_toml_approval_policy_and_output_schema() {
             .windows(2)
             .any(|w| w == ["--output-schema", "/run/swarm/output-schema.json"])
     );
-    assert_eq!(
-        prepared.args.last().map(String::as_str),
-        Some("-"),
-    );
+    assert_eq!(prepared.args.last().map(String::as_str), Some("-"),);
     assert_eq!(
         prepared.stdin_payload.as_deref(),
         Some("Follow policy.\n\nPatch parser.")

@@ -95,6 +95,11 @@ pub enum SseEvent {
         problem_id: ProblemId,
         revision: u64,
     },
+    KillPlanner {
+        problem_id: ProblemId,
+        target_node_id: NodeId,
+        reason: String,
+    },
 }
 
 #[cfg(test)]

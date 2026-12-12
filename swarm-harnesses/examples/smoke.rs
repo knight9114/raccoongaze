@@ -103,7 +103,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut stdin = child.stdin.take().unwrap();
     tokio::spawn(async move {
         use tokio::io::AsyncWriteExt;
-        stdin.write_all(prepared.stdin_payload.unwrap().as_bytes()).await.unwrap();
+        stdin
+            .write_all(prepared.stdin_payload.unwrap().as_bytes())
+            .await
+            .unwrap();
         let _ = stdin.shutdown().await;
     });
 

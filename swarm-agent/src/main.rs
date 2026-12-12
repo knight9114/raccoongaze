@@ -31,9 +31,7 @@ fn resolve_config_path() -> Result<PathBuf, Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1);
     if let Some(first) = args.next() {
         if first == "--config" || first == "-c" {
-            let path = args
-                .next()
-                .ok_or("missing path argument after --config")?;
+            let path = args.next().ok_or("missing path argument after --config")?;
             return Ok(PathBuf::from(path));
         }
         return Ok(PathBuf::from(first));

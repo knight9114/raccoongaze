@@ -24,12 +24,8 @@ use swarm_core::{
 };
 
 use crate::{
-    AuditEventRecord, NodeSummary, ProblemDetailView, ProblemMessageRecord, ProblemSummary,
-    TaskView,
-    errors::StoreError,
-    store::{
-        AuditEventResult, AuditPhase, ClaimedPlannerTurn, NewAuditEvent, OutboxEnvelope,
-        PlannerTurnResult, SwarmStore, WorkerClaimOutcome, WorkerCompletion,
+    AuditEventRecord, NodeSummary, ProblemDetailView, ProblemMessageRecord, ProblemSummary, TaskView, errors::StoreError, store::{
+        AuditEventResult, AuditPhase, ClaimedPlannerTurn, NewAuditEvent, OutboxEnvelope, PendingNodeWork, PlannerTurnResult, SwarmStore, WorkerClaimOutcome, WorkerCompletion,
     },
 };
 
@@ -253,18 +249,21 @@ impl SwarmStore for SqliteStore {
         node_id: &NodeId,
         last_seq: i64,
         limit: i64,
+        include_problem_updates: bool,
     ) -> Result<Vec<OutboxEnvelope>, StoreError> {
         let clamped = limit.clamp(1, 1000);
         let rows = sqlx::query(
             "SELECT seq, payload_json
              FROM outbox_events
-             WHERE seq > ?
-               AND (target_node_id IS NULL OR target_node_id = ?)
+             WHERE seq > ?1
+               AND (target_node_id IS NULL OR target_node_id = ?2)
+               AND (?3 = 1 OR event_kind != 'problem_updated')
              ORDER BY seq ASC
-             LIMIT ?",
+             LIMIT ?4",
         )
         .bind(last_seq)
         .bind(&node_id.0)
+        .bind(include_problem_updates)
         .bind(clamped)
         .fetch_all(&self.pool)
         .await?;
@@ -1077,6 +1076,87 @@ impl SwarmStore for SqliteStore {
                 .await?;
         Ok(owner)
     }
+
+    async fn pending_work_for_node(
+        &self,
+        node_id: &NodeId,
+    ) -> Result<crate::store::PendingNodeWork, StoreError> {
+        let mut tx = self.pool.begin().await?;
+
+        let outbox_head_seq: i64 =
+            sqlx::query_scalar("SELECT COALESCE(MAX(seq), 0) FROM outbox_events")
+            .fetch_one(&mut *tx)
+            .await?;
+
+        let rows = sqlx::query(
+            "SELECT aggregate_json
+         FROM problems
+         WHERE target_node_id = ?1
+           AND status IN ('active', 'suspended')",
+        )
+            .bind(&node_id.0)
+            .fetch_all(&mut *tx)
+            .await?;
+
+        let mut events = Vec::new();
+        for row in rows {
+            let agg_json: String = row.try_get("aggregate_json")?;
+            let agg: ProblemAggregate = serde_json::from_str(&agg_json)?;
+
+            if matches!(agg.status, ProblemStatus::Active)
+                && matches!(agg.planner, PlannerStatus::WakePending)
+            {
+                events.push(SseEvent::WakePlanner {
+                    problem_id: agg.id.clone(),
+                    target_node_id: agg.target_node_id.clone(),
+                    revision: agg.revision,
+                });
+            }
+
+            for (task_id, task) in &agg.tasks {
+                match task.state {
+                    TaskState::AuditingProposal => events.push(SseEvent::AuditTaskProposal {
+                        problem_id: agg.id.clone(),
+                        task_id: task_id.clone(),
+                        target_node_id: agg.target_node_id.clone(),
+                    }),
+                    TaskState::Dispatched => events.push(SseEvent::DispatchWorker {
+                        problem_id: agg.id.clone(),
+                        task_id: task_id.clone(),
+                        target_node_id: agg.target_node_id.clone(),
+                    }),
+                    TaskState::Cancelling => events.push(SseEvent::KillWorker {
+                        problem_id: agg.id.clone(),
+                        task_id: task_id.clone(),
+                        target_node_id: agg.target_node_id.clone(),
+                        reason: "reconciling pending cancellation after restart".into(),
+                    }),
+                    _ => {}
+                }
+            }
+        }
+
+        Ok(PendingNodeWork {
+            outbox_head_seq,
+            events,
+        })
+    }
+
+    async fn prune_outbox(
+        &self,
+        keep_latest_rows: i64,
+    ) -> Result<u64, StoreError> {
+        let keep = keep_latest_rows.max(100);
+        let res = sqlx::query(
+            "DELETE FROM outbox_events
+         WHERE seq < (SELECT COALESCE(MAX(seq), 0) - ?1 FROM outbox_events)
+           AND created_at < strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-24 hours')",
+        )
+            .bind(keep)
+            .execute(&self.pool)
+            .await?;
+        Ok(res.rows_affected())
+    }
 }
 
 async fn persist_effects_to_outbox(
@@ -1174,7 +1254,7 @@ async fn persist_effects_to_outbox(
                         insert_outbox(
                             tx,
                             Some(&agg.id),
-                            None,
+                            Some(&agg.target_node_id),
                             SseEvent::ProblemUpdated {
                                 problem_id: agg.id.clone(),
                                 revision: agg.revision,
@@ -1187,6 +1267,25 @@ async fn persist_effects_to_outbox(
             // DeliverPlannerBatch is returned directly in the HTTP response to the Planner's
             // turn-claim call rather than broadcast over SSE.
             Effect::DeliverPlannerBatch { .. } => {}
+            Effect::KillPlanner {
+                problem_id,
+                target_node_id,
+                reason,
+            } => {
+                envelopes.push(
+                    insert_outbox(
+                        tx,
+                        Some(problem_id),
+                        Some(target_node_id),
+                        SseEvent::KillPlanner {
+                            problem_id: problem_id.clone(),
+                            target_node_id: target_node_id.clone(),
+                            reason: reason.clone(),
+                        },
+                    )
+                    .await?,
+                );
+            }
         }
     }
 
@@ -1195,7 +1294,7 @@ async fn persist_effects_to_outbox(
             insert_outbox(
                 tx,
                 Some(&agg.id),
-                None,
+                Some(&agg.target_node_id),
                 SseEvent::ProblemUpdated {
                     problem_id: agg.id.clone(),
                     revision: agg.revision,
@@ -1221,6 +1320,7 @@ async fn insert_outbox(
         SseEvent::DispatchWorker { .. } => "dispatch_worker",
         SseEvent::KillWorker { .. } => "kill_worker",
         SseEvent::ProblemUpdated { .. } => "problem_updated",
+        SseEvent::KillPlanner { .. } => "kill_planner",
     };
     let payload_json = serde_json::to_string(&event)?;
 

@@ -2,14 +2,16 @@ use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 use axum::extract::{Form, Path, Query, State};
-use axum::http::header::{HeaderName, CACHE_CONTROL, CONTENT_TYPE};
-use axum::middleware::{self, Next};
+use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE, HeaderName};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Extension, Router};
 use serde::Deserialize;
 
+use swarm_core::protocol::TaskId;
+use swarm_core::state::ProblemEvent;
 use swarm_core::{
     config::{
         jobs::{PlannerSpec, ProblemSpec, WorkerSpec},
@@ -64,6 +66,10 @@ pub fn ui_router<S: SwarmStore + Clone + 'static>() -> Router<AppState<S>> {
         )
         .route("/policy/models-config", post(update_models_config_ui::<S>))
         .route("/policy/models/toggle", post(toggle_model_enabled_ui::<S>))
+        .route(
+            "/problems/{problem_id}/tasks/{task_id}/cancel",
+            post(cancel_task_ui::<S>),
+        )
         .layer(middleware::from_fn(csrf_guard_mw))
         .layer(middleware::from_fn(security_headers_mw))
 }
@@ -396,7 +402,7 @@ async fn submit_message_ui<S: SwarmStore>(
 
     match state
         .store
-        .submit_user_message(&problem_id, form.body, form.expected_revision)
+        .submit_user_message(&problem_id, form.body, None)
         .await
     {
         Ok((_, _, outbox)) => {
@@ -417,14 +423,14 @@ async fn cancel_problem_ui<S: SwarmStore>(
     State(state): State<AppState<S>>,
     Extension(client): Extension<AuthenticatedClient>,
     Path(problem_id): Path<ProblemId>,
-    Form(form): Form<CancelForm>,
+    Form(_form): Form<CancelForm>,
 ) -> Result<Html<String>, UiError> {
     let _ = ensure_user_allowed(&state.store, &client).await?;
     match state
         .store
         .apply_problem_event(
             &problem_id,
-            form.expected_revision,
+            None,
             swarm_core::state::ProblemEvent::UserCancelledProblem,
         )
         .await
@@ -513,7 +519,7 @@ fn render_problem_detail(view: &ProblemDetailView) -> String {
         format!(
             r##"
             <form hx-post="/ui/problems/{pid}/cancel" hx-target="#problem-detail" hx-swap="innerHTML" class="inline">
-              <input type="hidden" name="expected_revision" value="{rev}" />
+              <input type="hidden" value="{rev}" />
               <button type="submit" class="danger">Cancel Problem</button>
             </form>
             "##,
@@ -529,19 +535,44 @@ fn render_problem_detail(view: &ProblemDetailView) -> String {
         tasks_html.push_str("<p class=\"muted\">No tasks spawned yet.</p>");
     } else {
         for t in &view.tasks {
+            let can_cancel_task = matches!(
+                t.state.as_str(),
+                "auditing_proposal" | "queued" | "dispatched" | "running"
+            );
+            let task_cancel_btn = if can_cancel_task {
+                format!(
+                    r##"
+                    <form hx-post="/ui/problems/{pid}/tasks/{tid}/cancel"
+                          hx-target="#problem-detail"
+                          hx-swap="innerHTML"
+                          class="inline">
+                      <button type="submit" class="danger">Cancel Task</button>
+                    </form>
+                    "##,
+                    pid = escape_attr(&view.problem_id.0),
+                    tid = escape_attr(&t.task_id.0),
+                )
+            } else {
+                String::new()
+            };
+
             tasks_html.push_str(&format!(
                 r##"
                 <div class="subcard">
-                  <div><strong>{}</strong> &middot; model <code>{}</code> &middot; <span class="badge">{}</span></div>
-                  <div class="muted">ID: <code>{}</code></div>
-                  <pre>{}</pre>
+                  <div class="card-header">
+                    <div><strong>{role}</strong> &middot; model <code>{model}</code> &middot; <span class="badge">{state}</span></div>
+                    {task_cancel_btn}
+                  </div>
+                  <div class="muted">ID: <code>{tid}</code></div>
+                  <pre>{body}</pre>
                 </div>
                 "##,
-                escape_html(&t.spec.role),
-                escape_html(&t.spec.model.0),
-                escape_html(&t.state),
-                escape_html(&t.task_id.0),
-                escape_html(t.output.as_deref().unwrap_or(&t.spec.instructions)),
+                role = escape_html(&t.spec.role),
+                model = escape_html(&t.spec.model.0),
+                state = escape_html(&t.state),
+                task_cancel_btn = task_cancel_btn,
+                tid = escape_html(&t.task_id.0),
+                body = escape_html(t.output.as_deref().unwrap_or(&t.spec.instructions)),
             ));
         }
     }
@@ -605,7 +636,7 @@ fn render_problem_detail(view: &ProblemDetailView) -> String {
             <h3>Conversation &amp; Follow-Up</h3>
             <div class="stack">{msgs_html}</div>
             <form hx-post="/ui/problems/{pid}/messages" hx-target="#problem-detail" hx-swap="innerHTML">
-              <input type="hidden" name="expected_revision" value="{rev}" />
+              <input type="hidden" value="{rev}" />
               <textarea name="body" rows="3" placeholder="Reply to a suspended question or send guidance..." required></textarea>
               <button type="submit">Send Message</button>
             </form>
@@ -1375,10 +1406,7 @@ async fn security_headers_mw(req: axum::extract::Request, next: Next) -> Respons
     resp
 }
 
-async fn csrf_guard_mw(
-    req: axum::extract::Request,
-    next: Next,
-) -> Result<Response, StatusCode> {
+async fn csrf_guard_mw(req: axum::extract::Request, next: Next) -> Result<Response, StatusCode> {
     if matches!(
         *req.method(),
         axum::http::Method::GET | axum::http::Method::HEAD | axum::http::Method::OPTIONS
@@ -1418,4 +1446,33 @@ async fn csrf_guard_mw(
     }
 
     Ok(next.run(req).await)
+}
+
+async fn cancel_task_ui<S: SwarmStore>(
+    State(state): State<AppState<S>>,
+    Extension(client): Extension<AuthenticatedClient>,
+    Path((problem_id, task_id)): Path<(ProblemId, TaskId)>,
+) -> Result<Html<String>, UiError> {
+    let _ = ensure_user_allowed(&state.store, &client).await?;
+    match state
+        .store
+        .apply_problem_event(
+            &problem_id,
+            None,
+            ProblemEvent::UserCancelledTask { task_id },
+        )
+        .await
+    {
+        Ok((_, outbox)) => {
+            state.hub.publish_all(outbox);
+            let view = state.store.get_problem_view(&problem_id).await?;
+            Ok(Html(render_problem_detail(&view)))
+        }
+        Err(err) => {
+            let view = state.store.get_problem_view(&problem_id).await?;
+            let mut out = alert_banner(&format!("Task cancel failed: {err}"));
+            out.push_str(&render_problem_detail(&view));
+            Ok(Html(out))
+        }
+    }
 }

@@ -57,7 +57,13 @@ pub fn render_mcp_servers_json(
 pub fn render_codex_mcp_toml(
     servers: &[ResolvedMcpServer],
     proxy: &SandboxProxyBinding,
-) -> Result<(toml::map::Map<String, toml::Value>, BTreeMap<String, String>), HarnessError> {
+) -> Result<
+    (
+        toml::map::Map<String, toml::Value>,
+        BTreeMap<String, String>,
+    ),
+    HarnessError,
+> {
     let mut table = toml::map::Map::new();
     let mut env = BTreeMap::new();
 
