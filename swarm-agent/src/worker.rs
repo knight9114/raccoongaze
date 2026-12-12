@@ -203,6 +203,7 @@ pub async fn run_worker_task(
     let exec_result = run_sandboxed_harness(
         SandboxRunParams {
             run_id: &run_id,
+            username: &cfg.provenance().username,
             role: AgentRole::Worker,
             model: cfg.model(),
             upstream: cfg.upstream(),

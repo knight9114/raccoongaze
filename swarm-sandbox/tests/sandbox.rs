@@ -2,7 +2,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     convert::Infallible,
     net::{Ipv4Addr, SocketAddr, SocketAddrV4},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -77,7 +77,9 @@ async fn start_mock_upstream() -> MockServer {
                         hits.fetch_add(1, Ordering::SeqCst);
                         let path = req.uri().path().to_string();
 
-                        if path.ends_with("/stream") {
+                        let is_stream = path.ends_with("/stream")
+                            || req.headers().get("x-test-stream").is_some();
+                        if is_stream {
                             let chunks = vec![
                                 Ok::<_, std::io::Error>(Frame::data(Bytes::from("data: one\n\n"))),
                                 Ok(Frame::data(Bytes::from("data: two\n\n"))),
@@ -180,7 +182,7 @@ async fn proxy_enforces_ephemeral_auth_swaps_llm_keys_and_streams_sse() {
     // 2. Valid ephemeral x-api-key -> swapped to real host secret upstream
     let resp = client
         .post(format!("{}/messages", binding.base_url()))
-        .header("x-api-key", binding.bearer_token.expose())
+        .header("x-api-key", binding.llm_token.expose())
         .body("hello-llm")
         .send()
         .await
@@ -196,7 +198,7 @@ async fn proxy_enforces_ephemeral_auth_swaps_llm_keys_and_streams_sse() {
         .post(format!("{}/chat/completions", binding.base_url()))
         .header(
             AUTHORIZATION,
-            format!("Bearer {}", binding.bearer_token.expose()),
+            format!("Bearer {}", binding.llm_token.expose()),
         )
         .send()
         .await
@@ -210,8 +212,9 @@ async fn proxy_enforces_ephemeral_auth_swaps_llm_keys_and_streams_sse() {
 
     // 4. Streaming SSE passes through intact
     let sse = client
-        .get(format!("{}/stream", binding.base_url()))
-        .header("x-api-key", binding.bearer_token.expose())
+        .post(format!("{}/messages", binding.base_url()))
+        .header("x-api-key", binding.llm_token.expose())
+        .header("x-test-stream", "1")
         .send()
         .await
         .unwrap();
@@ -258,7 +261,13 @@ async fn proxy_routes_mcp_injects_raw_header_and_blocks_disallowed_tools() {
         .unwrap();
     let mcp_url = binding.mcp_url(&jira_id).expect("jira endpoint bound");
     let client = sandbox_tls_client(&binding.ca_cert_pem);
-    let auth_header = format!("Bearer {}", binding.bearer_token.expose());
+    let auth_header = format!(
+        "Bearer {}",
+        binding
+            .mcp_token(&jira_id)
+            .expect("jira token bound")
+            .expose()
+    );
 
     // 1. Non-tools/call RPC (tools/list) passes through, strips smuggled X-Jira-Token,
     //    and injects the real host token.
@@ -388,9 +397,14 @@ fn cmd_builder_emits_multi_port_pasta_uid_bwrap_mounts_and_clean_env() {
             McpServerId("jira-ro".into()),
             SocketAddrV4::new(Ipv4Addr::LOCALHOST, 18444),
         )]),
-        bearer_token: SecretString::new("ephemeral-tok"),
+        mcp_tokens: BTreeMap::from([(
+            McpServerId("jira-ro".into()),
+            SecretString::new("mcp-tmp-tok"),
+        )]),
+        llm_token: SecretString::new("ephemeral-tok"),
         ca_cert_pem: "-----BEGIN CERTIFICATE-----\nFAKE\n-----END CERTIFICATE-----\n".into(),
         audit_endpoint: None,
+        audit_token: None,
     };
 
     let scratch = RunScratchPaths {
@@ -468,4 +482,70 @@ fn cmd_builder_emits_multi_port_pasta_uid_bwrap_mounts_and_clean_env() {
     );
     assert!(!built.env.contains_key("http_proxy"));
     assert!(!built.env.contains_key("https_proxy"));
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn spawn_sandbox_rejects_symlink_escape_to_system_dir() {
+    use swarm_sandbox::{HarnessPlan, SandboxError, SpawnSandboxParams, spawn_sandbox};
+
+    let base = std::env::temp_dir().join(format!("swarm-symlink-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+
+    let evil_project = base.join("proj-link");
+    std::os::unix::fs::symlink("/etc", &evil_project).unwrap();
+
+    let scratch = base.join("scratch");
+    let sandbox = ResolvedSandbox {
+        bwrap_bin: PathBuf::from("/usr/bin/bwrap"),
+        pasta_bin: PathBuf::from("/usr/bin/pasta"),
+        capabilities: SandboxCapabilities::default(),
+        scratch_dir: scratch,
+        agent_root_dir: None,
+        runtime_ro_dirs: vec![],
+        additional_mounts: vec![],
+        mcp_servers: vec![],
+        rlimits: ResolvedRLimits {
+            max_memory_bytes: 1024 * 1024 * 1024,
+            max_cpu_secs: 60,
+            max_open_files: 256,
+            max_processes: 64,
+        },
+        env: BTreeMap::new(),
+    };
+
+    let model = ModelId("local-model".into());
+    let upstream = ResolvedUpstream {
+        base_url: "http://127.0.0.1:1".into(),
+        require_mtls: false,
+        identity: None,
+        api_key_source: ApiKeySource::None,
+    };
+
+    let err = spawn_sandbox(
+        SpawnSandboxParams {
+            run_id: "symlink-escape-test",
+            username: "analyst",
+            model: &model,
+            upstream: &upstream,
+            secrets: &HostSecrets::default(),
+            sandbox: &sandbox,
+            project_dir: &evil_project,
+            project_access: FsAccessMode::ReadOnly,
+            harness_bin: Path::new("/usr/bin/true"),
+            audit_handler: None,
+        },
+        |_binding, _canon| Ok(HarnessPlan::default()),
+    )
+    .await
+    .err()
+    .expect("expected symlink to /etc to be rejected");
+
+    let _ = std::fs::remove_dir_all(&base);
+
+    assert!(
+        matches!(err, SandboxError::Io(ref io) if io.kind() == std::io::ErrorKind::PermissionDenied),
+        "expected PermissionDenied for symlink to /etc, got {err:?}"
+    );
 }

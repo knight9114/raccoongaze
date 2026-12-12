@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use serde_json::{Map, json};
 
 use swarm_core::config::effective::{ResolvedMcpServer, ResolvedMcpTransport};
@@ -19,11 +21,14 @@ pub fn render_mcp_servers_json(
                 let url = proxy
                     .mcp_url(&server.id)
                     .ok_or_else(|| HarnessError::MissingMcpProxyEndpoint(server.id.clone()))?;
+                let token = proxy
+                    .mcp_token(&server.id)
+                    .ok_or_else(|| HarnessError::MissingMcpProxyEndpoint(server.id.clone()))?;
                 json!({
                     "type": "http",
                     "url": url,
                     "headers": {
-                        "Authorization": format!("Bearer {}", proxy.bearer_token.expose())
+                        "Authorization": format!("Bearer {}", token.expose())
                     }
                 })
             }
@@ -46,27 +51,33 @@ pub fn render_mcp_servers_json(
     })
 }
 
-/// Renders Codex's `[mcp_servers.<id>]` TOML tables using `bearer_token_env_var`
-/// so the ephemeral bearer token stays in env rather than on disk.
+/// Renders Codex's `[mcp_servers.<id>]` TOML tables and returns `(toml_table, env_vars)`
+/// with a distinct env var (`SWARM_MCP_TOKEN_0`, ...) per HTTP MCP server.
+#[allow(clippy::type_complexity)]
 pub fn render_codex_mcp_toml(
     servers: &[ResolvedMcpServer],
     proxy: &SandboxProxyBinding,
-    token_env_var: &str,
-) -> Result<toml::map::Map<String, toml::Value>, HarnessError> {
+) -> Result<(toml::map::Map<String, toml::Value>, BTreeMap<String, String>), HarnessError> {
     let mut table = toml::map::Map::new();
+    let mut env = BTreeMap::new();
 
-    for server in servers {
+    for (idx, server) in servers.iter().enumerate() {
         let mut entry = toml::map::Map::new();
         match &server.transport {
             ResolvedMcpTransport::Http { .. } => {
                 let url = proxy
                     .mcp_url(&server.id)
                     .ok_or_else(|| HarnessError::MissingMcpProxyEndpoint(server.id.clone()))?;
+                let token = proxy
+                    .mcp_token(&server.id)
+                    .ok_or_else(|| HarnessError::MissingMcpProxyEndpoint(server.id.clone()))?;
+                let env_key = format!("SWARM_MCP_TOKEN_{idx}");
                 entry.insert("url".into(), toml::Value::String(url));
                 entry.insert(
                     "bearer_token_env_var".into(),
-                    toml::Value::String(token_env_var.into()),
+                    toml::Value::String(env_key.clone()),
                 );
+                env.insert(env_key, token.expose().to_string());
             }
             ResolvedMcpTransport::Stdio { bin, args } => {
                 entry.insert(
@@ -82,5 +93,5 @@ pub fn render_codex_mcp_toml(
         table.insert(server.id.0.clone(), toml::Value::Table(entry));
     }
 
-    Ok(table)
+    Ok((table, env))
 }

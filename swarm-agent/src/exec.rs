@@ -29,6 +29,7 @@ use crate::errors::AgentError;
 
 pub struct SandboxRunParams<'a> {
     pub run_id: &'a str,
+    pub username: &'a str,
     pub role: AgentRole,
     pub model: &'a ModelId,
     pub upstream: &'a ResolvedUpstream,
@@ -114,18 +115,6 @@ pub async fn run_sandboxed_harness(
     tool_audit_hook: Option<ToolAuditHook>,
 ) -> Result<ExecOutcome, AgentError> {
     let adapter = adapter_for(params.harness.kind);
-    let extra_path_dirs: Vec<_> = params
-        .sandbox
-        .runtime_ro_dirs
-        .iter()
-        .map(|d| {
-            if d.file_name() == Some(OsStr::new("bin")) {
-                d.clone()
-            } else {
-                d.join("bin")
-            }
-        })
-        .collect();
 
     let (mut abort_rx, audit_handler): (
         Option<mpsc::Receiver<HookAbortSignal>>,
@@ -172,6 +161,7 @@ pub async fn run_sandboxed_harness(
     let mut running = spawn_sandbox(
         SpawnSandboxParams {
             run_id: params.run_id,
+            username: params.username,
             model: params.model,
             upstream: params.upstream,
             secrets: params.secrets,
@@ -181,7 +171,19 @@ pub async fn run_sandboxed_harness(
             harness_bin: &params.harness.bin,
             audit_handler,
         },
-        |binding| {
+        |binding, canon_sandbox| {
+            let extra_path_dirs: Vec<_> = canon_sandbox
+                .runtime_ro_dirs
+                .iter()
+                .map(|d| {
+                    if d.file_name() == Some(OsStr::new("bin")) {
+                        d.clone()
+                    } else {
+                        d.join("bin")
+                    }
+                })
+                .collect();
+
             let prepared = adapter
                 .prepare(&HarnessRunRequest {
                     role: params.role,
@@ -189,8 +191,8 @@ pub async fn run_sandboxed_harness(
                     fs_access: params.project_access,
                     output_schema: params.output_schema,
                     planner_capabilities: params.planner_capabilities,
-                    additional_mounts: &params.sandbox.additional_mounts,
-                    mcp_servers: &params.sandbox.mcp_servers,
+                    additional_mounts: &canon_sandbox.additional_mounts,
+                    mcp_servers: &canon_sandbox.mcp_servers,
                     proxy: binding,
                     system_prompt: params.system_prompt,
                     prompt: params.prompt,

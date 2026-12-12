@@ -60,7 +60,7 @@ impl HarnessAdapter for PiAdapter {
     }
 
     fn prepare(&self, req: &HarnessRunRequest<'_>) -> Result<PreparedHarnessRun, HarnessError> {
-        let mut staged_home_files = BTreeMap::new();
+        let staged_home_files = BTreeMap::new();
         let mut staged_ro_files = BTreeMap::new();
 
         // 1. $PI_CODING_AGENT_DIR/models.json routing all traffic to the loopback proxy
@@ -80,7 +80,7 @@ impl HarnessAdapter for PiAdapter {
             file: ".pi/agent/models.json",
             reason: e.to_string(),
         })?;
-        staged_home_files.insert(PathBuf::from(".pi/agent/models.json"), models_json);
+        staged_ro_files.insert(req.sandbox_home.join(".pi/agent/models.json"), models_json);
 
         let mut args = vec![
             "--mode".into(),
@@ -95,8 +95,8 @@ impl HarnessAdapter for PiAdapter {
 
         // 2. $PI_CODING_AGENT_DIR/mcp.json for Pi's MCP extension
         if !req.mcp_servers.is_empty() {
-            staged_home_files.insert(
-                PathBuf::from(".pi/agent/mcp.json"),
+            staged_ro_files.insert(
+                req.sandbox_home.join(".pi/agent/mcp.json"),
                 render_mcp_servers_json(req.mcp_servers, req.proxy)?,
             );
             args.push("-e".into());
@@ -161,14 +161,12 @@ impl HarnessAdapter for PiAdapter {
         );
         env.insert(
             PI_API_KEY_ENV.into(),
-            req.proxy.bearer_token.expose().to_string(),
+            req.proxy.llm_token.expose().to_string(),
         );
-        if let Some(audit_url) = req.proxy.audit_url() {
+        if let (Some(audit_url), Some(audit_tok)) = (req.proxy.audit_url(), req.proxy.audit_token())
+        {
             env.insert(PI_AUDIT_URL_ENV.into(), audit_url);
-            env.insert(
-                PI_AUDIT_TOKEN_ENV.into(),
-                req.proxy.bearer_token.expose().to_string(),
-            );
+            env.insert(PI_AUDIT_TOKEN_ENV.into(), audit_tok.expose().to_string());
         }
         extend_path_env(&mut env, req.extra_path_dirs);
 

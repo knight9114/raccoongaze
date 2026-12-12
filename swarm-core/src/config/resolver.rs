@@ -970,7 +970,7 @@ fn resolve_sandbox(
         Vec::with_capacity(harness_runtime_ro_dirs.len() + mcp_ro_dirs.len());
     combined_ro_dirs.extend_from_slice(harness_runtime_ro_dirs);
     combined_ro_dirs.extend(mcp_ro_dirs);
-    let runtime_ro_dirs = validate_runtime_ro_dirs(&combined_ro_dirs)?;
+    let runtime_ro_dirs = validate_runtime_ro_dirs(&combined_ro_dirs, &host.identity.pfx_path)?;
 
     let additional_mounts = resolve_additional_mounts(
         &problem.project_directory,
@@ -1285,7 +1285,10 @@ fn validate_mcp_url(
     )
 }
 
-fn validate_runtime_ro_dirs(dirs: &[PathBuf]) -> Result<Vec<PathBuf>, ConfigError> {
+fn validate_runtime_ro_dirs(
+    dirs: &[PathBuf],
+    pfx_path: &Path,
+) -> Result<Vec<PathBuf>, ConfigError> {
     let mut seen = BTreeSet::new();
     let mut out = Vec::with_capacity(dirs.len());
 
@@ -1310,6 +1313,36 @@ fn validate_runtime_ro_dirs(dirs: &[PathBuf]) -> Result<Vec<PathBuf>, ConfigErro
                 path: dir.clone(),
                 reason: "mounting filesystem root '/' as a runtime dir is forbidden",
             });
+        }
+        if pfx_path.starts_with(dir) {
+            return Err(ConfigError::InvalidRuntimeDir {
+                path: dir.clone(),
+                reason: "runtime_ro_dir must not expose host mTLS identity file",
+            });
+        }
+        if let Ok(rel) = dir.strip_prefix("/home") {
+            let mut comps = rel.components();
+            if comps.next().is_some() {
+                match comps.next() {
+                    None => {
+                        return Err(ConfigError::InvalidRuntimeDir {
+                            path: dir.clone(),
+                            reason: "mounting a user's home directory directly as a runtime dir is forbidden",
+                        });
+                    }
+                    Some(Component::Normal(sub))
+                        if FORBIDDEN_HOME_SUBDIRS
+                            .iter()
+                            .any(|&f| sub == std::ffi::OsStr::new(f)) =>
+                    {
+                        return Err(ConfigError::InvalidRuntimeDir {
+                            path: dir.clone(),
+                            reason: "mounting sensitive credential/config directories under home is forbidden",
+                        });
+                    }
+                    _ => {}
+                }
+            }
         }
         if seen.insert(dir.clone()) {
             out.push(dir.clone());

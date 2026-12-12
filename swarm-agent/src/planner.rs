@@ -69,6 +69,7 @@ pub async fn run_planner_turn(
     let exec_result = run_sandboxed_harness(
         SandboxRunParams {
             run_id: &run_id,
+            username: &cfg.provenance().username,
             role: AgentRole::Planner,
             model: cfg.model(),
             upstream: cfg.upstream(),

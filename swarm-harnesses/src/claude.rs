@@ -23,7 +23,7 @@ impl HarnessAdapter for ClaudeAdapter {
     }
 
     fn prepare(&self, req: &HarnessRunRequest<'_>) -> Result<PreparedHarnessRun, HarnessError> {
-        let mut staged_home_files = BTreeMap::new();
+        let staged_home_files = BTreeMap::new();
         let mut staged_ro_files = BTreeMap::new();
         let managed_settings = match req.proxy.audit_url() {
             Some(audit_url) => json!({
@@ -53,21 +53,21 @@ impl HarnessAdapter for ClaudeAdapter {
                 "disableAllHooks": true
             }),
         };
-        let managed_settings_json = serde_json::to_string_pretty(&managed_settings).map_err(|e| {
-            HarnessError::ConfigSerialize {
-                file: "/etc/claude-code/managed-settings.json",
-                reason: e.to_string(),
-            }
-        })?;
+        let managed_settings_json =
+            serde_json::to_string_pretty(&managed_settings).map_err(|e| {
+                HarnessError::ConfigSerialize {
+                    file: "/etc/claude-code/managed-settings.json",
+                    reason: e.to_string(),
+                }
+            })?;
         staged_ro_files.insert(
             PathBuf::from("/etc/claude-code/managed-settings.json"),
             managed_settings_json,
         );
 
-        let mcp_rel = PathBuf::from(".swarm/mcp.json");
-        let mcp_abs = format!("{}/.swarm/mcp.json", req.sandbox_home.display());
-        staged_home_files.insert(
-            mcp_rel,
+        let mcp_abs = PathBuf::from("/run/swarm/mcp.json");
+        staged_ro_files.insert(
+            mcp_abs.clone(),
             render_mcp_servers_json(req.mcp_servers, req.proxy)?,
         );
 
@@ -80,7 +80,7 @@ impl HarnessAdapter for ClaudeAdapter {
             req.model.0.clone(),
             "--strict-mcp-config".into(),
             "--mcp-config".into(),
-            mcp_abs,
+            mcp_abs.into_string().expect("bad days"),
             "--no-session-persistence".into(),
         ];
 
@@ -136,16 +136,16 @@ impl HarnessAdapter for ClaudeAdapter {
         env.insert("ANTHROPIC_BASE_URL".into(), req.proxy.base_url());
         env.insert(
             "ANTHROPIC_API_KEY".into(),
-            req.proxy.bearer_token.expose().to_string(),
+            req.proxy.llm_token.expose().to_string(),
         );
         env.insert(
             "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC".into(),
             "1".into(),
         );
-        if req.proxy.audit_endpoint.is_some() {
+        if let Some(tok) = req.proxy.audit_token() {
             env.insert(
                 CLAUDE_AUDIT_TOKEN_ENV.into(),
-                req.proxy.bearer_token.expose().to_string(),
+                tok.expose().to_string(),
             );
         }
         extend_path_env(&mut env, req.extra_path_dirs);

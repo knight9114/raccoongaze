@@ -22,9 +22,14 @@ fn sample_proxy() -> SandboxProxyBinding {
             McpServerId("docs-ro".into()),
             SocketAddrV4::new(Ipv4Addr::LOCALHOST, 18444),
         )]),
-        bearer_token: SecretString::new("ephemeral-test-token"),
+        mcp_tokens: BTreeMap::from([(
+            McpServerId("docs-ro".into()),
+            SecretString::new("mcp-tmp-tok"),
+        )]),
+        llm_token: SecretString::new("ephemeral-test-token"),
         ca_cert_pem: "-----BEGIN CERTIFICATE-----\nTEST\n-----END CERTIFICATE-----\n".into(),
         audit_endpoint: None,
+        audit_token: None,
     }
 }
 
@@ -138,8 +143,8 @@ fn claude_prepare_stages_strict_mcp_config_and_enforces_fs_modes() {
 
     // Verify staged .swarm/mcp.json points HTTP server to loopback proxy (never corp URL)
     let mcp_raw = ro
-        .staged_home_files
-        .get(Path::new(".swarm/mcp.json"))
+        .staged_ro_files
+        .get(Path::new("/run/swarm/mcp.json"))
         .expect("Claude must stage .swarm/mcp.json");
     let mcp_json: Value = serde_json::from_str(mcp_raw).unwrap();
     assert_eq!(
@@ -148,7 +153,7 @@ fn claude_prepare_stages_strict_mcp_config_and_enforces_fs_modes() {
     );
     assert_eq!(
         mcp_json["mcpServers"]["docs-ro"]["headers"]["Authorization"],
-        "Bearer ephemeral-test-token"
+        "Bearer mcp-tmp-tok"
     );
     assert_eq!(mcp_json["mcpServers"]["local-sqlite"]["type"], "stdio");
     assert_eq!(
@@ -185,8 +190,8 @@ fn claude_prepare_stages_strict_mcp_config_and_enforces_fs_modes() {
     );
     assert!(!rw.args.iter().any(|a| a == "--disallowedTools"));
     let empty_mcp: Value = serde_json::from_str(
-        rw.staged_home_files
-            .get(Path::new(".swarm/mcp.json"))
+        rw.staged_ro_files
+            .get(Path::new("/run/swarm/mcp.json"))
             .unwrap(),
     )
     .unwrap();
@@ -237,7 +242,7 @@ fn codex_prepare_stages_config_toml_approval_policy_and_output_schema() {
         prepared
             .args
             .windows(2)
-            .any(|w| w == ["--output-schema", "/home/swarm/.swarm/output-schema.json"])
+            .any(|w| w == ["--output-schema", "/run/swarm/output-schema.json"])
     );
     assert_eq!(
         prepared.args.last().map(String::as_str),
@@ -253,17 +258,17 @@ fn codex_prepare_stages_config_toml_approval_policy_and_output_schema() {
         Some("ephemeral-test-token")
     );
     assert_eq!(
-        prepared.env.get("SWARM_MCP_TOKEN").map(String::as_str),
-        Some("ephemeral-test-token")
+        prepared.env.get("SWARM_MCP_TOKEN_0").map(String::as_str),
+        Some("mcp-tmp-tok")
     );
 
     // Verify staged TOML parses cleanly and keeps the raw token out of config.toml
     let raw_toml = prepared
-        .staged_home_files
-        .get(Path::new(".codex/config.toml"))
+        .staged_ro_files
+        .get(Path::new("/home/swarm/.codex/config.toml"))
         .expect("Codex must stage .codex/config.toml");
     assert!(
-        !raw_toml.contains("ephemeral-test-token"),
+        !raw_toml.contains("ephemeral-test-token") && !raw_toml.contains("mcp-tmp-tok"),
         "Codex config.toml should reference env var rather than embedding raw token"
     );
 
@@ -285,7 +290,7 @@ fn codex_prepare_stages_config_toml_approval_policy_and_output_schema() {
     );
     assert_eq!(
         cfg["mcp_servers"]["docs-ro"]["bearer_token_env_var"].as_str(),
-        Some("SWARM_MCP_TOKEN")
+        Some("SWARM_MCP_TOKEN_0")
     );
     assert_eq!(
         cfg["mcp_servers"]["local-sqlite"]["command"].as_str(),
@@ -295,8 +300,8 @@ fn codex_prepare_stages_config_toml_approval_policy_and_output_schema() {
     // Output schema staged to .swarm/output-schema.json
     let staged_schema: Value = serde_json::from_str(
         prepared
-            .staged_home_files
-            .get(Path::new(".swarm/output-schema.json"))
+            .staged_ro_files
+            .get(Path::new("/run/swarm/output-schema.json"))
             .unwrap(),
     )
     .unwrap();
@@ -343,10 +348,7 @@ fn pi_prepare_stages_models_json_optional_mcp_and_readonly_tools() {
     );
 
     // Pi appends schema instructions to the -p prompt
-    let prompt_arg = ro
-        .args
-        .last()
-        .unwrap();
+    let prompt_arg = ro.args.last().unwrap();
     assert!(prompt_arg.contains("Review command."));
     assert!(prompt_arg.contains("Respond ONLY with a single valid JSON object"));
 
@@ -360,8 +362,8 @@ fn pi_prepare_stages_models_json_optional_mcp_and_readonly_tools() {
     );
 
     let models_json: Value = serde_json::from_str(
-        ro.staged_home_files
-            .get(Path::new(".pi/agent/models.json"))
+        ro.staged_ro_files
+            .get(Path::new("/home/swarm/.pi/agent/models.json"))
             .unwrap(),
     )
     .unwrap();
@@ -374,8 +376,8 @@ fn pi_prepare_stages_models_json_optional_mcp_and_readonly_tools() {
         "$SWARM_PI_API_KEY"
     );
     assert!(
-        ro.staged_home_files
-            .contains_key(Path::new(".pi/agent/mcp.json"))
+        ro.staged_ro_files
+            .contains_key(Path::new("/home/swarm/.pi/agent/mcp.json"))
     );
 
     // Auditor without tools
@@ -436,9 +438,11 @@ fn all_adapters_fail_closed_when_http_mcp_endpoint_is_missing_from_proxy() {
     let empty_proxy = SandboxProxyBinding {
         loopback_addr: SocketAddrV4::new(Ipv4Addr::LOCALHOST, 18443),
         mcp_endpoints: BTreeMap::new(), // missing "docs-ro"!
-        bearer_token: SecretString::new("tok"),
+        mcp_tokens: BTreeMap::new(),
+        llm_token: SecretString::new("tok"),
         ca_cert_pem: String::new(),
         audit_endpoint: None,
+        audit_token: None,
     };
 
     for kind in [HarnessKind::Claude, HarnessKind::Codex, HarnessKind::Pi] {

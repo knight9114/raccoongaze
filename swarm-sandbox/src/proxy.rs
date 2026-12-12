@@ -71,10 +71,12 @@ pub type AuditHookHandler = Arc<
 #[derive(Debug)]
 pub struct SandboxProxyBinding {
     pub loopback_addr: SocketAddrV4,
+    pub llm_token: SecretString,
     pub mcp_endpoints: BTreeMap<McpServerId, SocketAddrV4>,
+    pub mcp_tokens: BTreeMap<McpServerId, SecretString>,
     /// Optional loopback listener for synchronous pre-tool-use audit hooks.
     pub audit_endpoint: Option<SocketAddrV4>,
-    pub bearer_token: SecretString,
+    pub audit_token: Option<SecretString>,
     pub ca_cert_pem: String,
 }
 
@@ -89,9 +91,17 @@ impl SandboxProxyBinding {
             .map(|addr| format!("https://127.0.0.1:{}", addr.port()))
     }
 
+    pub fn mcp_token(&self, id: &McpServerId) -> Option<&SecretString> {
+        self.mcp_tokens.get(id)
+    }
+
     pub fn audit_url(&self) -> Option<String> {
         self.audit_endpoint
             .map(|addr| format!("https://127.0.0.1:{}", addr.port()))
+    }
+
+    pub fn audit_token(&self) -> Option<&SecretString> {
+        self.audit_token.as_ref()
     }
 
     /// All IPv4 loopback ports that `pasta -4` must splice into the sandbox.
@@ -152,7 +162,7 @@ pub async fn start_sandbox_proxy(
 ) -> Result<(SandboxProxyBinding, ProxyHandle), SandboxError> {
     let ephemeral_tls = generate_ephemeral_loopback_tls()?;
     let acceptor = TlsAcceptor::from(ephemeral_tls.server_config);
-    let ephemeral_token = generate_random_token();
+    let llm_token = generate_random_token();
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let mut handle = ProxyHandle {
@@ -174,7 +184,7 @@ pub async fn start_sandbox_proxy(
     let (loopback_addr, llm_task) = spawn_forwarder(
         acceptor.clone(),
         Arc::new(ProxyState {
-            ephemeral_token: ephemeral_token.clone(),
+            ephemeral_token: llm_token.clone(),
             upstream_base: llm_url,
             upstream_api_key: llm_key,
             client: llm_client,
@@ -187,6 +197,7 @@ pub async fn start_sandbox_proxy(
 
     // 2. One dedicated loopback listener per external HTTP/SSE MCP server
     let mut mcp_endpoints = BTreeMap::new();
+    let mut mcp_tokens = BTreeMap::new();
     for server in mcp_servers {
         let ResolvedMcpTransport::Http {
             url,
@@ -202,11 +213,12 @@ pub async fn start_sandbox_proxy(
         let mcp_url = Url::parse(url).map_err(|_| SandboxError::InvalidBaseUrl(url.clone()))?;
         let mcp_token = resolve_mcp_token(&server.id, api_key_source, secrets)?;
         let mcp_client = build_reqwest_client(&mcp_url, *require_mtls, identity.as_ref(), secrets)?;
+        let mcp_listener_token = generate_random_token();
 
         let (mcp_addr, mcp_task) = spawn_forwarder(
             acceptor.clone(),
             Arc::new(ProxyState {
-                ephemeral_token: ephemeral_token.clone(),
+                ephemeral_token: mcp_listener_token.clone(),
                 upstream_base: mcp_url,
                 upstream_api_key: mcp_token,
                 client: mcp_client,
@@ -221,28 +233,29 @@ pub async fn start_sandbox_proxy(
         .await?;
 
         mcp_endpoints.insert(server.id.clone(), mcp_addr);
+        mcp_tokens.insert(server.id.clone(), mcp_listener_token);
         handle.tasks.push(mcp_task);
     }
 
-    let audit_endpoint = if let Some(handler) = audit_handler {
-        let (audit_addr, audit_task) = spawn_audit_listener(
-            acceptor.clone(),
-            ephemeral_token.clone(),
-            handler,
-            shutdown_rx.clone(),
-        )
-        .await?;
+    // 3. Audit hook listener
+    let (audit_endpoint, audit_token) = if let Some(handler) = audit_handler {
+        let tok = generate_random_token();
+        let (audit_addr, audit_task) =
+            spawn_audit_listener(acceptor.clone(), tok.clone(), handler, shutdown_rx.clone())
+                .await?;
         handle.tasks.push(audit_task);
-        Some(audit_addr)
+        (Some(audit_addr), Some(tok))
     } else {
-        None
+        (None, None)
     };
 
     let binding = SandboxProxyBinding {
         loopback_addr,
+        llm_token,
         mcp_endpoints,
+        mcp_tokens,
         audit_endpoint,
-        bearer_token: ephemeral_token,
+        audit_token,
         ca_cert_pem: ephemeral_tls.ca_cert_pem,
     };
 
@@ -360,9 +373,7 @@ async fn spawn_audit_listener(
                 let svc = service_fn(move |req| {
                     let token = token.clone();
                     let handler = handler.clone();
-                    async move {
-                        Ok::<_, Infallible>(handle_audit_request(req, &token, handler).await)
-                    }
+                    async move { Ok::<_, Infallible>(handle_audit_request(req, &token, handler).await) }
                 });
                 let conn = http1::Builder::new().serve_connection(io, svc);
                 tokio::select! {
@@ -508,6 +519,12 @@ async fn handle_request(req: Request<Incoming>, state: Arc<ProxyState>) -> Respo
         Some(style) => style,
         None => return text_response(StatusCode::UNAUTHORIZED, "invalid sandbox token"),
     };
+
+    if matches!(state.target, ForwardTarget::Llm)
+        && !is_allowed_llm_request(req.method(), req.uri().path())
+    {
+        return text_response(StatusCode::FORBIDDEN, "disallowed LLM proxy endpoint");
+    }
 
     let target_url = match join_upstream_url(&state.upstream_base, req.uri()) {
         Ok(u) => u,
@@ -920,4 +937,23 @@ fn is_hop_by_hop_header(lower_name: &str) -> bool {
             | "transfer-encoding"
             | "upgrade"
     )
+}
+
+fn is_allowed_llm_request(method: &Method, path: &str) -> bool {
+    let trimmed = path.trim_end_matches('/');
+    match *method {
+        Method::POST => matches!(
+            trimmed,
+            "/messages"
+                | "/v1/messages"
+                | "/messages/count_tokens"
+                | "/v1/messages/count_tokens"
+                | "/chat/completions"
+                | "/v1/chat/completions"
+                | "/responses"
+                | "/v1/responses"
+        ),
+        Method::GET => matches!(trimmed, "/models" | "/v1/models"),
+        _ => false,
+    }
 }

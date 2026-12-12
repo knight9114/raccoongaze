@@ -34,7 +34,11 @@ async fn spawn_hook_proxy(
         .audit_url()
         .expect("audit_endpoint should be bound when handler is provided");
     let ca_pem = binding.ca_cert_pem.clone();
-    let token = binding.bearer_token.expose().to_string();
+    let token = binding
+        .audit_token()
+        .expect("`audit_token` should be set when handler is provided")
+        .expose()
+        .to_string();
     (base_url, ca_pem, token, binding, handle)
 }
 
@@ -56,7 +60,7 @@ fn proxy_client(ca_pem: &str, token: &str) -> reqwest::Client {
 #[tokio::test]
 async fn hook_pi_allow_and_deny() {
     let (base, ca, token, _b1, _h1) = spawn_hook_proxy(AuditHookDecision::Allow).await;
-    let client = proxy_client(&ca, &token,);
+    let client = proxy_client(&ca, &token);
     let res: Value = client
         .post(format!("{base}/hook/pi"))
         .json(&json!({ "toolName": "bash", "input": { "command": "ls -la" } }))

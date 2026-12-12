@@ -77,6 +77,7 @@ pub struct HarnessPlan {
 /// Inputs required to start the loopback proxy and launch a sandboxed harness process.
 pub struct SpawnSandboxParams<'a> {
     pub run_id: &'a str,
+    pub username: &'a str,
     pub model: &'a ModelId,
     pub upstream: &'a ResolvedUpstream,
     pub secrets: &'a HostSecrets,
@@ -93,7 +94,7 @@ pub async fn spawn_sandbox<F>(
     _build_plan: F,
 ) -> Result<RunningSandbox, SandboxError>
 where
-    F: FnOnce(&SandboxProxyBinding) -> Result<HarnessPlan, SandboxError>,
+    F: FnOnce(&SandboxProxyBinding, &ResolvedSandbox) -> Result<HarnessPlan, SandboxError>,
 {
     Err(SandboxError::UnsupportedPlatform)
 }
@@ -104,7 +105,7 @@ pub async fn spawn_sandbox<F>(
     build_plan: F,
 ) -> Result<RunningSandbox, SandboxError>
 where
-    F: FnOnce(&SandboxProxyBinding) -> Result<HarnessPlan, SandboxError>,
+    F: FnOnce(&SandboxProxyBinding, &ResolvedSandbox) -> Result<HarnessPlan, SandboxError>,
 {
     use std::os::unix::fs::PermissionsExt;
     use std::process::Stdio;
@@ -128,18 +129,21 @@ where
         )));
     }
 
+    // 0. Canonicalize and re-validate all host paths on disk
+    let (canon_proj, canon_sandbox, canon_harness_bin) = canonicalize_and_validate_sandbox(&params).await?;
+
     // 1. Start the ephemeral loopback TLS -> upstream mTLS proxy
     let (binding, proxy_handle) = start_sandbox_proxy(
         params.model,
         params.upstream,
-        &params.sandbox.mcp_servers,
+        &canon_sandbox.mcp_servers,
         params.secrets,
         params.audit_handler,
     )
     .await?;
 
     // 2. Build the harness plan before creating scratch dirs so adapter failures don't leak files
-    let plan = build_plan(&binding)?;
+    let plan = build_plan(&binding, &canon_sandbox)?;
 
     // 3. Prepare isolated per-run local EXT4 scratch directories (mode 0700)
     let run_dir = params
@@ -177,20 +181,20 @@ where
         let host_gid = rustix::process::getgid().as_raw();
 
         let built = build_sandbox_command(&SandboxLaunchSpec {
-            sandbox: params.sandbox,
-            project_dir: params.project_dir,
+            sandbox: &canon_sandbox,
+            project_dir: &canon_proj,
             project_access: params.project_access,
             proxy: &binding,
             scratch: &scratch,
             host_uid,
             host_gid,
-            harness_bin: params.harness_bin,
+            harness_bin: &canon_harness_bin,
             harness_args: &plan.args,
             harness_env: &plan.env,
         });
 
         // 4. Spawn with clean environment, isolated process group, and pre_exec setrlimit
-        let rlimits = params.sandbox.rlimits;
+        let rlimits = canon_sandbox.rlimits;
         let mut cmd = Command::new(&built.program);
         cmd.args(&built.args)
             .env_clear()
@@ -310,4 +314,238 @@ async fn write_staged_ro_files(
         mounts.push((src, dst_path.clone()));
     }
     Ok(mounts)
+}
+
+#[cfg(target_os = "linux")]
+async fn canonicalize_and_validate_sandbox(
+    params: &SpawnSandboxParams<'_>,
+) -> Result<(PathBuf, ResolvedSandbox, PathBuf), SandboxError> {
+    use swarm_core::config::effective::ResolvedMcpTransport;
+    use swarm_core::config::primitives::ExtraMount;
+    use swarm_core::config::resolver::validate_mount_dir;
+
+    let deny = |msg: String| {
+        SandboxError::Io(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            msg,
+        ))
+    };
+
+    // 1. Canonicalize workspace & scratch directories
+    let canon_project = tokio::fs::canonicalize(params.project_dir).await?;
+    validate_mount_dir(&canon_project, params.username).map_err(|e| deny(e.to_string()))?;
+
+    let canon_scratch = canonicalize_dir_for_create(&params.sandbox.scratch_dir).await?;
+    validate_mount_dir(&canon_scratch, params.username).map_err(|e| deny(e.to_string()))?;
+
+    let canon_agent_root = match &params.sandbox.agent_root_dir {
+        Some(p) => {
+            let c = tokio::fs::canonicalize(p).await?;
+            validate_mount_dir(&c, params.username).map_err(|e| deny(e.to_string()))?;
+            Some(c)
+        }
+        None => None,
+    };
+
+    let mut canon_mounts = Vec::with_capacity(params.sandbox.additional_mounts.len());
+    for m in &params.sandbox.additional_mounts {
+        let c = tokio::fs::canonicalize(&m.path).await?;
+        validate_mount_dir(&c, params.username).map_err(|e| deny(e.to_string()))?;
+        canon_mounts.push(ExtraMount {
+            path: c,
+            access: m.access,
+        });
+    }
+
+    // 2. Canonicalize runtime_ro_dirs, harness binary, and stdio MCP binaries
+    let mut canon_ro_dirs = Vec::with_capacity(params.sandbox.runtime_ro_dirs.len());
+    for dir in &params.sandbox.runtime_ro_dirs {
+        let c = tokio::fs::canonicalize(dir).await?;
+        validate_canonical_ro_dir(&c).map_err(deny)?;
+        canon_ro_dirs.push(c);
+    }
+
+    let canon_harness_bin = tokio::fs::canonicalize(params.harness_bin).await?;
+
+    let mut canon_mcp_servers = params.sandbox.mcp_servers.clone();
+    for server in &mut canon_mcp_servers {
+        if let ResolvedMcpTransport::Stdio { bin, .. } = &mut server.transport {
+            *bin = tokio::fs::canonicalize(&*bin).await?;
+        }
+    }
+
+    // 3. Collect all canonicalized mTLS .pfx paths (LLM upstream + any HTTP MCP servers)
+    let mut canon_pfx_paths = Vec::new();
+    if let Some(id) = params.upstream.identity.as_ref() {
+        canon_pfx_paths.push(tokio::fs::canonicalize(&id.pfx_path).await?);
+    }
+    for server in &canon_mcp_servers {
+        if let ResolvedMcpTransport::Http {
+            identity: Some(id), ..
+        } = &server.transport
+        {
+            canon_pfx_paths.push(tokio::fs::canonicalize(&id.pfx_path).await?);
+        }
+    }
+
+    // 4. Re-verify no mount overlap and no mTLS key exposure on canonicalized paths
+    let workspace_mounts: Vec<&Path> = std::iter::once(canon_project.as_path())
+        .chain(canon_agent_root.as_deref())
+        .chain(canon_mounts.iter().map(|m| m.path.as_path()))
+        .collect();
+
+    for (i, a) in workspace_mounts.iter().enumerate() {
+        for b in &workspace_mounts[i + 1..] {
+            if a.starts_with(b) || b.starts_with(a) {
+                return Err(deny(format!(
+                    "canonicalized workspace mounts '{}' and '{}' overlap",
+                    a.display(),
+                    b.display()
+                )));
+            }
+        }
+        if a.starts_with(&canon_scratch) || canon_scratch.starts_with(a) {
+            return Err(deny(format!(
+                "canonicalized mount '{}' overlaps scratch_dir '{}'",
+                a.display(),
+                canon_scratch.display()
+            )));
+        }
+    }
+
+    for pfx in &canon_pfx_paths {
+        for dir in workspace_mounts
+            .iter()
+            .copied()
+            .chain(canon_ro_dirs.iter().map(PathBuf::as_path))
+            .chain(std::iter::once(canon_scratch.as_path()))
+        {
+            if pfx.starts_with(dir) {
+                return Err(deny(format!(
+                    "canonicalized mount '{}' exposes host mTLS identity '{}'",
+                    dir.display(),
+                    pfx.display()
+                )));
+            }
+        }
+        if canon_harness_bin == *pfx {
+            return Err(deny("harness binary resolves to host mTLS identity".into()));
+        }
+        for server in &canon_mcp_servers {
+            if let ResolvedMcpTransport::Stdio { bin, .. } = &server.transport
+                && bin == pfx
+            {
+                return Err(deny(
+                    "stdio MCP binary resolves to host mTLS identity".into(),
+                ));
+            }
+        }
+    }
+
+    let mut canon_sandbox = params.sandbox.clone();
+    canon_sandbox.scratch_dir = canon_scratch;
+    canon_sandbox.agent_root_dir = canon_agent_root;
+    canon_sandbox.additional_mounts = canon_mounts;
+    canon_sandbox.runtime_ro_dirs = canon_ro_dirs;
+    canon_sandbox.mcp_servers = canon_mcp_servers;
+
+    Ok((canon_project, canon_sandbox, canon_harness_bin))
+}
+
+#[cfg(target_os = "linux")]
+fn validate_canonical_ro_dir(dir: &Path) -> Result<(), String> {
+    use std::path::Component;
+
+    const FORBIDDEN_HOME_SUBDIRS: &[&str] = &[".swarm", ".ssh", ".gnupg", ".aws", ".kube"];
+
+    if dir == Path::new("/") {
+        return Err("canonicalized runtime_ro_dir resolved to '/'".into());
+    }
+    if let Ok(rel) = dir.strip_prefix("/home") {
+        let mut comps = rel.components();
+        if comps.next().is_some() {
+            match comps.next() {
+                None => {
+                    return Err(format!(
+                        "canonicalized runtime_ro_dir '{}' is a user home root",
+                        dir.display()
+                    ));
+                }
+                Some(Component::Normal(sub))
+                    if FORBIDDEN_HOME_SUBDIRS
+                        .iter()
+                        .any(|&f| sub == std::ffi::OsStr::new(f)) =>
+                {
+                    return Err(format!(
+                        "canonicalized runtime_ro_dir '{}' exposes sensitive home subdir",
+                        dir.display()
+                    ));
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Canonicalizes a directory that may not exist yet by canonicalizing its nearest
+/// existing ancestor and re-appending the missing tail, rejecting dangling symlinks.
+#[cfg(target_os = "linux")]
+async fn canonicalize_dir_for_create(path: &Path) -> Result<PathBuf, SandboxError> {
+    use std::path::Component;
+
+    if !path.is_absolute()
+        || path
+            .components()
+            .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
+    {
+        return Err(SandboxError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("scratch_dir '{}' must be absolute and normalized", path.display()),
+        )));
+    }
+
+    let mut tail = Vec::new();
+    let mut cur = path;
+
+    loop {
+        if tokio::fs::try_exists(cur).await? {
+            let mut resolved = tokio::fs::canonicalize(cur).await?;
+            for part in tail.into_iter().rev() {
+                resolved.push(part);
+            }
+            return Ok(resolved);
+        }
+
+        match tokio::fs::symlink_metadata(cur).await {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(SandboxError::Io(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!("dangling symlink in scratch_dir path '{}'", cur.display()),
+                )));
+            }
+            Ok(_) => {
+                return Err(SandboxError::Io(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!("unreadable path component '{}'", cur.display()),
+                )));
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                let name = cur.file_name().ok_or_else(|| {
+                    SandboxError::Io(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        format!("invalid scratch_dir '{}'", path.display()),
+                    ))
+                })?;
+                tail.push(name.to_os_string());
+                cur = cur.parent().ok_or_else(|| {
+                    SandboxError::Io(std::io::Error::new(
+                        std::io::ErrorKind::NotFound,
+                        format!("no existing ancestor for '{}'", path.display()),
+                    ))
+                })?;
+            }
+            Err(err) => return Err(SandboxError::Io(err)),
+        }
+    }
 }

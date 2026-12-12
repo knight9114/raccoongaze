@@ -9,13 +9,13 @@ use crate::errors::HarnessError;
 use crate::mcp::render_codex_mcp_toml;
 use crate::normalize::{classify_tool_name, summarize_tool_input};
 use crate::types::{
-    HarnessAdapter, HarnessEvent, HarnessRunRequest, NormalizedToolCall, PreparedHarnessRun, extend_path_env
+    HarnessAdapter, HarnessEvent, HarnessRunRequest, NormalizedToolCall, PreparedHarnessRun,
+    extend_path_env,
 };
 
 pub struct CodexAdapter;
 
 const CODEX_API_KEY_ENV: &str = "SWARM_OPENAI_API_KEY";
-const CODEX_MCP_TOKEN_ENV: &str = "SWARM_MCP_TOKEN";
 const CODEX_AUDIT_URL_ENV: &str = "SWARM_AUDIT_URL";
 const CODEX_AUDIT_TOKEN_ENV: &str = "SWARM_AUDIT_TOKEN";
 const CODEX_AUDIT_SCRIPT_PATH: &str = "/run/swarm/codex-audit-hook.sh";
@@ -56,7 +56,7 @@ impl HarnessAdapter for CodexAdapter {
     }
 
     fn prepare(&self, req: &HarnessRunRequest<'_>) -> Result<PreparedHarnessRun, HarnessError> {
-        let mut staged_home_files = BTreeMap::new();
+        let staged_home_files = BTreeMap::new();
         let mut staged_ro_files = BTreeMap::new();
 
         // Build $CODEX_HOME/config.toml (custom provider -> loopback proxy + MCP tables)
@@ -121,9 +121,15 @@ impl HarnessAdapter for CodexAdapter {
         providers.insert("swarm".into(), toml::Value::Table(provider));
         root.insert("model_providers".into(), toml::Value::Table(providers));
 
-        let mcp_table = render_codex_mcp_toml(req.mcp_servers, req.proxy, CODEX_MCP_TOKEN_ENV)?;
+        let (mcp_table, mcp_env) = render_codex_mcp_toml(req.mcp_servers, req.proxy)?;
         if !mcp_table.is_empty() {
             root.insert("mcp_servers".into(), toml::Value::Table(mcp_table));
+        }
+
+        if req.fs_access == swarm_core::config::primitives::FsAccessMode::ReadOnly
+            && req.proxy.audit_endpoint.is_none()
+        {
+            return Err(HarnessError::ReadOnlyRequiresAuditHook(HarnessKind::Codex));
         }
 
         let config_toml = toml::to_string_pretty(&toml::Value::Table(root)).map_err(|e| {
@@ -132,7 +138,7 @@ impl HarnessAdapter for CodexAdapter {
                 reason: e.to_string(),
             }
         })?;
-        staged_home_files.insert(PathBuf::from(".codex/config.toml"), config_toml);
+        staged_ro_files.insert(req.sandbox_home.join(".codex/config.toml"), config_toml);
 
         let mut args = vec![
             "exec".into(),
@@ -153,17 +159,15 @@ impl HarnessAdapter for CodexAdapter {
         }
 
         if let Some(schema) = req.output_schema {
-            let schema_rel = PathBuf::from(".swarm/output-schema.json");
-            let schema_abs = format!("{}/.swarm/output-schema.json", req.sandbox_home.display());
             let schema_str = serde_json::to_string_pretty(schema).map_err(|e| {
                 HarnessError::ConfigSerialize {
-                    file: ".swarm/output-schema.json",
+                    file: "/run/swarm/output-schema.json",
                     reason: e.to_string(),
                 }
             })?;
-            staged_home_files.insert(schema_rel, schema_str);
+            staged_ro_files.insert(PathBuf::from("/run/swarm/output-schema.json"), schema_str);
             args.push("--output-schema".into());
-            args.push(schema_abs);
+            args.push("/run/swarm/output-schema.json".into());
         }
 
         let combined_prompt = match req.system_prompt {
@@ -180,18 +184,13 @@ impl HarnessAdapter for CodexAdapter {
         );
         env.insert(
             CODEX_API_KEY_ENV.into(),
-            req.proxy.bearer_token.expose().to_string(),
+            req.proxy.llm_token.expose().to_string(),
         );
-        env.insert(
-            CODEX_MCP_TOKEN_ENV.into(),
-            req.proxy.bearer_token.expose().to_string(),
-        );
-        if let Some(audit_url) = req.proxy.audit_url() {
+        env.extend(mcp_env);
+        if let (Some(audit_url), Some(audit_tok)) = (req.proxy.audit_url(), req.proxy.audit_token())
+        {
             env.insert(CODEX_AUDIT_URL_ENV.into(), audit_url);
-            env.insert(
-                CODEX_AUDIT_TOKEN_ENV.into(),
-                req.proxy.bearer_token.expose().to_string(),
-            );
+            env.insert(CODEX_AUDIT_TOKEN_ENV.into(), audit_tok.expose().to_string());
         }
         extend_path_env(&mut env, req.extra_path_dirs);
 
