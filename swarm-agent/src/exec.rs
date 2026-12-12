@@ -206,6 +206,7 @@ pub async fn run_sandboxed_harness(
                 env: prepared.env,
                 staged_home_files: prepared.staged_home_files,
                 staged_ro_files: prepared.staged_ro_files,
+                stdin_payload: prepared.stdin_payload,
             })
         },
     )

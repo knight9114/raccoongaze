@@ -151,8 +151,6 @@ impl HarnessAdapter for PiAdapter {
             None => req.prompt.to_string(),
         };
         args.push("-p".into());
-        args.push("--".into());
-        args.push(final_prompt);
 
         let mut env = BTreeMap::new();
         env.insert(
@@ -175,6 +173,7 @@ impl HarnessAdapter for PiAdapter {
             env,
             staged_home_files,
             staged_ro_files,
+            stdin_payload: Some(final_prompt),
         })
     }
 

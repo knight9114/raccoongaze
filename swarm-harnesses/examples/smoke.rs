@@ -93,13 +93,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .args(&prepared.args)
         .env_clear()
         .envs(&env)
-        .stdin(Stdio::null())
+        .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
 
     let stdout = child.stdout.take().unwrap();
     let stderr = child.stderr.take().unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    tokio::spawn(async move {
+        use tokio::io::AsyncWriteExt;
+        stdin.write_all(prepared.stdin_payload.unwrap().as_bytes()).await.unwrap();
+        let _ = stdin.shutdown().await;
+    });
 
     let stderr_task = tokio::spawn(async move {
         let mut lines = BufReader::new(stderr).lines();

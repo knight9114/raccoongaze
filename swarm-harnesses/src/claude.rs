@@ -129,9 +129,6 @@ impl HarnessAdapter for ClaudeAdapter {
             args.push(mount.path.to_string_lossy().into_owned());
         }
 
-        args.push("--".into());
-        args.push(req.prompt.to_string());
-
         let mut env = BTreeMap::new();
         env.insert("ANTHROPIC_BASE_URL".into(), req.proxy.base_url());
         env.insert(
@@ -155,6 +152,7 @@ impl HarnessAdapter for ClaudeAdapter {
             env,
             staged_home_files,
             staged_ro_files,
+            stdin_payload: Some(req.prompt.to_string()),
         })
     }
 

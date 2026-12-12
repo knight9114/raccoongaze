@@ -38,6 +38,7 @@ pub struct PreparedHarnessRun {
     /// Files written into `scratch.home_dir` before spawning `bwrap` (visible under `/home/swarm/...`).
     pub staged_home_files: BTreeMap<PathBuf, String>,
     pub staged_ro_files: BTreeMap<PathBuf, String>,
+    pub stdin_payload: Option<String>,
 }
 
 /// Normalized event stream emitted line-by-line from harness stdout.

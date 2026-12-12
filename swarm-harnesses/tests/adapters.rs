@@ -246,6 +246,10 @@ fn codex_prepare_stages_config_toml_approval_policy_and_output_schema() {
     );
     assert_eq!(
         prepared.args.last().map(String::as_str),
+        Some("-"),
+    );
+    assert_eq!(
+        prepared.stdin_payload.as_deref(),
         Some("Follow policy.\n\nPatch parser.")
     );
 
@@ -348,7 +352,7 @@ fn pi_prepare_stages_models_json_optional_mcp_and_readonly_tools() {
     );
 
     // Pi appends schema instructions to the -p prompt
-    let prompt_arg = ro.args.last().unwrap();
+    let prompt_arg = ro.stdin_payload.as_deref().unwrap();
     assert!(prompt_arg.contains("Review command."));
     assert!(prompt_arg.contains("Respond ONLY with a single valid JSON object"));
 

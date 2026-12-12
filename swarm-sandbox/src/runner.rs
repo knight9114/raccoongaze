@@ -72,6 +72,7 @@ pub struct HarnessPlan {
     pub env: BTreeMap<String, String>,
     pub staged_home_files: BTreeMap<PathBuf, String>,
     pub staged_ro_files: BTreeMap<PathBuf, String>,
+    pub stdin_payload: Option<String>,
 }
 
 /// Inputs required to start the loopback proxy and launch a sandboxed harness process.
@@ -130,7 +131,8 @@ where
     }
 
     // 0. Canonicalize and re-validate all host paths on disk
-    let (canon_proj, canon_sandbox, canon_harness_bin) = canonicalize_and_validate_sandbox(&params).await?;
+    let (canon_proj, canon_sandbox, canon_harness_bin) =
+        canonicalize_and_validate_sandbox(&params).await?;
 
     // 1. Start the ephemeral loopback TLS -> upstream mTLS proxy
     let (binding, proxy_handle) = start_sandbox_proxy(
@@ -195,11 +197,17 @@ where
 
         // 4. Spawn with clean environment, isolated process group, and pre_exec setrlimit
         let rlimits = canon_sandbox.rlimits;
+        let stdin_cfg = if plan.stdin_payload.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        };
+
         let mut cmd = Command::new(&built.program);
         cmd.args(&built.args)
             .env_clear()
             .envs(&built.env)
-            .stdin(Stdio::null())
+            .stdin(stdin_cfg)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .process_group(0);
@@ -232,7 +240,18 @@ where
             });
         }
 
-        let child = cmd.spawn()?;
+        let mut child = cmd.spawn()?;
+        if let Some(payload) = plan.stdin_payload
+            && let Some(mut stdin) = child.stdin.take()
+        {
+            tokio::spawn(async move {
+                use tokio::io::AsyncWriteExt;
+                if let Err(err) = stdin.write_all(payload.as_bytes()).await {
+                    tracing::debug!(error = %err, "failed writing prompt to sandbox stdin");
+                }
+                let _ = stdin.shutdown().await;
+            });
+        }
         let pgid = child.id().map(|id| id as i32);
 
         Ok::<RunningSandbox, SandboxError>(RunningSandbox {
@@ -501,7 +520,10 @@ async fn canonicalize_dir_for_create(path: &Path) -> Result<PathBuf, SandboxErro
     {
         return Err(SandboxError::Io(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
-            format!("scratch_dir '{}' must be absolute and normalized", path.display()),
+            format!(
+                "scratch_dir '{}' must be absolute and normalized",
+                path.display()
+            ),
         )));
     }
 
