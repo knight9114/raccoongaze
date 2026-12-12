@@ -13,8 +13,8 @@ use tokio::net::TcpListener;
 
 use swarm_core::config::defaults::bootstrap_admin_policy;
 use swarm_core::config::host::{
-    HarnessHostConfig, HostProfile, IdentityProfile, MultiModelAgentConfig,
-    SandboxCapabilities, SandboxProfile, SingleModelAgentConfig,
+    HarnessHostConfig, HostProfile, IdentityProfile, MultiModelAgentConfig, SandboxCapabilities,
+    SandboxProfile, SingleModelAgentConfig,
 };
 use swarm_core::config::policy::ModelSpec;
 use swarm_core::config::primitives::{
@@ -127,11 +127,7 @@ async fn seed_store_and_node(store: &SqliteStore, ca_path: PathBuf, key_path: Pa
         ModelSpec {
             enabled: true,
             allowed_roles: SetPolicy::Locked {
-                values: BTreeSet::from([
-                    AgentRole::Planner,
-                    AgentRole::Worker,
-                    AgentRole::Auditor,
-                ]),
+                values: BTreeSet::from([AgentRole::Planner, AgentRole::Worker, AgentRole::Auditor]),
             },
             description: "Local test model".into(),
             fs_access_mode: ScalarPolicy::Bounded {
@@ -184,7 +180,7 @@ async fn seed_store_and_node(store: &SqliteStore, ca_path: PathBuf, key_path: Pa
         local_rlimits_cap: None,
     };
     store
-        .register_node(&NodeId("analyst@localhost".into()), &profile)
+        .register_node(&NodeId("analyst@localhost".into()), "analyst@corporate.org", &profile)
         .await
         .unwrap();
 }
@@ -299,6 +295,8 @@ async fn ui_problems_flow_and_admin_allowlist_enforcement() {
     let analyst_email = "analyst@corp.example.com";
     let add_resp = admin_http
         .post(format!("{base_ui}/policy/allowed-users/add"))
+        .header("HX-Request", "true")
+        .header("Sec-Fetch-Site", "same-origin")
         .form(&[("email", analyst_email)])
         .send()
         .await
@@ -306,6 +304,15 @@ async fn ui_problems_flow_and_admin_allowlist_enforcement() {
     assert_eq!(add_resp.status(), StatusCode::OK);
     let updated_policy_html = add_resp.text().await.unwrap();
     assert!(updated_policy_html.contains(analyst_email));
+
+    let csrf_resp = admin_http
+        .post(format!("{base_ui}/policy/allowed-users/add"))
+        .header("Sec-Fetch-Site", "cross-site")
+        .form(&[("email", "attacker@corp.example.com")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(csrf_resp.status(), StatusCode::FORBIDDEN);
 
     // 4. Approved non-admin user can access /ui/problems and create a problem,
     //    but gets 403 Forbidden on /ui/policy
@@ -337,6 +344,8 @@ async fn ui_problems_flow_and_admin_allowlist_enforcement() {
 
     let create_resp = no_redir_client
         .post(format!("{base_ui}/problems"))
+        .header("HX-Request", "true")
+        .header("Sec-Fetch-Site", "same-origin")
         .form(&[
             ("target_node_id", "analyst@localhost"),
             ("project_directory", "/tmp/proj"),
@@ -353,6 +362,15 @@ async fn ui_problems_flow_and_admin_allowlist_enforcement() {
         .expect("HX-Redirect header")
         .to_string();
     assert!(hx_redir.starts_with("/ui/problems/"));
+
+    let csrf_resp = admin_http
+        .post(format!("{base_ui}/policy/allowed-users/add"))
+        .header("Sec-Fetch-Site", "cross-site")
+        .form(&[("email", "attacker@corp.example.com")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(csrf_resp.status(), StatusCode::FORBIDDEN);
 
     let prob_id = hx_redir.trim_start_matches("/ui/problems/");
     let view = store

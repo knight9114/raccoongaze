@@ -6,7 +6,7 @@ use tracing_subscriber::EnvFilter;
 use swarm_core::config::defaults::bootstrap_admin_policy;
 use swarm_server::state::AppState;
 use swarm_server::tls::{ServerMtlsPaths, build_mtls_server_config};
-use swarm_server::{serve_tls_with_shutdown, serve_with_shutdown};
+use swarm_server::{serve_dev_with_shutdown, serve_tls_with_shutdown};
 use swarm_store::{SqliteStore, StoreError, SwarmStore, open_sqlite_pool};
 
 const DEFAULT_BIND_ADDR: &str = "127.0.0.1:8090";
@@ -26,11 +26,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let bind_addr: SocketAddr = std::env::var("SWARM_BIND_ADDR")
         .unwrap_or_else(|_| DEFAULT_BIND_ADDR.into())
         .parse()?;
-    let db_path = PathBuf::from(
-        std::env::var("SWARM_DB_PATH").unwrap_or_else(|_| DEFAULT_DB_PATH.into()),
-    );
-    let default_upstream = std::env::var("SWARM_DEFAULT_UPSTREAM_URL")
-        .unwrap_or_else(|_| DEFAULT_UPSTREAM_URL.into());
+    let db_path =
+        PathBuf::from(std::env::var("SWARM_DB_PATH").unwrap_or_else(|_| DEFAULT_DB_PATH.into()));
+    let default_upstream =
+        std::env::var("SWARM_DEFAULT_UPSTREAM_URL").unwrap_or_else(|_| DEFAULT_UPSTREAM_URL.into());
     let broadcast_capacity: usize = std::env::var("SWARM_BROADCAST_CAPACITY")
         .ok()
         .and_then(|v| v.parse().ok())
@@ -66,15 +65,28 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let tls_cfg = build_mtls_server_config(&paths)?;
         serve_tls_with_shutdown(bind_addr, state, shutdown_tx, tls_cfg).await?;
     } else {
-        serve_with_shutdown(bind_addr, state, shutdown_tx).await?;
+        let dev_user = std::env::var("SWARM_INSECURE_DEV_USER")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .ok_or(
+                "mTLS is required (set SWARM_TLS_CERT/KEY/CLIENT_CA), or set \
+             SWARM_INSECURE_DEV_USER=admin@localhost for local loopback testing",
+            )?;
+        serve_dev_with_shutdown(bind_addr, state, shutdown_tx, dev_user).await?;
     }
     Ok(())
 }
 
 fn load_mtls_paths_from_env() -> Result<Option<ServerMtlsPaths>, Box<dyn std::error::Error>> {
-    let cert = std::env::var("SWARM_TLS_CERT").ok().filter(|s| !s.trim().is_empty());
-    let key = std::env::var("SWARM_TLS_KEY").ok().filter(|s| !s.trim().is_empty());
-    let ca = std::env::var("SWARM_TLS_CLIENT_CA").ok().filter(|s| !s.trim().is_empty());
+    let cert = std::env::var("SWARM_TLS_CERT")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    let key = std::env::var("SWARM_TLS_KEY")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    let ca = std::env::var("SWARM_TLS_CLIENT_CA")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
 
     match (cert, key, ca) {
         (None, None, None) => Ok(None),

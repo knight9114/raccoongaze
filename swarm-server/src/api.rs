@@ -1,14 +1,13 @@
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::routing::{get, post, put};
-use axum::{Extension, Json, Router};
+use axum::{Extension, Json, Router, middleware};
 use serde::{Deserialize, Serialize};
 
 use swarm_core::config::host::HostProfile;
 use swarm_core::config::jobs::{ProblemSpec, TaskSpec};
 use swarm_core::config::policy::AdminPolicy;
 use swarm_core::config::primitives::HostProfileHash;
-use swarm_core::config::resolver::resolve_set;
 use swarm_core::protocol::{MessageId, NodeId, PlannerOutput, ProblemId, TaskId};
 use swarm_core::state::{ProblemAggregate, ProblemEvent};
 use swarm_store::store::{AuditEventResult, ClaimedPlannerTurn, PlannerTurnResult};
@@ -20,17 +19,19 @@ use swarm_store::{
 use crate::errors::ApiError;
 use crate::sse::node_events_sse;
 use crate::state::AppState;
-use crate::tls::{AuthenticatedClient, ensure_admin_user};
+use crate::tls::{AuthenticatedClient, ensure_admin_user, ensure_can_register_node, ensure_node_owner, ensure_user_allowed};
 
-pub fn api_router<S: SwarmStore + Clone + 'static>() -> Router<AppState<S>> {
-    Router::new()
-        .route("/health", get(|| async { StatusCode::OK }))
+pub fn api_router<S: SwarmStore + Clone + 'static>(state: AppState<S>) -> Router<AppState<S>> {
+    let protected = Router::new()
         .route("/policy/latest", get(get_latest_policy::<S>))
         .route("/policy", post(publish_policy::<S>))
         .route("/nodes", get(list_nodes::<S>))
         .route("/nodes/{node_id}", put(register_node::<S>))
         .route("/nodes/{node_id}/events", get(node_events_sse::<S>))
-        .route("/problems", get(list_problems::<S>).post(create_problem::<S>))
+        .route(
+            "/problems",
+            get(list_problems::<S>).post(create_problem::<S>),
+        )
         .route("/problems/{problem_id}", get(get_problem_view::<S>))
         .route("/problems/{problem_id}/messages", post(submit_message::<S>))
         .route("/problems/{problem_id}/cancel", post(cancel_problem::<S>))
@@ -62,6 +63,14 @@ pub fn api_router<S: SwarmStore + Clone + 'static>() -> Router<AppState<S>> {
             "/problems/{problem_id}/tasks/{task_id}/audit",
             post(record_audit_event::<S>),
         )
+        .route_layer(middleware::from_fn_with_state(
+            state,
+            require_allowed_user_mw::<S>,
+        ));
+
+    Router::new()
+        .route("/health", get(|| async { StatusCode::OK }))
+        .merge(protected)
 }
 
 #[derive(Deserialize)]
@@ -129,10 +138,7 @@ async fn publish_policy<S: SwarmStore>(
 ) -> Result<(StatusCode, Json<AdminPolicy>), ApiError> {
     let actor = ensure_admin_user(&state.store, &client).await?;
     require_non_empty("created_by", &req.created_by)?;
-    let (policy, envelope) = state
-        .store
-        .publish_policy(req.policy, &actor)
-        .await?;
+    let (policy, envelope) = state.store.publish_policy(req.policy, &actor).await?;
     state.hub.publish(envelope);
     Ok((StatusCode::CREATED, Json(policy)))
 }
@@ -145,6 +151,7 @@ async fn list_nodes<S: SwarmStore>(
 
 async fn register_node<S: SwarmStore>(
     State(state): State<AppState<S>>,
+    Extension(client): Extension<AuthenticatedClient>,
     Path(node_id): Path<NodeId>,
     Json(profile): Json<HostProfile>,
 ) -> Result<Json<RegisterNodeResponse>, ApiError> {
@@ -152,7 +159,11 @@ async fn register_node<S: SwarmStore>(
     require_identifier("username", &profile.username)?;
     require_identifier("hostname", &profile.hostname)?;
 
-    let profile_hash = state.store.register_node(&node_id, &profile).await?;
+    let owner_email = ensure_can_register_node(&state.store, &client, &node_id).await?;
+    let profile_hash = state
+        .store
+        .register_node(&node_id, &owner_email, &profile)
+        .await?;
     Ok(Json(RegisterNodeResponse {
         node_id,
         profile_hash,
@@ -229,8 +240,11 @@ async fn cancel_problem<S: SwarmStore>(
 
 async fn claim_planner_turn<S: SwarmStore>(
     State(state): State<AppState<S>>,
+    Extension(client): Extension<AuthenticatedClient>,
     Path(problem_id): Path<ProblemId>,
 ) -> Result<Json<ClaimedPlannerTurn>, ApiError> {
+    let target_node_id = state.store.problem_target_node(&problem_id).await?;
+    ensure_node_owner(&state.store, &client, &target_node_id).await?;
     let mut claimed = state.store.claim_planner_turn(&problem_id).await?;
     state.hub.publish_all(std::mem::take(&mut claimed.outbox));
     Ok(Json(claimed))
@@ -238,9 +252,12 @@ async fn claim_planner_turn<S: SwarmStore>(
 
 async fn complete_planner_turn<S: SwarmStore>(
     State(state): State<AppState<S>>,
+    Extension(client): Extension<AuthenticatedClient>,
     Path((problem_id, turn)): Path<(ProblemId, u64)>,
     Json(output): Json<PlannerOutput>,
 ) -> Result<Json<PlannerTurnResult>, ApiError> {
+    let target_node_id = state.store.problem_target_node(&problem_id).await?;
+    ensure_node_owner(&state.store, &client, &target_node_id).await?;
     let mut res = state
         .store
         .complete_planner_turn(&problem_id, turn, output)
@@ -251,9 +268,12 @@ async fn complete_planner_turn<S: SwarmStore>(
 
 async fn fail_planner_turn<S: SwarmStore>(
     State(state): State<AppState<S>>,
+    Extension(client): Extension<AuthenticatedClient>,
     Path((problem_id, turn)): Path<(ProblemId, u64)>,
     Json(req): Json<FailPlannerTurnRequest>,
 ) -> Result<Json<ProblemAggregate>, ApiError> {
+    let target_node_id = state.store.problem_target_node(&problem_id).await?;
+    ensure_node_owner(&state.store, &client, &target_node_id).await?;
     require_non_empty("error", &req.error)?;
     let (agg, outbox) = state
         .store
@@ -265,15 +285,23 @@ async fn fail_planner_turn<S: SwarmStore>(
 
 async fn get_task_spec<S: SwarmStore>(
     State(state): State<AppState<S>>,
+    Extension(client): Extension<AuthenticatedClient>,
     Path((problem_id, task_id)): Path<(ProblemId, TaskId)>,
 ) -> Result<Json<TaskSpec>, ApiError> {
-    Ok(Json(state.store.get_task_spec(&problem_id, &task_id).await?))
+    let target_node_id = state.store.problem_target_node(&problem_id).await?;
+    ensure_node_owner(&state.store, &client, &target_node_id).await?;
+    Ok(Json(
+        state.store.get_task_spec(&problem_id, &task_id).await?,
+    ))
 }
 
 async fn claim_worker_task<S: SwarmStore>(
     State(state): State<AppState<S>>,
+    Extension(client): Extension<AuthenticatedClient>,
     Path((problem_id, task_id)): Path<(ProblemId, TaskId)>,
 ) -> Result<Json<WorkerClaimOutcome>, ApiError> {
+    let target_node_id = state.store.problem_target_node(&problem_id).await?;
+    ensure_node_owner(&state.store, &client, &target_node_id).await?;
     let mut outcome = state.store.claim_worker_task(&problem_id, &task_id).await?;
     match &mut outcome {
         WorkerClaimOutcome::Claimed { outbox, .. }
@@ -286,9 +314,12 @@ async fn claim_worker_task<S: SwarmStore>(
 
 async fn complete_worker_task<S: SwarmStore>(
     State(state): State<AppState<S>>,
+    Extension(client): Extension<AuthenticatedClient>,
     Path((problem_id, task_id)): Path<(ProblemId, TaskId)>,
     Json(completion): Json<WorkerCompletion>,
 ) -> Result<Json<ProblemAggregate>, ApiError> {
+    let target_node_id = state.store.problem_target_node(&problem_id).await?;
+    ensure_node_owner(&state.store, &client, &target_node_id).await?;
     let (agg, outbox) = state
         .store
         .complete_worker_task(&problem_id, &task_id, completion)
@@ -299,9 +330,13 @@ async fn complete_worker_task<S: SwarmStore>(
 
 async fn record_audit_event<S: SwarmStore>(
     State(state): State<AppState<S>>,
+    Extension(client): Extension<AuthenticatedClient>,
     Path((problem_id, task_id)): Path<(ProblemId, TaskId)>,
     Json(mut event): Json<NewAuditEvent>,
 ) -> Result<Json<AuditEventResult>, ApiError> {
+    let target_node_id = state.store.problem_target_node(&problem_id).await?;
+    ensure_node_owner(&state.store, &client, &target_node_id).await?;
+
     if !event.problem_id.0.is_empty() && event.problem_id != problem_id {
         return Err(ApiError::BadRequest(format!(
             "body problem_id '{}' does not match path '{}'",
@@ -331,28 +366,23 @@ fn require_non_empty(field: &str, value: &str) -> Result<(), ApiError> {
 
 fn require_identifier(field: &str, value: &str) -> Result<(), ApiError> {
     if value.is_empty()
-        || value
-            .chars()
-            .any(|c| matches!(c, '/' | '\\' | '?' | '#' | '%') || c.is_whitespace() || c.is_control())
+        || value.chars().any(|c| {
+            matches!(c, '/' | '\\' | '?' | '#' | '%') || c.is_whitespace() || c.is_control()
+        })
     {
         return Err(ApiError::BadRequest(format!("invalid {field} '{value}'")));
     }
     Ok(())
 }
 
-async fn ensure_user_allowed<S: SwarmStore>(
-    store: &S,
-    client: &AuthenticatedClient,
-) -> Result<String, ApiError> {
-    let policy = store.latest_policy().await?;
-    let approved = resolve_set("access.allowed_users", policy.version, &policy.access.allowed_users, None)
-        .map_err(|err| ApiError::Forbidden(err.to_string()))?;
-    let normalized = client.email.trim().to_ascii_lowercase();
-    if !approved.contains(&normalized) {
-        return Err(ApiError::Forbidden(format!(
-            "user '{}' is not in approved users for policy v{}",
-            normalized, policy.version.0
-        )));
-    }
-    Ok(normalized)
+async fn require_allowed_user_mw<S: SwarmStore>(
+    State(state): State<AppState<S>>,
+    client: Option<Extension<AuthenticatedClient>>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Result<axum::response::Response, ApiError> {
+    let Extension(client) = client
+        .ok_or_else(|| ApiError::Forbidden("mTLS client certificate identity required".into()))?;
+    let _ = crate::tls::ensure_user_allowed(&state.store, &client).await?;
+    Ok(next.run(req).await)
 }

@@ -6,6 +6,7 @@ use std::sync::{Arc, Once};
 use rustls::server::WebPkiClientVerifier;
 use rustls::{RootCertStore, ServerConfig};
 use rustls_pki_types::{CertificateDer, PrivateKeyDer};
+use swarm_core::protocol::NodeId;
 use x509_parser::extensions::{GeneralName, ParsedExtension};
 use x509_parser::oid_registry::Oid;
 use x509_parser::prelude::*;
@@ -218,4 +219,51 @@ pub async fn ensure_admin_user<S: SwarmStore>(
         )));
     }
     Ok(normalized)
+}
+
+/// For `PUT /nodes/{node_id}`: allows registering a new node (binding it to `client.email`),
+/// or updating an existing node owned by `client.email` (or an admin).
+pub async fn ensure_can_register_node<S: SwarmStore>(
+    store: &S,
+    client: &AuthenticatedClient,
+    node_id: &NodeId,
+) -> Result<String, ApiError> {
+    let caller = client.email.trim().to_ascii_lowercase();
+    if let Some(existing_owner) = store.node_owner_email(node_id).await?
+        && !existing_owner.is_empty()
+        && !existing_owner.eq_ignore_ascii_case(&caller)
+        && ensure_admin_user(store, client).await.is_err()
+    {
+        return Err(ApiError::Forbidden(format!(
+            "node '{}' is already owned by another user",
+            node_id.0
+        )));
+    }
+    Ok(caller)
+}
+
+/// For existing-node routes (`node_events_sse`, planner/worker/audit callbacks).
+pub async fn ensure_node_owner<S: SwarmStore>(
+    store: &S,
+    client: &AuthenticatedClient,
+    node_id: &NodeId,
+) -> Result<(), ApiError> {
+    let caller = client.email.trim().to_ascii_lowercase();
+    let owner = store.node_owner_email(node_id).await?.ok_or_else(|| {
+        ApiError::Store(swarm_store::StoreError::NotFound(format!(
+            "node '{}'",
+            node_id.0
+        )))
+    })?;
+
+    if !owner.is_empty() && owner.eq_ignore_ascii_case(&caller) {
+        return Ok(());
+    }
+    if ensure_admin_user(store, client).await.is_ok() {
+        return Ok(());
+    }
+    Err(ApiError::Forbidden(format!(
+        "user '{caller}' does not own node '{}'",
+        node_id.0
+    )))
 }

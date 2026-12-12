@@ -2,6 +2,7 @@ use std::convert::Infallible;
 use std::time::Duration;
 
 use async_stream::stream;
+use axum::Extension;
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue};
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -14,6 +15,7 @@ use swarm_store::{OutboxEnvelope, SwarmStore};
 
 use crate::errors::ApiError;
 use crate::state::AppState;
+use crate::tls::{AuthenticatedClient, ensure_node_owner};
 
 const REPLAY_PAGE_SIZE: i64 = 500;
 
@@ -25,6 +27,7 @@ pub struct SseQuery {
 
 pub async fn node_events_sse<S: SwarmStore + Clone + 'static>(
     State(state): State<AppState<S>>,
+    Extension(client): Extension<AuthenticatedClient>,
     Path(node_id): Path<NodeId>,
     Query(query): Query<SseQuery>,
     headers: HeaderMap,
@@ -32,6 +35,7 @@ pub async fn node_events_sse<S: SwarmStore + Clone + 'static>(
     if node_id.0.trim().is_empty() {
         return Err(ApiError::BadRequest("node_id must not be empty".into()));
     }
+    ensure_node_owner(&state.store, &client, &node_id).await?;
 
     // 1. Parse Last-Event-ID header (standard SSE reconnect), fallback to query param, default 0.
     let initial_last_seq = headers

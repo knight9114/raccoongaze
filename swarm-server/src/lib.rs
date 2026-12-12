@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use axum::Router;
 use axum::extract::{DefaultBodyLimit, Request};
+use axum::middleware::{self, Next};
 use axum::response::Redirect;
 use axum::routing::get;
 use hyper::body::Incoming;
@@ -31,7 +32,7 @@ const MAX_REQUEST_BODY_BYTES: usize = 4 * 1024 * 1024;
 pub fn build_app<S: SwarmStore + Clone + 'static>(state: AppState<S>) -> Router {
     Router::new()
         .route("/", get(|| async { Redirect::temporary("/ui") }))
-        .nest("/api/v1", api::api_router::<S>())
+        .nest("/api/v1", api::api_router::<S>(state.clone()))
         .nest("/ui", ui::ui_router::<S>())
         .layer(DefaultBodyLimit::max(MAX_REQUEST_BODY_BYTES))
         .layer(TraceLayer::new_for_http())
@@ -40,7 +41,7 @@ pub fn build_app<S: SwarmStore + Clone + 'static>(state: AppState<S>) -> Router 
 
 pub fn build_api_app<S: SwarmStore + Clone + 'static>(state: AppState<S>) -> Router {
     Router::new()
-        .nest("/api/v1", api::api_router::<S>())
+        .nest("/api/v1", api::api_router::<S>(state.clone()))
         .layer(DefaultBodyLimit::max(MAX_REQUEST_BODY_BYTES))
         .layer(TraceLayer::new_for_http())
         .with_state(state)
@@ -160,6 +161,47 @@ pub async fn serve_tls_with_shutdown<S: SwarmStore + Clone + 'static>(
     }
 
     Ok(())
+}
+
+pub async fn serve_dev_with_shutdown<S: SwarmStore + Clone + 'static>(
+    addr: SocketAddr,
+    state: AppState<S>,
+    shutdown_tx: tokio::sync::watch::Sender<bool>,
+    dev_user_email: String,
+) -> std::io::Result<()> {
+    if !addr.ip().is_loopback() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("refusing to run without mTLS on non-loopback address {addr}"),
+        ));
+    }
+
+    tracing::warn!(
+        addr = %addr,
+        dev_user = %dev_user_email,
+        "RUNNING WITHOUT mTLS (single-user local dev mode)"
+    );
+
+    let dev_client = AuthenticatedClient {
+        email: dev_user_email,
+    };
+    let app = build_app(state).layer(middleware::from_fn(
+        move |mut req: Request, next: Next| {
+            let dev_client = dev_client.clone();
+            async move {
+                req.extensions_mut().insert(dev_client);
+                next.run(req).await
+            }
+        },
+    ));
+
+    let listener = TcpListener::bind(addr).await?;
+    axum::serve(listener, app)
+        .with_graceful_shutdown(async move {
+            shutdown_signal().await;
+            let _ = shutdown_tx.send(true);
+        })
+        .await
 }
 
 async fn shutdown_signal() {

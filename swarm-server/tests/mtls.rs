@@ -298,7 +298,7 @@ async fn mtls_enforces_user_allowlist_and_derives_created_by_from_cert_email() {
         models: std::collections::BTreeMap::new(),
         local_rlimits_cap: None,
     };
-    store.register_node(&node_id, &profile).await.unwrap();
+    store.register_node(&node_id, "analyst@corporate.org", &profile).await.unwrap();
 
     let (state, shutdown_tx) = AppState::new(store.clone(), 64);
     let tls_cfg = build_mtls_server_config(&pki.server_paths).unwrap();

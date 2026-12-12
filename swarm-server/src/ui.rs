@@ -1,8 +1,9 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 use axum::extract::{Form, Path, Query, State};
-use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE};
+use axum::http::header::{HeaderName, CACHE_CONTROL, CONTENT_TYPE};
+use axum::middleware::{self, Next};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
@@ -24,10 +25,12 @@ use crate::errors::ApiError;
 use crate::state::AppState;
 use crate::tls::{AuthenticatedClient, ensure_admin_user, ensure_user_allowed};
 
-const HTMX_SCRIPT_URL: &str = "https://unpkg.com/htmx.org@2.0.4";
+const HTMX_JS: &str = include_str!("../assets/htmx.min.js");
+const HTMX_SCRIPT_URL: &str = "/ui/static/htmx.min.js";
 
 pub fn ui_router<S: SwarmStore + Clone + 'static>() -> Router<AppState<S>> {
     Router::new()
+        .route("/static/htmx.min.js", get(serve_htmx_js))
         .route("/", get(problems_page::<S>))
         .route(
             "/problems",
@@ -61,6 +64,8 @@ pub fn ui_router<S: SwarmStore + Clone + 'static>() -> Router<AppState<S>> {
         )
         .route("/policy/models-config", post(update_models_config_ui::<S>))
         .route("/policy/models/toggle", post(toggle_model_enabled_ui::<S>))
+        .layer(middleware::from_fn(csrf_guard_mw))
+        .layer(middleware::from_fn(security_headers_mw))
 }
 
 #[derive(Deserialize)]
@@ -94,10 +99,9 @@ pub struct CancelForm {
 
 async fn problems_page<S: SwarmStore>(
     State(state): State<AppState<S>>,
-    client: Option<Extension<AuthenticatedClient>>,
+    Extension(client): Extension<AuthenticatedClient>,
     Query(query): Query<ProblemsQuery>,
 ) -> Result<Html<String>, UiError> {
-    let client = resolve_ui_client(client);
     let actor = ensure_user_allowed(&state.store, &client).await?;
     let nodes = state.store.list_nodes().await?;
     let problems = state.store.list_problems(query.limit.unwrap_or(50)).await?;
@@ -226,10 +230,9 @@ async fn problems_page<S: SwarmStore>(
 
 async fn problems_partial<S: SwarmStore>(
     State(state): State<AppState<S>>,
-    client: Option<Extension<AuthenticatedClient>>,
+    Extension(client): Extension<AuthenticatedClient>,
     Query(query): Query<ProblemsQuery>,
 ) -> Result<Html<String>, UiError> {
-    let client = resolve_ui_client(client);
     let _ = ensure_user_allowed(&state.store, &client).await?;
     let problems = state.store.list_problems(query.limit.unwrap_or(50)).await?;
     Ok(Html(render_problems_table(&problems)))
@@ -237,10 +240,9 @@ async fn problems_partial<S: SwarmStore>(
 
 async fn create_problem_ui<S: SwarmStore>(
     State(state): State<AppState<S>>,
-    client: Option<Extension<AuthenticatedClient>>,
+    Extension(client): Extension<AuthenticatedClient>,
     Form(form): Form<CreateProblemForm>,
 ) -> Result<Response, UiError> {
-    let client = resolve_ui_client(client);
     let actor = ensure_user_allowed(&state.store, &client).await?;
 
     if form.target_node_id.trim().is_empty()
@@ -342,10 +344,9 @@ async fn create_problem_ui<S: SwarmStore>(
 
 async fn problem_detail_page<S: SwarmStore>(
     State(state): State<AppState<S>>,
-    client: Option<Extension<AuthenticatedClient>>,
+    Extension(client): Extension<AuthenticatedClient>,
     Path(problem_id): Path<ProblemId>,
 ) -> Result<Html<String>, UiError> {
-    let client = resolve_ui_client(client);
     let actor = ensure_user_allowed(&state.store, &client).await?;
     let view = state.store.get_problem_view(&problem_id).await?;
     let inner = render_problem_detail(&view);
@@ -371,10 +372,9 @@ async fn problem_detail_page<S: SwarmStore>(
 
 async fn problem_detail_partial<S: SwarmStore>(
     State(state): State<AppState<S>>,
-    client: Option<Extension<AuthenticatedClient>>,
+    Extension(client): Extension<AuthenticatedClient>,
     Path(problem_id): Path<ProblemId>,
 ) -> Result<Html<String>, UiError> {
-    let client = resolve_ui_client(client);
     let _ = ensure_user_allowed(&state.store, &client).await?;
     let view = state.store.get_problem_view(&problem_id).await?;
     Ok(Html(render_problem_detail(&view)))
@@ -382,11 +382,10 @@ async fn problem_detail_partial<S: SwarmStore>(
 
 async fn submit_message_ui<S: SwarmStore>(
     State(state): State<AppState<S>>,
-    client: Option<Extension<AuthenticatedClient>>,
+    Extension(client): Extension<AuthenticatedClient>,
     Path(problem_id): Path<ProblemId>,
     Form(form): Form<MessageForm>,
 ) -> Result<Html<String>, UiError> {
-    let client = resolve_ui_client(client);
     let _ = ensure_user_allowed(&state.store, &client).await?;
     if form.body.trim().is_empty() {
         let view = state.store.get_problem_view(&problem_id).await?;
@@ -416,11 +415,10 @@ async fn submit_message_ui<S: SwarmStore>(
 
 async fn cancel_problem_ui<S: SwarmStore>(
     State(state): State<AppState<S>>,
-    client: Option<Extension<AuthenticatedClient>>,
+    Extension(client): Extension<AuthenticatedClient>,
     Path(problem_id): Path<ProblemId>,
     Form(form): Form<CancelForm>,
 ) -> Result<Html<String>, UiError> {
-    let client = resolve_ui_client(client);
     let _ = ensure_user_allowed(&state.store, &client).await?;
     match state
         .store
@@ -817,20 +815,10 @@ fn mutate_allowed_users_remove(rule: &mut SetPolicy<String>, email: &str) -> Res
     }
 }
 
-fn effective_allowed_users(rule: &SetPolicy<String>) -> Vec<String> {
-    match rule {
-        SetPolicy::Locked { values } => values.iter().cloned().collect(),
-        SetPolicy::SubsetOf { default, .. } | SetPolicy::SupersetOf { default, .. } => {
-            default.iter().cloned().collect()
-        }
-    }
-}
-
 async fn policy_page<S: SwarmStore>(
     State(state): State<AppState<S>>,
-    client: Option<Extension<AuthenticatedClient>>,
+    Extension(client): Extension<AuthenticatedClient>,
 ) -> Result<Html<String>, UiError> {
-    let client = resolve_ui_client(client);
     let actor = ensure_admin_user(&state.store, &client).await?;
     let policy = state.store.latest_policy().await?;
     let panel = render_policy_panel(&policy, &actor, None);
@@ -849,9 +837,8 @@ async fn policy_page<S: SwarmStore>(
 
 async fn policy_partial<S: SwarmStore>(
     State(state): State<AppState<S>>,
-    client: Option<Extension<AuthenticatedClient>>,
+    Extension(client): Extension<AuthenticatedClient>,
 ) -> Result<Html<String>, UiError> {
-    let client = resolve_ui_client(client);
     let actor = ensure_admin_user(&state.store, &client).await?;
     let policy = state.store.latest_policy().await?;
     Ok(Html(render_policy_panel(&policy, &actor, None)))
@@ -859,10 +846,9 @@ async fn policy_partial<S: SwarmStore>(
 
 async fn add_allowed_user_ui<S: SwarmStore>(
     State(state): State<AppState<S>>,
-    client: Option<Extension<AuthenticatedClient>>,
+    Extension(client): Extension<AuthenticatedClient>,
     Form(form): Form<AddAllowedUserForm>,
 ) -> Result<Html<String>, UiError> {
-    let client = resolve_ui_client(client);
     let actor = ensure_admin_user(&state.store, &client).await?;
     let email = form.email.trim().to_ascii_lowercase();
     let mut policy = state.store.latest_policy().await?;
@@ -898,10 +884,9 @@ async fn add_allowed_user_ui<S: SwarmStore>(
 
 async fn remove_allowed_user_ui<S: SwarmStore>(
     State(state): State<AppState<S>>,
-    client: Option<Extension<AuthenticatedClient>>,
+    Extension(client): Extension<AuthenticatedClient>,
     Form(form): Form<RemoveAllowedUserForm>,
 ) -> Result<Html<String>, UiError> {
-    let client = resolve_ui_client(client);
     let actor = ensure_admin_user(&state.store, &client).await?;
     let email = form.email.trim().to_ascii_lowercase();
     let mut policy = state.store.latest_policy().await?;
@@ -1112,13 +1097,6 @@ fn render_policy_panel(policy: &AdminPolicy, actor: &str, banner: Option<&str>) 
         checked = checked_attr,
         model_rows = model_rows,
     )
-}
-
-fn resolve_ui_client(ext: Option<Extension<AuthenticatedClient>>) -> AuthenticatedClient {
-    ext.map(|Extension(c)| c)
-        .unwrap_or_else(|| AuthenticatedClient {
-            email: "admin@localhost".to_string(),
-        })
 }
 
 #[derive(Deserialize)]
@@ -1362,4 +1340,82 @@ fn legal_models_for_role(policy: &AdminPolicy, role: AgentRole) -> Vec<String> {
         .filter(|(_, spec)| spec.enabled && role_permitted_by_set(&spec.allowed_roles, role))
         .map(|(id, _)| id.0.clone())
         .collect()
+}
+
+async fn serve_htmx_js() -> impl IntoResponse {
+    (
+        [
+            (CONTENT_TYPE, "application/javascript; charset=utf-8"),
+            (CACHE_CONTROL, "public, max-age=31536000, immutable"),
+        ],
+        HTMX_JS,
+    )
+}
+
+async fn security_headers_mw(req: axum::extract::Request, next: Next) -> Response {
+    let mut resp = next.run(req).await;
+    let headers = resp.headers_mut();
+    headers.insert(
+        HeaderName::from_static("content-security-policy"),
+        HeaderValue::from_static(
+            // style-src needs 'unsafe-inline' for your <style> block and HTMX's indicator CSS.
+            // script-src 'self' blocks all inline JS and external CDNs.
+            "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; \
+             object-src 'none'; base-uri 'self'; frame-ancestors 'none'",
+        ),
+    );
+    headers.insert(
+        HeaderName::from_static("x-content-type-options"),
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        HeaderName::from_static("referrer-policy"),
+        HeaderValue::from_static("no-referrer"),
+    );
+    resp
+}
+
+async fn csrf_guard_mw(
+    req: axum::extract::Request,
+    next: Next,
+) -> Result<Response, StatusCode> {
+    if matches!(
+        *req.method(),
+        axum::http::Method::GET | axum::http::Method::HEAD | axum::http::Method::OPTIONS
+    ) {
+        return Ok(next.run(req).await);
+    }
+
+    // 1. All mutating UI forms use hx-post, so HTMX always sets `HX-Request: true`.
+    let is_htmx = req
+        .headers()
+        .get("hx-request")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.eq_ignore_ascii_case("true"));
+    if !is_htmx {
+        return Err(StatusCode::FORBIDDEN);
+    }
+
+    // 2. Verify same-origin via Sec-Fetch-Site (sent by all modern browsers),
+    //    falling back to Origin == Host if Sec-Fetch-Site is absent.
+    let same_origin = if let Some(sfs) = req
+        .headers()
+        .get("sec-fetch-site")
+        .and_then(|v| v.to_str().ok())
+    {
+        sfs == "same-origin" || sfs == "none"
+    } else if let (Some(origin), Some(host)) = (
+        req.headers().get("origin").and_then(|v| v.to_str().ok()),
+        req.headers().get("host").and_then(|v| v.to_str().ok()),
+    ) {
+        origin == format!("https://{host}") || origin == format!("http://{host}")
+    } else {
+        false
+    };
+
+    if !same_origin {
+        return Err(StatusCode::FORBIDDEN);
+    }
+
+    Ok(next.run(req).await)
 }

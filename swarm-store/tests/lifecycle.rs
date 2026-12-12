@@ -142,7 +142,7 @@ async fn full_swarm_lifecycle_policy_tightening_and_outbox_replay() {
 
     let node_id = NodeId("analyst@workstation-01".into());
     let host_hash = store
-        .register_node(&node_id, &test_host_profile())
+        .register_node(&node_id, "analyst@corporate.org", &test_host_profile())
         .await
         .unwrap();
 

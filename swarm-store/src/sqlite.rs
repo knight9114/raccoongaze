@@ -92,6 +92,7 @@ impl SwarmStore for SqliteStore {
     async fn register_node(
         &self,
         node_id: &NodeId,
+        owner_email: &str,
         profile: &HostProfile,
     ) -> Result<HostProfileHash, StoreError> {
         let profile_hash = hash_host_profile(profile)?;
@@ -110,17 +111,22 @@ impl SwarmStore for SqliteStore {
         .await?;
 
         sqlx::query(
-            "INSERT INTO nodes (node_id, username, hostname, current_profile_hash)
-             VALUES (?, ?, ?, ?)
-             ON CONFLICT(node_id) DO UPDATE SET
-                 username = excluded.username,
-                 hostname = excluded.hostname,
-                 current_profile_hash = excluded.current_profile_hash,
-                 last_seen_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')",
+            "INSERT INTO nodes (node_id, username, hostname, owner_email, current_profile_hash)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(node_id) DO UPDATE SET
+                username = excluded.username,
+                hostname = excluded.hostname,
+                owner_email = CASE
+                    WHEN nodes.owner_email = '' THEN excluded.owner_email
+                    ELSE nodes.owner_email
+                END,
+                current_profile_hash = excluded.current_profile_hash,
+                last_seen_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')",
         )
         .bind(&node_id.0)
         .bind(&profile.username)
         .bind(&profile.hostname)
+        .bind(owner_email)
         .bind(&profile_hash.0)
         .execute(&mut *tx)
         .await?;
@@ -1037,6 +1043,26 @@ impl SwarmStore for SqliteStore {
         tx.commit().await?;
 
         Ok((agg, outbox))
+    }
+
+    async fn problem_target_node(&self, problem_id: &ProblemId) -> Result<NodeId, StoreError> {
+        let node_id: Option<String> =
+            sqlx::query_scalar("SELECT target_node_id FROM problems WHERE id = ?1")
+                .bind(&problem_id.0)
+                .fetch_optional(&self.pool)
+                .await?;
+        node_id
+            .map(NodeId)
+            .ok_or_else(|| StoreError::NotFound(format!("problem '{}'", problem_id.0)))
+    }
+
+    async fn node_owner_email(&self, node_id: &NodeId) -> Result<Option<String>, StoreError> {
+        let owner: Option<String> =
+            sqlx::query_scalar("SELECT owner_email FROM nodes WHERE node_id = ?1")
+                .bind(&node_id.0)
+                .fetch_optional(&self.pool)
+                .await?;
+        Ok(owner)
     }
 }
 

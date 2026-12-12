@@ -111,6 +111,7 @@ pub trait SwarmStore: Send + Sync {
     fn register_node(
         &self,
         node_id: &NodeId,
+        owner_email: &str,
         profile: &HostProfile,
     ) -> impl Future<Output = Result<HostProfileHash, StoreError>> + Send;
 
@@ -197,6 +198,16 @@ pub trait SwarmStore: Send + Sync {
         problem_id: &ProblemId,
         task_id: &TaskId,
     ) -> impl Future<Output = Result<TaskSpec, StoreError>> + Send;
+
+    fn problem_target_node(
+        &self,
+        problem_id: &ProblemId,
+    ) -> impl Future<Output = Result<NodeId, StoreError>> + Send;
+
+    fn node_owner_email(
+        &self,
+        node_id: &NodeId,
+    ) -> impl Future<Output = Result<Option<String>, StoreError>> + Send;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
