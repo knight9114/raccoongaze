@@ -77,6 +77,7 @@ fn test_host_profile() -> HostProfile {
         worker: MultiModelAgentConfig {
             models: BTreeSet::from([ModelId("claude-opus".into())]),
             harness: HarnessKind::Claude,
+            inherit_policy_models: false,
         },
         auditor: SingleModelAgentConfig {
             model: Some(ModelId("claude-opus".into())),
@@ -134,7 +135,7 @@ async fn full_swarm_lifecycle_policy_tightening_and_outbox_replay() {
 
     // 1. Publish AdminPolicy v1 and register analyst node
     let (p1, p1_outbox) = store
-        .publish_policy(test_policy_v1(), "admin")
+        .publish_policy(test_policy_v1(), "admin", None)
         .await
         .unwrap();
     assert_eq!(p1.version, PolicyVersion(1));
@@ -260,7 +261,7 @@ async fn full_swarm_lifecycle_policy_tightening_and_outbox_replay() {
         min: Some(1),
         max: Some(1),
     };
-    let (p2, _) = store.publish_policy(v2_policy, "admin").await.unwrap();
+    let (p2, _) = store.publish_policy(v2_policy, "admin", None).await.unwrap();
     assert_eq!(p2.version, PolicyVersion(2));
 
     // 8. Worker attempts to claim t2 -> immediately rejected under Policy v2 and wakes Planner

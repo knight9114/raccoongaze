@@ -69,7 +69,7 @@ async fn start_test_server(broadcast_capacity: usize) -> TestServer {
             api_key_ref: None,
         },
     );
-    store.publish_policy(policy, "test-admin").await.unwrap();
+    store.publish_policy(policy, "test-admin", None).await.unwrap();
 
     let (state, shutdown_tx) = AppState::new(store, broadcast_capacity);
     let mut shutdown_rx = state.shutdown.clone();
@@ -130,6 +130,7 @@ fn sample_host_profile(hostname: &str) -> HostProfile {
         worker: MultiModelAgentConfig {
             models: BTreeSet::from([model.clone()]),
             harness: HarnessKind::Claude,
+            inherit_policy_models: false,
         },
         auditor: SingleModelAgentConfig {
             model: Some(model),

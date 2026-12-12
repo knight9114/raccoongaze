@@ -32,10 +32,49 @@ pub const MAX_PLANNER_TIMEOUT_SECS: u64 = 2 * 60 * 60; // 2 hours
 /// Generates a fail-closed seed `AdminPolicy` v1 for bootstrapping an empty database.
 /// Admins should add their organization's models and corporate upstream host via the UI/CLI.
 pub fn bootstrap_admin_policy(default_base_url: impl Into<String>) -> AdminPolicy {
+    let default_base_url = default_base_url.into();
+    let mut allowed_upstreams = BTreeSet::from([
+        AllowedUpstream {
+            scheme: AllowedScheme::HttpOrHttps,
+            host: "127.0.0.1".into(),
+            port: PortRule::Any,
+        },
+        AllowedUpstream {
+            scheme: AllowedScheme::HttpOrHttps,
+            host: "localhost".into(),
+            port: PortRule::Any,
+        },
+    ]);
+
+    if let Ok(parsed) = url::Url::parse(&default_base_url)
+        && let Some(port) = parsed.port_or_known_default()
+    {
+        let scheme = match parsed.scheme() {
+            "https" => Some(AllowedScheme::HttpsOnly),
+            "http" => Some(AllowedScheme::HttpOrHttps),
+            _ => None,
+        };
+        let host = match parsed.host() {
+            Some(url::Host::Domain(d)) => Some(d.to_ascii_lowercase()),
+            Some(url::Host::Ipv4(ip)) => Some(ip.to_string()),
+            _ => None,
+        };
+        if let (Some(scheme), Some(host)) = (scheme, host)
+            && host != "127.0.0.1"
+            && host != "localhost"
+        {
+            allowed_upstreams.insert(AllowedUpstream {
+                scheme,
+                host,
+                port: PortRule::Exact { port },
+            });
+        }
+    }
+
     AdminPolicy {
         version: PolicyVersion(1),
         models: ModelsPolicy {
-            default_base_url: default_base_url.into(),
+            default_base_url,
             allowed_upstreams: BTreeSet::from([
                 AllowedUpstream {
                     scheme: AllowedScheme::HttpOrHttps,

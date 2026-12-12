@@ -68,6 +68,11 @@ impl IntoResponse for ApiError {
                         "internal server error".to_string(),
                     )
                 }
+                StoreError::PolicyVersionConflict { .. } => (
+                    StatusCode::CONFLICT,
+                    "policy_version_conflict",
+                    err.to_string(),
+                )
             },
         };
 

@@ -264,7 +264,7 @@ async fn mtls_enforces_user_allowlist_and_derives_created_by_from_cert_email() {
             api_key_ref: None,
         },
     );
-    store.publish_policy(policy, "bootstrap").await.unwrap();
+    store.publish_policy(policy, "bootstrap", None).await.unwrap();
 
     let node_id = NodeId("analyst@localhost".into());
     let profile = HostProfile {
@@ -289,6 +289,7 @@ async fn mtls_enforces_user_allowlist_and_derives_created_by_from_cert_email() {
         worker: MultiModelAgentConfig {
             models: std::collections::BTreeSet::from([ModelId("inkling-2-mini".into())]),
             harness: HarnessKind::Pi,
+            inherit_policy_models: false,
         },
         auditor: SingleModelAgentConfig {
             model: Some(ModelId("inkling-2-mini".into())),

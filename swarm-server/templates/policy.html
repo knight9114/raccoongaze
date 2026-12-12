@@ -1,0 +1,170 @@
+{% extends "base.html" %}
+{% block content %}
+<div id="policy-live"
+     hx-get="/ui/partials/policy-live"
+     hx-trigger="every 10s"
+     hx-swap="innerHTML">
+  {% include "partials/policy_live.html" %}
+</div>
+
+<section class="grid">
+  <article class="card">
+    <h3>Add User / Admin</h3>
+    <form hx-post="/ui/policy/allowed-users/add" hx-target="#policy-live" hx-swap="innerHTML" data-reset-on-success="true" class="row">
+      <input type="email" name="email" placeholder="user@corp.example.com" required />
+      <button type="submit">Add Allowed User</button>
+    </form>
+    <form hx-post="/ui/policy/admin-users/add" hx-target="#policy-live" hx-swap="innerHTML" data-reset-on-success="true" class="row" style="margin-top: 0.5rem;">
+      <input type="email" name="email" placeholder="admin@corp.example.com" required />
+      <button type="submit">Add Admin User</button>
+    </form>
+  </article>
+
+  <article class="card">
+    <h3>Default Upstream &amp; mTLS</h3>
+    <form hx-post="/ui/policy/models-config" hx-target="#policy-live" hx-swap="innerHTML">
+      <label>
+        Default Upstream Base URL
+        <input type="text" name="default_base_url" value="{{ live.default_base_url }}" required />
+      </label>
+      <label class="inline-check">
+        <input type="checkbox" name="require_upstream_mtls" value="true" {% if live.require_upstream_mtls %}checked{% endif %} />
+        Require upstream mTLS
+      </label>
+      <div style="margin-top: 0.5rem;">
+        <button type="submit">Save Upstream Settings</button>
+      </div>
+    </form>
+  </article>
+</section>
+
+<section class="grid">
+  <article class="card">
+    <h3>Add Allowed Model Upstream</h3>
+    <form hx-post="/ui/policy/upstreams/add" hx-target="#policy-live" hx-swap="innerHTML" data-reset-on-success="true">
+      <div class="row">
+        <label>
+          Scheme
+          <select name="scheme">
+            <option value="https_only">https only</option>
+            <option value="http_or_https">http or https</option>
+          </select>
+        </label>
+        <label>
+          Host (hostname or IPv4)
+          <input type="text" name="host" placeholder="llm.corp.internal" required />
+        </label>
+      </div>
+      <div class="row-3">
+        <label>
+          Port Rule
+          <select name="port_mode">
+            <option value="exact">Exact</option>
+            <option value="any">Any</option>
+            <option value="range">Range</option>
+          </select>
+        </label>
+        <label>
+          Exact / Min Port
+          <input type="number" name="port_exact" placeholder="443" />
+        </label>
+        <label>
+          Range Min / Max
+          <div class="row">
+            <input type="number" name="port_min" placeholder="min" />
+            <input type="number" name="port_max" placeholder="max" />
+          </div>
+        </label>
+      </div>
+      <button type="submit">Add Upstream Rule</button>
+    </form>
+  </article>
+
+  <article class="card">
+    <h3>Swarm Problem Limits</h3>
+    <form hx-post="/ui/policy/limits" hx-target="#policy-live" hx-swap="innerHTML">
+      <div class="row">
+        <label>
+          Parallel Workers (default)
+          <input type="number" name="max_parallel_workers_default" min="1" value="{{ live.limits.workers_default }}" required />
+        </label>
+        <label>
+          Parallel Workers (max)
+          <input type="number" name="max_parallel_workers_max" min="1" value="{{ live.limits.workers_max }}" required />
+        </label>
+      </div>
+      <div class="row">
+        <label>
+          Planner Turns (default)
+          <input type="number" name="max_planner_turns_default" min="1" value="{{ live.limits.turns_default }}" required />
+        </label>
+        <label>
+          Planner Turns (max)
+          <input type="number" name="max_planner_turns_max" min="1" value="{{ live.limits.turns_max }}" required />
+        </label>
+      </div>
+      <div class="row">
+        <label>
+          Task Timeout secs (default)
+          <input type="number" name="task_timeout_secs_default" min="60" value="{{ live.limits.timeout_default }}" required />
+        </label>
+        <label>
+          Task Timeout secs (max)
+          <input type="number" name="task_timeout_secs_max" min="60" value="{{ live.limits.timeout_max }}" required />
+        </label>
+      </div>
+      <button type="submit">Save Limits</button>
+    </form>
+  </article>
+</section>
+
+<article class="card">
+  <h3>Add or Update Model</h3>
+  <form hx-post="/ui/policy/models/upsert" hx-target="#policy-live" hx-swap="innerHTML" data-reset-on-success="true">
+    <div class="row">
+      <label>
+        Model ID
+        <input type="text" name="model_id" placeholder="claude-sonnet-4" required />
+      </label>
+      <label>
+        Description
+        <input type="text" name="description" placeholder="Fast coding worker" />
+      </label>
+    </div>
+    <div class="row">
+      <div>
+        <div class="field-label">Allowed Roles</div>
+        <div class="checks">
+          <label class="inline-check"><input type="checkbox" name="role_planner" value="1" /> planner</label>
+          <label class="inline-check"><input type="checkbox" name="role_worker" value="1" checked /> worker</label>
+          <label class="inline-check"><input type="checkbox" name="role_auditor" value="1" /> auditor</label>
+        </div>
+      </div>
+      <label>
+        Max Filesystem Access
+        <select name="max_fs_mode">
+          <option value="read_only">Locked Read-Only (untrusted)</option>
+          <option value="read_write">Up to Read-Write (trusted)</option>
+        </select>
+      </label>
+    </div>
+    <div class="row">
+      <label>
+        Base URL Override (optional, must match Allowed Upstreams)
+        <input type="text" name="base_url" placeholder="leave blank for default_base_url" />
+      </label>
+      <label>
+        API Key Env Ref (optional)
+        <input type="text" name="api_key_ref" placeholder="CORP_MODEL_KEY" />
+      </label>
+    </div>
+    <label class="inline-check">
+      <input type="checkbox" name="enabled" value="1" checked />
+      Enabled immediately
+    </label>
+    <div style="margin-top: 0.5rem;">
+      <button type="submit">Save Model</button>
+    </div>
+  </form>
+</article>
+{% endblock %}

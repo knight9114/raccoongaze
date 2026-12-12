@@ -1,0 +1,72 @@
+{% extends "base.html" %}
+{% block content %}
+<section class="grid">
+  <article class="card">
+    <h2>New Problem</h2>
+    <p class="muted">Submitting as <strong>{{ actor }}</strong> over mTLS.</p>
+    <div id="create-problem-feedback"></div>
+    <form hx-post="/ui/problems" hx-target="#create-problem-feedback" hx-swap="innerHTML">
+      <label>
+        Target Node
+        <select name="target_node_id"
+                hx-get="/ui/partials/node-options"
+                hx-target="#node-model-options"
+                hx-swap="innerHTML"
+                required>
+          {% for n in nodes %}
+          <option value="{{ n.node_id }}">{{ n.label }}</option>
+          {% endfor %}
+        </select>
+      </label>
+      <label>
+        Project Directory (on target host)
+        <input type="text" name="project_directory" placeholder="/path/to/project" required />
+      </label>
+      <label>
+        Problem Statement
+        <textarea name="statement" rows="4" placeholder="Describe the task for the Planner..." required></textarea>
+      </label>
+
+      <div id="node-model-options">
+        {% include "partials/node_options.html" %}
+      </div>
+
+      <div class="row-3">
+        <label>
+          Max Planner Turns
+          <input type="number" name="max_planner_turns" min="1"
+                 {% if let Some(max) = limits.max_turns_max %}max="{{ max }}"{% endif %}
+                 placeholder="policy default" />
+        </label>
+        <label>
+          Max Parallel Workers
+          <input type="number" name="max_parallel_workers" min="1"
+                 {% if let Some(max) = limits.max_workers_max %}max="{{ max }}"{% endif %}
+                 placeholder="policy default" />
+        </label>
+        <label>
+          Task Timeout (secs)
+          <input type="number" name="task_timeout_secs"
+                 {% if let Some(min) = limits.timeout_min %}min="{{ min }}"{% endif %}
+                 {% if let Some(max) = limits.timeout_max %}max="{{ max }}"{% endif %}
+                 placeholder="policy default" />
+        </label>
+      </div>
+      <button type="submit">Launch Problem</button>
+    </form>
+  </article>
+
+  <article class="card">
+    <div class="card-header">
+      <h2>Problems</h2>
+      <span class="badge">Policy v{{ policy_ver }}</span>
+    </div>
+    <div id="problems-list"
+         hx-get="/ui/partials/problems"
+         hx-trigger="every 3s"
+         hx-swap="innerHTML">
+      {% include "partials/problems_table.html" %}
+    </div>
+  </article>
+</section>
+{% endblock %}

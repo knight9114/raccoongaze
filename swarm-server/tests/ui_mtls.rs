@@ -139,7 +139,7 @@ async fn seed_store_and_node(store: &SqliteStore, ca_path: PathBuf, key_path: Pa
             api_key_ref: None,
         },
     );
-    store.publish_policy(policy, "bootstrap").await.unwrap();
+    store.publish_policy(policy, "bootstrap", None).await.unwrap();
 
     let profile = HostProfile {
         username: "analyst".into(),
@@ -163,6 +163,7 @@ async fn seed_store_and_node(store: &SqliteStore, ca_path: PathBuf, key_path: Pa
         worker: MultiModelAgentConfig {
             models: BTreeSet::from([ModelId("inkling-2-mini".into())]),
             harness: HarnessKind::Pi,
+            inherit_policy_models: false,
         },
         auditor: SingleModelAgentConfig {
             model: Some(ModelId("inkling-2-mini".into())),

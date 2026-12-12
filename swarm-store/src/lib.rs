@@ -8,6 +8,7 @@ pub use errors::StoreError;
 pub use sqlite::SqliteStore;
 pub use store::{
     AuditEventRecord, AuditEventResult, AuditPhase, ClaimedPlannerTurn, NewAuditEvent, NodeSummary,
-    OutboxEnvelope, PlannerTurnResult, ProblemDetailView, ProblemMessageRecord, ProblemSummary,
-    SwarmStore, TaskView, WorkerClaimOutcome, WorkerCompletion,
+    OutboxEnvelope, PlannerTurnResult, PolicyVersionSummary, ProblemDetailView,
+    ProblemMessageRecord, ProblemSummary, SwarmStore, TaskView, WorkerClaimOutcome,
+    WorkerCompletion,
 };

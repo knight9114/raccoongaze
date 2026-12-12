@@ -100,7 +100,11 @@ pub struct SingleModelAgentConfig {
 pub struct MultiModelAgentConfig {
     pub models: BTreeSet<ModelId>,
     pub harness: HarnessKind,
+    #[serde(default = "default_inherit_policy_models")]
+    pub inherit_policy_models: bool,
 }
+
+const fn default_inherit_policy_models() -> bool { true }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

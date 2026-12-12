@@ -50,7 +50,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         Err(StoreError::NotFound(_)) => {
             let seed = bootstrap_admin_policy(default_upstream);
-            let (published, _) = store.publish_policy(seed, "system-bootstrap").await?;
+            let (published, _) = store.publish_policy(seed, "system-bootstrap", Some(0)).await?;
             tracing::info!(
                 policy_version = %published.version,
                 db = %db_path.display(),

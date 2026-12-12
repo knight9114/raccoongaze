@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>{{ title }}</title>
+  <script src="/ui/static/htmx.min.js" defer></script>
+  <script src="/ui/static/app.js" defer></script>
+  <style>
+    body { font-family: system-ui, -apple-system, sans-serif; margin: 0; background: #0f172a; color: #e2e8f0; }
+    header { display: flex; justify-content: space-between; align-items: center; padding: 1rem 1.5rem; background: #1e293b; border-bottom: 1px solid #334155; }
+    nav { display: flex; gap: 1.25rem; align-items: center; }
+    header a { color: #93c5fd; text-decoration: none; font-weight: 600; }
+    main { max-width: 1240px; margin: 1.5rem auto; padding: 0 1rem; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(360px, 1fr)); gap: 1rem; }
+    .card { background: #1e293b; border: 1px solid #334155; border-radius: 8px; padding: 1rem; margin-bottom: 1rem; }
+    .subcard { background: #0f172a; border: 1px solid #334155; border-radius: 6px; padding: 0.75rem; margin-bottom: 0.5rem; }
+    .card-header { display: flex; justify-content: space-between; align-items: center; gap: 0.75rem; flex-wrap: wrap; }
+    .row { display: grid; grid-template-columns: 1fr 1fr; gap: 0.75rem; }
+    .row-3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 0.75rem; }
+    .field-label { font-size: 0.9rem; margin-bottom: 0.35rem; }
+    .checks { display: flex; flex-wrap: wrap; gap: 0.6rem; margin-bottom: 0.75rem; }
+    .inline-check { display: inline-flex; align-items: center; gap: 0.3rem; margin-bottom: 0; font-size: 0.85rem; }
+    label { display: flex; flex-direction: column; gap: 0.35rem; margin-bottom: 0.75rem; font-size: 0.9rem; }
+    input, select, textarea { background: #0f172a; color: #f8fafc; border: 1px solid #475569; border-radius: 6px; padding: 0.5rem; font-family: inherit; }
+    button { background: #2563eb; color: #fff; border: none; border-radius: 6px; padding: 0.45rem 0.85rem; font-weight: 600; cursor: pointer; }
+    button.danger { background: #dc2626; }
+    button.secondary { background: #475569; }
+    table { width: 100%; border-collapse: collapse; font-size: 0.9rem; }
+    th, td { text-align: left; padding: 0.5rem; border-bottom: 1px solid #334155; vertical-align: middle; }
+    .badge { background: #334155; padding: 0.2rem 0.5rem; border-radius: 999px; font-size: 0.8rem; }
+    .muted { color: #94a3b8; font-size: 0.85rem; }
+    .alert { background: #450a0a; border: 1px solid #dc2626; color: #fecaca; padding: 0.6rem 0.8rem; border-radius: 6px; margin-bottom: 0.75rem; }
+    .notice { background: #052e16; border: 1px solid #16a34a; color: #bbf7d0; padding: 0.6rem 0.8rem; border-radius: 6px; margin-bottom: 0.75rem; }
+    .breadcrumb { margin-bottom: 0.75rem; }
+    .breadcrumb a { color: #93c5fd; text-decoration: none; }
+    .inline { display: inline; }
+    .actions { display: flex; gap: 0.4rem; align-items: center; flex-wrap: wrap; }
+    pre { white-space: pre-wrap; word-break: break-word; font-size: 0.85rem; margin: 0.35rem 0 0; }
+  </style>
+</head>
+<body>
+  <header>
+    <nav>
+      <a href="/ui/problems">Swarm Control Plane</a>
+      {% if is_admin %}
+      <a href="/ui/policy">Admin Policy</a>
+      {% endif %}
+    </nav>
+    <div class="muted">mTLS user: <strong>{{ actor }}</strong></div>
+  </header>
+  <main>{% block content %}{% endblock %}</main>
+</body>
+</html>

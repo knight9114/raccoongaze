@@ -1,0 +1,598 @@
+use std::collections::BTreeSet;
+use std::path::PathBuf;
+
+use askama::Template;
+use axum::Extension;
+use axum::extract::{Form, Path, Query, RawForm, State};
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::response::{Html, IntoResponse, Response};
+use serde::Deserialize;
+
+use swarm_core::config::jobs::{PlannerSpec, ProblemSpec, WorkerSpec};
+use swarm_core::config::policy::AdminPolicy;
+use swarm_core::config::primitives::{
+    AgentRole, ModelId, RLimitOverride, ScalarPolicy, SetPolicy,
+};
+use swarm_core::protocol::{NodeId, ProblemId, TaskId};
+use swarm_core::state::{PlannerStatus, ProblemEvent, ProblemStatus};
+use swarm_store::{NodeSummary, ProblemDetailView, ProblemSummary, SwarmStore};
+
+use crate::state::AppState;
+use crate::tls::{AuthenticatedClient, ensure_user_allowed};
+use crate::ui::{Banner, UiError, is_admin_client, render_html};
+
+#[derive(Deserialize)]
+pub struct ProblemsQuery {
+    pub limit: Option<i64>,
+}
+
+#[derive(Deserialize)]
+pub struct NodeOptionsQuery {
+    pub target_node_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct MessageForm {
+    pub body: String,
+}
+
+// ---------------------------------------------------------------------------
+// View Models & Askama Templates
+// ---------------------------------------------------------------------------
+
+struct NodeOption {
+    node_id: String,
+    label: String,
+}
+
+struct NodeModelOptions {
+    planner_models: Vec<String>,
+    worker_models: Vec<String>,
+}
+
+struct LimitsHint {
+    max_turns_max: Option<u64>,
+    max_workers_max: Option<u64>,
+    timeout_min: Option<u64>,
+    timeout_max: Option<u64>,
+}
+
+#[derive(Template)]
+#[template(path = "problems.html")]
+struct ProblemsPageTemplate {
+    title: String,
+    actor: String,
+    is_admin: bool,
+    policy_ver: u64,
+    nodes: Vec<NodeOption>,
+    node_opts: NodeModelOptions,
+    limits: LimitsHint,
+    problems: Vec<ProblemSummary>,
+}
+
+#[derive(Template)]
+#[template(path = "partials/problems_table.html")]
+struct ProblemsTableTemplate {
+    problems: Vec<ProblemSummary>,
+}
+
+#[derive(Template)]
+#[template(path = "partials/node_options.html")]
+struct NodeOptionsTemplate {
+    node_opts: NodeModelOptions,
+}
+
+struct TaskItemView {
+    task_id: String,
+    role: String,
+    model: String,
+    state: String,
+    can_cancel: bool,
+    body: String,
+}
+
+struct MessageItemView {
+    sender: String,
+    blocking: bool,
+    created_at: String,
+    body: String,
+}
+
+struct AuditItemView {
+    id: i64,
+    phase: String,
+    approved: bool,
+    reason: String,
+}
+
+struct ProblemLiveData {
+    problem_id: String,
+    target_node_id: String,
+    created_by: String,
+    turns_used: u64,
+    turn_limit: u64,
+    revision: u64,
+    status_label: String,
+    planner_label: String,
+    can_cancel: bool,
+    statement: String,
+    project_directory: String,
+    messages: Vec<MessageItemView>,
+    tasks: Vec<TaskItemView>,
+    audit_events: Vec<AuditItemView>,
+    banner: Option<Banner>,
+}
+
+#[derive(Template)]
+#[template(path = "problem_detail.html")]
+struct ProblemDetailPageTemplate {
+    title: String,
+    actor: String,
+    is_admin: bool,
+    live: ProblemLiveData,
+}
+
+#[derive(Template)]
+#[template(path = "partials/problem_live.html")]
+struct ProblemLiveTemplate {
+    live: ProblemLiveData,
+}
+
+#[derive(Template)]
+#[template(source = r#"<div class="alert">{{ message }}</div>"#, ext = "html")]
+struct InlineAlertTemplate {
+    message: String,
+}
+
+// ---------------------------------------------------------------------------
+// Handlers
+// ---------------------------------------------------------------------------
+
+pub async fn problems_page<S: SwarmStore>(
+    State(state): State<AppState<S>>,
+    Extension(client): Extension<AuthenticatedClient>,
+    Query(query): Query<ProblemsQuery>,
+) -> Result<Html<String>, UiError> {
+    let actor = ensure_user_allowed(&state.store, &client).await?;
+    let is_admin = is_admin_client(&state.store, &client).await;
+    let nodes = state.store.list_nodes().await?;
+    let problems = state.store.list_problems(query.limit.unwrap_or(50)).await?;
+    let policy = state.store.latest_policy().await?;
+
+    let selected_node = nodes.first();
+    let node_opts = compute_node_model_options(&policy, selected_node);
+    let limits = LimitsHint {
+        max_turns_max: scalar_max(&policy.problems.max_planner_turns),
+        max_workers_max: scalar_max(&policy.problems.max_parallel_workers),
+        timeout_min: scalar_min(&policy.problems.task_timeout_secs),
+        timeout_max: scalar_max(&policy.problems.task_timeout_secs),
+    };
+
+    let node_list = nodes
+        .into_iter()
+        .map(|n| NodeOption {
+            label: format!("{} ({}@{})", n.node_id.0, n.username, n.hostname),
+            node_id: n.node_id.0,
+        })
+        .collect();
+
+    render_html(ProblemsPageTemplate {
+        title: "Swarm Problems".into(),
+        actor,
+        is_admin,
+        policy_ver: policy.version.0,
+        nodes: node_list,
+        node_opts,
+        limits,
+        problems,
+    })
+}
+
+pub async fn problems_partial<S: SwarmStore>(
+    State(state): State<AppState<S>>,
+    Extension(client): Extension<AuthenticatedClient>,
+    Query(query): Query<ProblemsQuery>,
+) -> Result<Html<String>, UiError> {
+    let _ = ensure_user_allowed(&state.store, &client).await?;
+    let problems = state.store.list_problems(query.limit.unwrap_or(50)).await?;
+    render_html(ProblemsTableTemplate { problems })
+}
+
+pub async fn node_options_partial<S: SwarmStore>(
+    State(state): State<AppState<S>>,
+    Extension(client): Extension<AuthenticatedClient>,
+    Query(query): Query<NodeOptionsQuery>,
+) -> Result<Html<String>, UiError> {
+    let _ = ensure_user_allowed(&state.store, &client).await?;
+    let policy = state.store.latest_policy().await?;
+    let nodes = state.store.list_nodes().await?;
+    let selected = query
+        .target_node_id
+        .as_deref()
+        .and_then(|id| nodes.iter().find(|n| n.node_id.0 == id))
+        .or_else(|| nodes.first());
+
+    render_html(NodeOptionsTemplate {
+        node_opts: compute_node_model_options(&policy, selected),
+    })
+}
+
+pub async fn create_problem_ui<S: SwarmStore>(
+    State(state): State<AppState<S>>,
+    Extension(client): Extension<AuthenticatedClient>,
+    RawForm(raw_body): RawForm,
+) -> Result<Response, UiError> {
+    let actor = ensure_user_allowed(&state.store, &client).await?;
+
+    let mut target_node_id = String::new();
+    let mut statement = String::new();
+    let mut project_directory = String::new();
+    let mut planner_model: Option<String> = None;
+    let mut worker_models = BTreeSet::new();
+    let mut max_planner_turns_raw: Option<String> = None;
+    let mut max_parallel_workers_raw: Option<String> = None;
+    let mut task_timeout_secs_raw: Option<String> = None;
+
+    for (k, v) in url::form_urlencoded::parse(&raw_body) {
+        let val = v.into_owned();
+        match k.as_ref() {
+            "target_node_id" => target_node_id = val,
+            "statement" => statement = val,
+            "project_directory" => project_directory = val,
+            "planner_model" => planner_model = Some(val),
+            "worker_models" => {
+                let trimmed = val.trim();
+                if !trimmed.is_empty() {
+                    worker_models.insert(ModelId(trimmed.to_string()));
+                }
+            }
+            "max_planner_turns" => max_planner_turns_raw = Some(val),
+            "max_parallel_workers" => max_parallel_workers_raw = Some(val),
+            "task_timeout_secs" => task_timeout_secs_raw = Some(val),
+            _ => {}
+        }
+    }
+
+    if target_node_id.trim().is_empty()
+        || target_node_id.chars().any(|c| {
+            matches!(c, '/' | '\\' | '?' | '#' | '%') || c.is_whitespace() || c.is_control()
+        })
+    {
+        return inline_alert(
+            StatusCode::BAD_REQUEST,
+            "Target node ID is missing or invalid.",
+        );
+    }
+    if statement.trim().is_empty() {
+        return inline_alert(StatusCode::BAD_REQUEST, "Problem statement must not be empty.");
+    }
+    if project_directory.trim().is_empty() {
+        return inline_alert(StatusCode::BAD_REQUEST, "Project directory must not be empty.");
+    }
+
+    let max_planner_turns = match parse_optional_u64(max_planner_turns_raw.as_deref()) {
+        Ok(v) => v,
+        Err(msg) => return inline_alert(StatusCode::BAD_REQUEST, &msg),
+    };
+    let max_parallel_workers = match parse_optional_u64(max_parallel_workers_raw.as_deref()) {
+        Ok(v) => v,
+        Err(msg) => return inline_alert(StatusCode::BAD_REQUEST, &msg),
+    };
+    let task_timeout_secs = match parse_optional_u64(task_timeout_secs_raw.as_deref()) {
+        Ok(v) => v,
+        Err(msg) => return inline_alert(StatusCode::BAD_REQUEST, &msg),
+    };
+
+    let planner = planner_model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|m| PlannerSpec {
+            model: Some(ModelId(m.to_string())),
+            harness: None,
+        });
+    let worker = (!worker_models.is_empty()).then_some(WorkerSpec {
+        models: Some(worker_models),
+        harness: None,
+    });
+
+    let spec = ProblemSpec {
+        statement,
+        project_directory: PathBuf::from(project_directory.trim()),
+        agent_root_directory: None,
+        scratch_directory: None,
+        additional_mounts: vec![],
+        planner,
+        worker,
+        auditor: None,
+        mcp_servers: BTreeSet::new(),
+        max_planner_turns,
+        max_parallel_workers,
+        task_timeout_secs,
+        rlimits: RLimitOverride::default(),
+        env: Default::default(),
+    };
+
+    let target_node = NodeId(target_node_id.trim().to_string());
+    match state.store.create_problem(&target_node, &actor, spec).await {
+        Ok((agg, outbox)) => {
+            state.hub.publish_all(outbox);
+            let mut headers = HeaderMap::new();
+            let redirect_val = HeaderValue::from_str(&format!("/ui/problems/{}", agg.id.0))
+                .unwrap_or_else(|_| HeaderValue::from_static("/ui/problems"));
+            headers.insert("HX-Redirect", redirect_val);
+            Ok((StatusCode::CREATED, headers, Html(String::new())).into_response())
+        }
+        Err(err) => inline_alert(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            &format!("Could not create problem: {err}"),
+        ),
+    }
+}
+
+pub async fn problem_detail_page<S: SwarmStore>(
+    State(state): State<AppState<S>>,
+    Extension(client): Extension<AuthenticatedClient>,
+    Path(problem_id): Path<ProblemId>,
+) -> Result<Html<String>, UiError> {
+    let actor = ensure_user_allowed(&state.store, &client).await?;
+    let is_admin = is_admin_client(&state.store, &client).await;
+    let view = state.store.get_problem_view(&problem_id).await?;
+    let title = format!("Problem {}", problem_id.0);
+    render_html(ProblemDetailPageTemplate {
+        title,
+        actor,
+        is_admin,
+        live: build_problem_live_data(&view, None),
+    })
+}
+
+pub async fn problem_detail_partial<S: SwarmStore>(
+    State(state): State<AppState<S>>,
+    Extension(client): Extension<AuthenticatedClient>,
+    Path(problem_id): Path<ProblemId>,
+) -> Result<Html<String>, UiError> {
+    let _ = ensure_user_allowed(&state.store, &client).await?;
+    let view = state.store.get_problem_view(&problem_id).await?;
+    render_html(ProblemLiveTemplate {
+        live: build_problem_live_data(&view, None),
+    })
+}
+
+pub async fn submit_message_ui<S: SwarmStore>(
+    State(state): State<AppState<S>>,
+    Extension(client): Extension<AuthenticatedClient>,
+    Path(problem_id): Path<ProblemId>,
+    Form(form): Form<MessageForm>,
+) -> Result<Html<String>, UiError> {
+    let _ = ensure_user_allowed(&state.store, &client).await?;
+    let banner = if form.body.trim().is_empty() {
+        Some(Banner::error("Message body must not be empty."))
+    } else {
+        match state
+            .store
+            .submit_user_message(&problem_id, form.body, None)
+            .await
+        {
+            Ok((_, _, outbox)) => {
+                state.hub.publish_all(outbox);
+                None
+            }
+            Err(err) => Some(Banner::error(format!("Message rejected: {err}"))),
+        }
+    };
+
+    let view = state.store.get_problem_view(&problem_id).await?;
+    render_html(ProblemLiveTemplate {
+        live: build_problem_live_data(&view, banner),
+    })
+}
+
+pub async fn cancel_problem_ui<S: SwarmStore>(
+    State(state): State<AppState<S>>,
+    Extension(client): Extension<AuthenticatedClient>,
+    Path(problem_id): Path<ProblemId>,
+) -> Result<Html<String>, UiError> {
+    let _ = ensure_user_allowed(&state.store, &client).await?;
+    let banner = match state
+        .store
+        .apply_problem_event(&problem_id, None, ProblemEvent::UserCancelledProblem)
+        .await
+    {
+        Ok((_, outbox)) => {
+            state.hub.publish_all(outbox);
+            None
+        }
+        Err(err) => Some(Banner::error(format!("Cancel failed: {err}"))),
+    };
+
+    let view = state.store.get_problem_view(&problem_id).await?;
+    render_html(ProblemLiveTemplate {
+        live: build_problem_live_data(&view, banner),
+    })
+}
+
+pub async fn cancel_task_ui<S: SwarmStore>(
+    State(state): State<AppState<S>>,
+    Extension(client): Extension<AuthenticatedClient>,
+    Path((problem_id, task_id)): Path<(ProblemId, TaskId)>,
+) -> Result<Html<String>, UiError> {
+    let _ = ensure_user_allowed(&state.store, &client).await?;
+    let banner = match state
+        .store
+        .apply_problem_event(
+            &problem_id,
+            None,
+            ProblemEvent::UserCancelledTask { task_id },
+        )
+        .await
+    {
+        Ok((_, outbox)) => {
+            state.hub.publish_all(outbox);
+            None
+        }
+        Err(err) => Some(Banner::error(format!("Task cancel failed: {err}"))),
+    };
+
+    let view = state.store.get_problem_view(&problem_id).await?;
+    render_html(ProblemLiveTemplate {
+        live: build_problem_live_data(&view, banner),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+fn build_problem_live_data(view: &ProblemDetailView, banner: Option<Banner>) -> ProblemLiveData {
+    let status_label = match &view.aggregate.status {
+        ProblemStatus::Active => "active".to_string(),
+        ProblemStatus::Suspended { .. } => "suspended".to_string(),
+        ProblemStatus::Finished { .. } => "finished".to_string(),
+        ProblemStatus::Failed { reason } => format!("failed ({reason:?})"),
+    };
+    let planner_label = match &view.aggregate.planner {
+        PlannerStatus::Idle => "idle".to_string(),
+        PlannerStatus::WakePending => "wake_pending".to_string(),
+        PlannerStatus::Running { turn, .. } => format!("running (turn {turn})"),
+    };
+    let can_cancel = matches!(
+        view.aggregate.status,
+        ProblemStatus::Active | ProblemStatus::Suspended { .. }
+    );
+
+    let messages = view
+        .messages
+        .iter()
+        .map(|m| MessageItemView {
+            sender: m.sender.clone(),
+            blocking: m.blocking,
+            created_at: m.created_at.clone(),
+            body: m.body.clone(),
+        })
+        .collect();
+
+    let tasks = view
+        .tasks
+        .iter()
+        .map(|t| TaskItemView {
+            task_id: t.task_id.0.clone(),
+            role: t.spec.role.clone(),
+            model: t.spec.model.0.clone(),
+            can_cancel: matches!(
+                t.state.as_str(),
+                "auditing_proposal" | "queued" | "dispatched" | "running"
+            ),
+            state: t.state.clone(),
+            body: t
+                .output
+                .clone()
+                .unwrap_or_else(|| t.spec.instructions.clone()),
+        })
+        .collect();
+
+    let audit_events = view
+        .audit_events
+        .iter()
+        .map(|a| AuditItemView {
+            id: a.id,
+            phase: format!("{:?}", a.phase),
+            approved: a.approved,
+            reason: a.reason.clone(),
+        })
+        .collect();
+
+    ProblemLiveData {
+        problem_id: view.problem_id.0.clone(),
+        target_node_id: view.target_node_id.0.clone(),
+        created_by: view.created_by.clone(),
+        turns_used: view.aggregate.turns_used,
+        turn_limit: view.aggregate.turn_limit,
+        revision: view.aggregate.revision,
+        status_label,
+        planner_label,
+        can_cancel,
+        statement: view.spec.statement.clone(),
+        project_directory: view.spec.project_directory.display().to_string(),
+        messages,
+        tasks,
+        audit_events,
+        banner,
+    }
+}
+
+fn compute_node_model_options(
+    policy: &AdminPolicy,
+    node: Option<&NodeSummary>,
+) -> NodeModelOptions {
+    let planner_models = legal_models_for_role(policy, AgentRole::Planner);
+    let policy_workers = legal_models_for_role(policy, AgentRole::Worker);
+
+    let worker_models = match node {
+        Some(n) if !n.profile.worker.inherit_policy_models => policy_workers
+            .into_iter()
+            .filter(|m| n.profile.worker.models.contains(&ModelId(m.clone())))
+            .collect(),
+        _ => policy_workers,
+    };
+
+    NodeModelOptions {
+        planner_models,
+        worker_models,
+    }
+}
+
+fn role_permitted_by_set(rule: &SetPolicy<AgentRole>, role: AgentRole) -> bool {
+    match rule {
+        SetPolicy::Locked { values } => values.contains(&role),
+        SetPolicy::SubsetOf { default, allowed } => {
+            default.contains(&role) || allowed.contains(&role)
+        }
+        SetPolicy::SupersetOf { default, required } => {
+            default.contains(&role) || required.contains(&role)
+        }
+    }
+}
+
+fn legal_models_for_role(policy: &AdminPolicy, role: AgentRole) -> Vec<String> {
+    policy
+        .models
+        .models
+        .iter()
+        .filter(|(_, spec)| spec.enabled && role_permitted_by_set(&spec.allowed_roles, role))
+        .map(|(id, _)| id.0.clone())
+        .collect()
+}
+
+fn scalar_min(rule: &ScalarPolicy<u64>) -> Option<u64> {
+    match rule {
+        ScalarPolicy::Locked { value } => Some(*value),
+        ScalarPolicy::Bounded { min, .. } => *min,
+        ScalarPolicy::Default { .. } => None,
+    }
+}
+
+fn scalar_max(rule: &ScalarPolicy<u64>) -> Option<u64> {
+    match rule {
+        ScalarPolicy::Locked { value } => Some(*value),
+        ScalarPolicy::Bounded { max, .. } => *max,
+        ScalarPolicy::Default { .. } => None,
+    }
+}
+
+fn parse_optional_u64(raw: Option<&str>) -> Result<Option<u64>, String> {
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    s.parse::<u64>()
+        .map(Some)
+        .map_err(|_| format!("invalid integer '{s}'"))
+}
+
+fn inline_alert(status: StatusCode, msg: &str) -> Result<Response, UiError> {
+    let html = InlineAlertTemplate {
+        message: msg.to_string(),
+    }
+    .render()?;
+    Ok((status, Html(html)).into_response())
+}

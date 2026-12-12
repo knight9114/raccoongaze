@@ -1,0 +1,153 @@
+{% if let Some(b) = live.banner %}
+<div class="{% if b.is_error %}alert{% else %}notice{% endif %}">{{ b.message }}</div>
+{% endif %}
+
+<div class="card-header" style="margin-bottom: 0.75rem;">
+  <h2>Active Policy State</h2>
+  <div class="actions">
+    <span class="badge">Policy v{{ live.version }}</span>
+    <span class="badge">Upstream: {{ live.default_base_url }}</span>
+    <span class="badge">Upstream mTLS: {% if live.require_upstream_mtls %}required{% else %}off{% endif %}</span>
+    <span class="badge">Workers: {{ live.limits.workers_default }} (max {{ live.limits.workers_max }})</span>
+    <span class="badge">Turns: {{ live.limits.turns_default }} (max {{ live.limits.turns_max }})</span>
+  </div>
+</div>
+
+<section class="grid">
+  <article class="card">
+    <h3>Allowed Users</h3>
+    <table>
+      <thead><tr><th>Email</th><th>Action</th></tr></thead>
+      <tbody>
+        {% if live.allowed_users.is_empty() %}
+        <tr><td colspan="2" class="muted">No standard users listed.</td></tr>
+        {% else %}
+        {% for u in live.allowed_users %}
+        <tr>
+          <td><code>{{ u }}</code></td>
+          <td>
+            <form hx-post="/ui/policy/allowed-users/remove" hx-target="#policy-live" hx-swap="innerHTML" class="inline">
+              <input type="hidden" name="email" value="{{ u }}" />
+              <button type="submit" class="danger">Remove</button>
+            </form>
+          </td>
+        </tr>
+        {% endfor %}
+        {% endif %}
+      </tbody>
+    </table>
+  </article>
+
+  <article class="card">
+    <h3>Admin Users</h3>
+    <table>
+      <thead><tr><th>Admin Email</th><th>Action</th></tr></thead>
+      <tbody>
+        {% for a in live.admin_rows %}
+        <tr>
+          <td><code>{{ a.email }}</code></td>
+          <td>
+            {% if a.can_revoke %}
+            <form hx-post="/ui/policy/admin-users/remove" hx-target="#policy-live" hx-swap="innerHTML" class="inline">
+              <input type="hidden" name="email" value="{{ a.email }}" />
+              <button type="submit" class="danger">Revoke</button>
+            </form>
+            {% else %}
+            <span class="muted">protected</span>
+            {% endif %}
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </article>
+</section>
+
+<section class="grid">
+  <article class="card">
+    <h3>Allowed Model Upstreams</h3>
+    <table>
+      <thead><tr><th>Rule</th><th>Action</th></tr></thead>
+      <tbody>
+        {% if live.upstreams.is_empty() %}
+        <tr><td colspan="2" class="muted">No allowed upstreams configured.</td></tr>
+        {% else %}
+        {% for u in live.upstreams %}
+        <tr>
+          <td><code>{{ u.display }}</code></td>
+          <td>
+            <form hx-post="/ui/policy/upstreams/remove" hx-target="#policy-live" hx-swap="innerHTML" class="inline">
+              <input type="hidden" name="scheme" value="{{ u.scheme }}" />
+              <input type="hidden" name="host" value="{{ u.host }}" />
+              <input type="hidden" name="port_mode" value="{{ u.port_mode }}" />
+              <input type="hidden" name="port_exact" value="{{ u.port_exact }}" />
+              <input type="hidden" name="port_min" value="{{ u.port_min }}" />
+              <input type="hidden" name="port_max" value="{{ u.port_max }}" />
+              <button type="submit" class="danger">Remove</button>
+            </form>
+          </td>
+        </tr>
+        {% endfor %}
+        {% endif %}
+      </tbody>
+    </table>
+  </article>
+
+  <article class="card">
+    <h3>Configured Models</h3>
+    <table>
+      <thead><tr><th>Model</th><th>Roles / FS</th><th>State</th><th>Actions</th></tr></thead>
+      <tbody>
+        {% if live.models.is_empty() %}
+        <tr><td colspan="4" class="muted">No models configured.</td></tr>
+        {% else %}
+        {% for m in live.models %}
+        <tr>
+          <td>
+            <code>{{ m.id }}</code>
+            <div class="muted">{{ m.description }} &middot; {{ m.base_url }}</div>
+          </td>
+          <td class="muted">{{ m.roles_label }}<br />{{ m.fs_label }}</td>
+          <td><span class="badge">{% if m.enabled %}enabled{% else %}disabled{% endif %}</span></td>
+          <td class="actions">
+            <form hx-post="/ui/policy/models/toggle" hx-target="#policy-live" hx-swap="innerHTML" class="inline">
+              <input type="hidden" name="model_id" value="{{ m.id }}" />
+              <button type="submit" class="secondary">{% if m.enabled %}Disable{% else %}Enable{% endif %}</button>
+            </form>
+            <form hx-post="/ui/policy/models/delete" hx-target="#policy-live" hx-swap="innerHTML" class="inline">
+              <input type="hidden" name="model_id" value="{{ m.id }}" />
+              <button type="submit" class="danger">Delete</button>
+            </form>
+          </td>
+        </tr>
+        {% endfor %}
+        {% endif %}
+      </tbody>
+    </table>
+  </article>
+</section>
+
+<article class="card">
+  <h3>Policy Version History</h3>
+  <table>
+    <thead><tr><th>Version</th><th>Published By</th><th>Timestamp</th><th>Action</th></tr></thead>
+    <tbody>
+      {% for h in live.history %}
+      <tr>
+        <td><code>v{{ h.version.0 }}</code></td>
+        <td>{{ h.created_by }}</td>
+        <td class="muted">{{ h.created_at }}</td>
+        <td>
+          {% if h.version.0 == live.version %}
+          <span class="badge">current</span>
+          {% else %}
+          <form hx-post="/ui/policy/rollback/{{ h.version.0 }}" hx-target="#policy-live" hx-swap="innerHTML" class="inline">
+            <button type="submit" class="secondary">Rollback to v{{ h.version.0 }}</button>
+          </form>
+          {% endif %}
+        </td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</article>

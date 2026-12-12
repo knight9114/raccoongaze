@@ -1,0 +1,28 @@
+{% if problems.is_empty() %}
+<p class="muted">No problems yet.</p>
+{% else %}
+<table>
+  <thead>
+    <tr>
+      <th>Problem</th>
+      <th>Status</th>
+      <th>Planner</th>
+      <th>Node</th>
+      <th>Created By</th>
+      <th>Revision</th>
+    </tr>
+  </thead>
+  <tbody>
+    {% for p in problems %}
+    <tr>
+      <td><a href="/ui/problems/{{ p.problem_id.0 }}"><code>{{ p.problem_id.0 }}</code></a></td>
+      <td><span class="badge status-{{ p.status }}">{{ p.status }}</span></td>
+      <td><code>{{ p.planner_status }}</code></td>
+      <td><code>{{ p.target_node_id.0 }}</code></td>
+      <td>{{ p.created_by }}</td>
+      <td>rev {{ p.revision }}</td>
+    </tr>
+    {% endfor %}
+  </tbody>
+</table>
+{% endif %}

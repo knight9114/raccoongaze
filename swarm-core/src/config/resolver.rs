@@ -379,8 +379,15 @@ pub fn validate_admin_policy(policy: &AdminPolicy) -> Result<(), ConfigError> {
         }
     }
 
+    validate_upstream_url(
+        &ModelId("default_base_url".into()),
+        &policy.models.default_base_url,
+        &policy.models.allowed_upstreams,
+        policy.version,
+    )?;
+
     // 3. Per-model rules
-    for spec in policy.models.models.values() {
+    for (model_id, spec) in &policy.models.models {
         resolve_set(
             "models.allowed_roles",
             policy.version,
@@ -388,12 +395,32 @@ pub fn validate_admin_policy(policy: &AdminPolicy) -> Result<(), ConfigError> {
             None,
         )?;
         worker_fs_ceiling(policy.version, &spec.fs_access_mode, None)?;
+        if spec.enabled
+            && let Some(ref url) = spec.base_url
+        {
+            validate_upstream_url(
+                model_id,
+                url,
+                &policy.models.allowed_upstreams,
+                policy.version,
+            )?;
+        }
     }
 
     // 4. MCP raw header names
-    for server in policy.mcp.servers.values() {
+    for (server_id, server) in &policy.mcp.servers {
         if let Some(McpAuthScheme::RawHeader { name }) = &server.auth_scheme {
             validate_header_name(name, policy.version)?;
+        }
+        if server.enabled
+            && let Some(ref url) = server.url
+        {
+            validate_mcp_url(
+                server_id,
+                url,
+                &policy.mcp.allowed_upstreams,
+                policy.version,
+            )?;
         }
     }
 
@@ -520,7 +547,7 @@ pub fn resolve_worker_config(
 ) -> Result<EffectiveWorkerConfig, ConfigError> {
     validate_mount_dir(&problem.project_directory, &host.username)?;
 
-    let allowed_pool = allowed_worker_model_pool(host, problem)?;
+    let allowed_pool = allowed_worker_model_pool(policy, host, problem)?;
     if !allowed_pool.contains(&task.model) {
         return Err(ConfigError::WorkerModelNotInProblemSet {
             model: task.model.clone(),
@@ -1617,25 +1644,6 @@ fn resolve_worker_fs_access(
     Ok(requested)
 }
 
-fn allowed_worker_model_pool(
-    host: &HostProfile,
-    problem: &ProblemSpec,
-) -> Result<BTreeSet<ModelId>, ConfigError> {
-    match problem.worker.as_ref().and_then(|w| w.models.as_ref()) {
-        Some(requested) => {
-            for model in requested {
-                if !host.worker.models.contains(model) {
-                    return Err(ConfigError::WorkerModelNotOnHost {
-                        model: model.clone(),
-                    });
-                }
-            }
-            Ok(requested.clone())
-        }
-        None => Ok(host.worker.models.clone()),
-    }
-}
-
 fn resolve_available_worker_models(
     policy: &AdminPolicy,
     host: &HostProfile,
@@ -1646,7 +1654,7 @@ fn resolve_available_worker_models(
         .as_ref()
         .and_then(|w| w.models.as_ref())
         .is_some();
-    let pool = allowed_worker_model_pool(host, problem)?;
+    let pool = allowed_worker_model_pool(policy, host, problem)?;
 
     let mut available = Vec::new();
     for model in pool {
@@ -1764,6 +1772,49 @@ pub fn validate_mount_dir(path: &Path, username: &str) -> Result<(), ConfigError
     }
 
     Ok(())
+}
+
+fn host_worker_model_pool(policy: &AdminPolicy, host: &HostProfile) -> BTreeSet<ModelId> {
+    let mut pool = host.worker.models.clone();
+    if host.worker.inherit_policy_models {
+        for (id, spec) in &policy.models.models {
+            if !spec.enabled {
+                continue;
+            }
+            let role_ok = match &spec.allowed_roles {
+                SetPolicy::SubsetOf { default, allowed } => {
+                    default.is_subset(allowed) && allowed.contains(&AgentRole::Worker)
+                }
+                other => resolve_set("models.allowed_roles", policy.version, other, None)
+                    .is_ok_and(|roles| roles.contains(&AgentRole::Worker)),
+            };
+            if role_ok {
+                pool.insert(id.clone());
+            }
+        }
+    }
+    pool
+}
+
+fn allowed_worker_model_pool(
+    policy: &AdminPolicy,
+    host: &HostProfile,
+    problem: &ProblemSpec,
+) -> Result<BTreeSet<ModelId>, ConfigError> {
+    let host_pool = host_worker_model_pool(policy, host);
+    match problem.worker.as_ref().and_then(|w| w.models.as_ref()) {
+        Some(requested) => {
+            for model in requested {
+                if !host_pool.contains(model) {
+                    return Err(ConfigError::WorkerModelNotOnHost {
+                        model: model.clone(),
+                    });
+                }
+            }
+            Ok(requested.clone())
+        }
+        None => Ok(host_pool),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2000,6 +2051,7 @@ mod tests {
                     ModelId("fast-ro-model".into()),
                 ]),
                 harness: HarnessKind::Codex,
+                inherit_policy_models: false,
             },
             auditor: SingleModelAgentConfig {
                 model: Some(ModelId("claude-opus".into())),

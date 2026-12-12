@@ -49,4 +49,10 @@ pub enum StoreError {
 
     #[error("invalid planner output: {0}")]
     InvalidPlannerOutput(String),
+
+    #[error("policy version conflict (expected v{expected_version}, current v{current_version})")]
+    PolicyVersionConflict {
+        expected_version: u64,
+        current_version: u64,
+    },
 }

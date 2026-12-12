@@ -11,6 +11,7 @@ topcoat-ui = ["dep:topcoat"]
 swarm-core = { path = "../swarm-core" }
 swarm-store = { path = "../swarm-store" }
 
+askama = "0.16"
 async-stream = "0.3"
 axum = { version = "0.8", features = ["json", "macros"] }
 futures-util = { workspace = true }
@@ -28,6 +29,7 @@ tower-http = { version = "0.6", features = ["trace"] }
 tower-service = "0.3"
 tracing = { workspace = true }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+url = { workspace = true }
 x509-parser = "0.18"
 
 [dev-dependencies]

@@ -54,6 +54,7 @@ mod tests {
             worker: MultiModelAgentConfig {
                 models: BTreeSet::from([ModelId("claude-opus".into())]),
                 harness: HarnessKind::Claude,
+                inherit_policy_models: false,
             },
             auditor: SingleModelAgentConfig {
                 model: Some(ModelId("claude-opus".into())),

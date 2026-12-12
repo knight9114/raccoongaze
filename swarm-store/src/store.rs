@@ -105,14 +105,39 @@ pub struct PendingNodeWork {
     pub events: Vec<SseEvent>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PolicyVersionSummary {
+    pub version: PolicyVersion,
+    pub created_by: String,
+    pub created_at: String,
+}
+
 pub trait SwarmStore: Send + Sync {
     fn publish_policy(
         &self,
         policy: AdminPolicy,
         created_by: &str,
+        expected_revision: Option<u64>,
     ) -> impl Future<Output = Result<(AdminPolicy, OutboxEnvelope), StoreError>> + Send;
 
     fn latest_policy(&self) -> impl Future<Output = Result<AdminPolicy, StoreError>> + Send;
+
+    fn list_policy_versions(
+        &self,
+        limit: i64,
+    ) -> impl Future<Output = Result<Vec<PolicyVersionSummary>, StoreError>> + Send;
+
+    fn get_policy_version(
+        &self,
+        version: PolicyVersion,
+    ) -> impl Future<Output = Result<AdminPolicy, StoreError>> + Send;
+
+    fn rollback_policy(
+        &self,
+        target_version: PolicyVersion,
+        created_by: &str,
+        expected_version: Option<u64>,
+    ) -> impl Future<Output = Result<(AdminPolicy, OutboxEnvelope), StoreError>> + Send;
 
     fn register_node(
         &self,

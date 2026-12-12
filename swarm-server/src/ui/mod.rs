@@ -1,0 +1,272 @@
+pub mod policy;
+pub mod problems;
+
+use askama::Template;
+use axum::Router;
+use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE, HeaderName, HeaderValue};
+use axum::http::{HeaderMap, StatusCode};
+use axum::middleware::{self, Next};
+use axum::response::{Html, IntoResponse, Response};
+use axum::routing::{get, post};
+
+use swarm_store::SwarmStore;
+
+use crate::errors::ApiError;
+use crate::state::AppState;
+use crate::tls::{AuthenticatedClient, ensure_admin_user};
+
+const HTMX_JS: &str = include_str!("../../assets/htmx.min.js");
+const APP_JS: &str = include_str!("../../assets/app.js");
+
+pub fn ui_router<S: SwarmStore + Clone + 'static>() -> Router<AppState<S>> {
+    Router::new()
+        .route("/static/htmx.min.js", get(serve_htmx_js))
+        .route("/static/app.js", get(serve_app_js))
+        // Problems
+        .route("/", get(problems::problems_page::<S>))
+        .route(
+            "/problems",
+            get(problems::problems_page::<S>).post(problems::create_problem_ui::<S>),
+        )
+        .route("/partials/problems", get(problems::problems_partial::<S>))
+        .route(
+            "/partials/node-options",
+            get(problems::node_options_partial::<S>),
+        )
+        .route("/problems/{problem_id}", get(problems::problem_detail_page::<S>))
+        .route(
+            "/partials/problems/{problem_id}",
+            get(problems::problem_detail_partial::<S>),
+        )
+        .route(
+            "/problems/{problem_id}/messages",
+            post(problems::submit_message_ui::<S>),
+        )
+        .route(
+            "/problems/{problem_id}/cancel",
+            post(problems::cancel_problem_ui::<S>),
+        )
+        .route(
+            "/problems/{problem_id}/tasks/{task_id}/cancel",
+            post(problems::cancel_task_ui::<S>),
+        )
+        // Admin Policy
+        .route("/policy", get(policy::policy_page::<S>))
+        .route("/partials/policy-live", get(policy::policy_live_partial::<S>))
+        .route("/policy/allowed-users/add", post(policy::add_allowed_user_ui::<S>))
+        .route(
+            "/policy/allowed-users/remove",
+            post(policy::remove_allowed_user_ui::<S>),
+        )
+        .route("/policy/admin-users/add", post(policy::add_admin_user_ui::<S>))
+        .route(
+            "/policy/admin-users/remove",
+            post(policy::remove_admin_user_ui::<S>),
+        )
+        .route("/policy/models-config", post(policy::update_models_config_ui::<S>))
+        .route("/policy/upstreams/add", post(policy::add_upstream_ui::<S>))
+        .route(
+            "/policy/upstreams/remove",
+            post(policy::remove_upstream_ui::<S>),
+        )
+        .route("/policy/models/upsert", post(policy::upsert_model_ui::<S>))
+        .route("/policy/models/toggle", post(policy::toggle_model_enabled_ui::<S>))
+        .route("/policy/models/delete", post(policy::delete_model_ui::<S>))
+        .route("/policy/limits", post(policy::update_limits_ui::<S>))
+        .route(
+            "/policy/rollback/{version}",
+            post(policy::rollback_policy_ui::<S>),
+        )
+        .layer(middleware::from_fn(csrf_guard_mw))
+        .layer(middleware::from_fn(security_headers_mw))
+}
+
+async fn serve_htmx_js() -> impl IntoResponse {
+    (
+        [
+            (CONTENT_TYPE, "application/javascript; charset=utf-8"),
+            (CACHE_CONTROL, "public, max-age=31536000, immutable"),
+        ],
+        HTMX_JS,
+    )
+}
+
+async fn serve_app_js() -> impl IntoResponse {
+    (
+        [
+            (CONTENT_TYPE, "application/javascript; charset=utf-8"),
+            (CACHE_CONTROL, "public, max-age=3600"),
+        ],
+        APP_JS,
+    )
+}
+
+async fn security_headers_mw(req: axum::extract::Request, next: Next) -> Response {
+    let mut resp = next.run(req).await;
+    let headers = resp.headers_mut();
+    headers.insert(
+        HeaderName::from_static("content-security-policy"),
+        HeaderValue::from_static(
+            "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; \
+             object-src 'none'; base-uri 'self'; frame-ancestors 'none'",
+        ),
+    );
+    headers.insert(
+        HeaderName::from_static("x-content-type-options"),
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        HeaderName::from_static("referrer-policy"),
+        HeaderValue::from_static("no-referrer"),
+    );
+    resp
+}
+
+async fn csrf_guard_mw(
+    req: axum::extract::Request,
+    next: Next,
+) -> Result<Response, StatusCode> {
+    if matches!(
+        *req.method(),
+        axum::http::Method::GET | axum::http::Method::HEAD | axum::http::Method::OPTIONS
+    ) {
+        return Ok(next.run(req).await);
+    }
+
+    let is_htmx = req
+        .headers()
+        .get("hx-request")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.eq_ignore_ascii_case("true"));
+    if !is_htmx {
+        return Err(StatusCode::FORBIDDEN);
+    }
+
+    let same_origin = if let Some(sfs) = req
+        .headers()
+        .get("sec-fetch-site")
+        .and_then(|v| v.to_str().ok())
+    {
+        sfs == "same-origin" || sfs == "none"
+    } else if let (Some(origin), Some(host)) = (
+        req.headers().get("origin").and_then(|v| v.to_str().ok()),
+        req.headers().get("host").and_then(|v| v.to_str().ok()),
+    ) {
+        origin == format!("https://{host}") || origin == format!("http://{host}")
+    } else {
+        false
+    };
+
+    if !same_origin {
+        return Err(StatusCode::FORBIDDEN);
+    }
+
+    Ok(next.run(req).await)
+}
+
+pub(crate) fn render_html<T: Template>(tmpl: T) -> Result<Html<String>, UiError> {
+    Ok(Html(tmpl.render()?))
+}
+
+pub(crate) async fn is_admin_client<S: SwarmStore>(
+    store: &S,
+    client: &AuthenticatedClient,
+) -> bool {
+    ensure_admin_user(store, client).await.is_ok()
+}
+
+#[derive(Clone)]
+pub(crate) struct Banner {
+    pub is_error: bool,
+    pub message: String,
+}
+
+impl Banner {
+    pub fn error(msg: impl Into<String>) -> Self {
+        Self {
+            is_error: true,
+            message: msg.into(),
+        }
+    }
+
+    pub fn notice(msg: impl Into<String>) -> Self {
+        Self {
+            is_error: false,
+            message: msg.into(),
+        }
+    }
+}
+
+#[derive(Template)]
+#[template(path = "error.html")]
+struct ErrorTemplate {
+    title: String,
+    actor: String,
+    is_admin: bool,
+    message: String,
+}
+
+pub enum UiError {
+    Api(ApiError),
+    Render(askama::Error),
+}
+
+impl From<ApiError> for UiError {
+    fn from(err: ApiError) -> Self {
+        Self::Api(err)
+    }
+}
+
+impl From<swarm_store::StoreError> for UiError {
+    fn from(err: swarm_store::StoreError) -> Self {
+        Self::Api(ApiError::from(err))
+    }
+}
+
+impl From<askama::Error> for UiError {
+    fn from(err: askama::Error) -> Self {
+        Self::Render(err)
+    }
+}
+
+impl IntoResponse for UiError {
+    fn into_response(self) -> Response {
+        let (status, msg) = match self {
+            Self::Api(api_err) => {
+                let status = api_err.into_response().status();
+                let msg = if status == StatusCode::FORBIDDEN {
+                    "Access denied: your certificate identity is not permitted for this page."
+                } else if status == StatusCode::NOT_FOUND {
+                    "Requested resource was not found."
+                } else {
+                    "Request could not be completed."
+                };
+                (status, msg)
+            }
+            Self::Render(err) => {
+                tracing::error!(error = %err, "template render failed");
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Internal template rendering error.",
+                )
+            }
+        };
+
+        let body = ErrorTemplate {
+            title: "Error".into(),
+            actor: "unknown".into(),
+            is_admin: false,
+            message: msg.into(),
+        }
+        .render()
+        .unwrap_or_else(|_| msg.to_string());
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            CONTENT_TYPE,
+            HeaderValue::from_static("text/html; charset=utf-8"),
+        );
+        headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        (status, headers, Html(body)).into_response()
+    }
+}

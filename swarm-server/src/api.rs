@@ -7,13 +7,12 @@ use serde::{Deserialize, Serialize};
 use swarm_core::config::host::HostProfile;
 use swarm_core::config::jobs::{ProblemSpec, TaskSpec};
 use swarm_core::config::policy::AdminPolicy;
-use swarm_core::config::primitives::HostProfileHash;
+use swarm_core::config::primitives::{HostProfileHash, PolicyVersion};
 use swarm_core::protocol::{MessageId, NodeId, PlannerOutput, ProblemId, TaskId};
 use swarm_core::state::{ProblemAggregate, ProblemEvent};
 use swarm_store::store::{AuditEventResult, ClaimedPlannerTurn, PendingNodeWork, PlannerTurnResult};
 use swarm_store::{
-    NewAuditEvent, NodeSummary, ProblemDetailView, ProblemSummary, SwarmStore, WorkerClaimOutcome,
-    WorkerCompletion,
+    NewAuditEvent, NodeSummary, PolicyVersionSummary, ProblemDetailView, ProblemSummary, SwarmStore, WorkerClaimOutcome, WorkerCompletion,
 };
 
 use crate::errors::ApiError;
@@ -27,6 +26,9 @@ use crate::tls::{
 pub fn api_router<S: SwarmStore + Clone + 'static>(state: AppState<S>) -> Router<AppState<S>> {
     let protected = Router::new()
         .route("/policy/latest", get(get_latest_policy::<S>))
+        .route("/policy/history", get(list_policy_versions::<S>))
+        .route("/policy/{version}", get(get_policy_version::<S>))
+        .route("/policy/{version}/rollback", post(rollback_policy::<S>))
         .route("/policy", post(publish_policy::<S>))
         .route("/nodes", get(list_nodes::<S>))
         .route("/nodes/{node_id}", put(register_node::<S>))
@@ -86,13 +88,6 @@ pub struct ListProblemsQuery {
     pub limit: Option<i64>,
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct PublishPolicyRequest {
-    pub policy: AdminPolicy,
-    pub created_by: String,
-}
-
 #[derive(Serialize)]
 pub struct RegisterNodeResponse {
     pub node_id: NodeId,
@@ -137,18 +132,6 @@ async fn get_latest_policy<S: SwarmStore>(
     State(state): State<AppState<S>>,
 ) -> Result<Json<AdminPolicy>, ApiError> {
     Ok(Json(state.store.latest_policy().await?))
-}
-
-async fn publish_policy<S: SwarmStore>(
-    State(state): State<AppState<S>>,
-    Extension(client): Extension<AuthenticatedClient>,
-    Json(req): Json<PublishPolicyRequest>,
-) -> Result<(StatusCode, Json<AdminPolicy>), ApiError> {
-    let actor = ensure_admin_user(&state.store, &client).await?;
-    require_non_empty("created_by", &req.created_by)?;
-    let (policy, envelope) = state.store.publish_policy(req.policy, &actor).await?;
-    state.hub.publish(envelope);
-    Ok((StatusCode::CREATED, Json(policy)))
 }
 
 async fn list_nodes<S: SwarmStore>(
@@ -421,4 +404,80 @@ async fn node_pending_work<S: SwarmStore>(
     Ok(Json(
         state.store.pending_work_for_node(&node_id).await?
     ))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PublishPolicyRequest {
+    pub policy: AdminPolicy,
+    /// Accepted for backwards compatibility; ignored in favor of the mTLS client email.
+    #[serde(default)]
+    pub created_by: Option<String>,
+    #[serde(default)]
+    pub expected_version: Option<u64>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RollbackPolicyRequest {
+    pub expected_version: Option<u64>,
+}
+
+#[derive(Deserialize)]
+pub struct ListPolicyHistoryQuery {
+    pub limit: Option<i64>,
+}
+
+async fn publish_policy<S: SwarmStore>(
+    State(state): State<AppState<S>>,
+    Extension(client): Extension<AuthenticatedClient>,
+    Json(req): Json<PublishPolicyRequest>,
+) -> Result<(StatusCode, Json<AdminPolicy>), ApiError> {
+    let actor = ensure_admin_user(&state.store, &client).await?;
+    let (policy, envelope) = state
+        .store
+        .publish_policy(req.policy, &actor, req.expected_version)
+        .await?;
+    state.hub.publish(envelope);
+    Ok((StatusCode::CREATED, Json(policy)))
+}
+
+async fn list_policy_versions<S: SwarmStore>(
+    State(state): State<AppState<S>>,
+    Extension(client): Extension<AuthenticatedClient>,
+    Query(query): Query<ListPolicyHistoryQuery>,
+) -> Result<Json<Vec<PolicyVersionSummary>>, ApiError> {
+    let _ = ensure_admin_user(&state.store, &client).await?;
+    let limit = query.limit.unwrap_or(50);
+    Ok(Json(state.store.list_policy_versions(limit).await?))
+}
+
+async fn get_policy_version<S: SwarmStore>(
+    State(state): State<AppState<S>>,
+    Extension(client): Extension<AuthenticatedClient>,
+    Path(version): Path<u64>,
+) -> Result<Json<AdminPolicy>, ApiError> {
+    let _ = ensure_admin_user(&state.store, &client).await?;
+    Ok(Json(
+        state
+            .store
+            .get_policy_version(PolicyVersion(version))
+            .await?,
+    ))
+}
+
+async fn rollback_policy<S: SwarmStore>(
+    State(state): State<AppState<S>>,
+    Extension(client): Extension<AuthenticatedClient>,
+    Path(version): Path<u64>,
+    req: Option<Json<RollbackPolicyRequest>>,
+) -> Result<(StatusCode, Json<AdminPolicy>), ApiError> {
+    let actor = ensure_admin_user(&state.store, &client).await?;
+    let expected_version = req.and_then(|Json(body)| body.expected_version);
+    let (policy, envelope) = state
+        .store
+        .rollback_policy(PolicyVersion(version), &actor, expected_version)
+        .await?;
+    state.hub.publish(envelope);
+    Ok((StatusCode::CREATED, Json(policy)))
 }

@@ -24,8 +24,9 @@ use swarm_core::{
 };
 
 use crate::{
-    AuditEventRecord, NodeSummary, ProblemDetailView, ProblemMessageRecord, ProblemSummary, TaskView, errors::StoreError, store::{
-        AuditEventResult, AuditPhase, ClaimedPlannerTurn, NewAuditEvent, OutboxEnvelope, PendingNodeWork, PlannerTurnResult, SwarmStore, WorkerClaimOutcome, WorkerCompletion,
+    AuditEventRecord, NodeSummary, PolicyVersionSummary, ProblemDetailView, ProblemMessageRecord, ProblemSummary, TaskView, errors::StoreError, store::{
+        AuditEventResult, AuditPhase, ClaimedPlannerTurn, NewAuditEvent, OutboxEnvelope,
+        PendingNodeWork, PlannerTurnResult, SwarmStore, WorkerClaimOutcome, WorkerCompletion,
     },
 };
 
@@ -45,14 +46,25 @@ impl SwarmStore for SqliteStore {
         &self,
         mut policy: AdminPolicy,
         created_by: &str,
+        expected_version: Option<u64>,
     ) -> Result<(AdminPolicy, OutboxEnvelope), StoreError> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
 
-        let next_ver: i64 =
-            sqlx::query_scalar("SELECT COALESCE(MAX(version), 0) + 1 FROM admin_policies")
+        let current_ver: i64 =
+            sqlx::query_scalar("SELECT COALESCE(MAX(version), 0) FROM admin_policies")
                 .fetch_one(&mut *tx)
                 .await?;
 
+        if let Some(expected) = expected_version
+            && current_ver as u64 != expected
+        {
+            return Err(StoreError::PolicyVersionConflict {
+                expected_version: expected,
+                current_version: current_ver as u64,
+            });
+        }
+
+        let next_ver = current_ver + 1;
         policy.version = PolicyVersion(next_ver as u64);
         validate_admin_policy(&policy)?;
         let policy_json = serde_json::to_string(&policy)?;
@@ -83,6 +95,103 @@ impl SwarmStore for SqliteStore {
     async fn latest_policy(&self) -> Result<AdminPolicy, StoreError> {
         let mut conn = self.pool.acquire().await?;
         load_latest_policy(&mut conn).await
+    }
+
+    async fn list_policy_versions(
+        &self,
+        limit: i64,
+    ) -> Result<Vec<PolicyVersionSummary>, StoreError> {
+        let clamped = limit.clamp(1, 200);
+        let rows = sqlx::query(
+            "SELECT version, created_by, created_at
+             FROM admin_policies
+             ORDER BY version DESC
+             LIMIT ?1",
+        )
+        .bind(clamped)
+        .fetch_all(&self.pool)
+        .await?;
+
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            out.push(PolicyVersionSummary {
+                version: PolicyVersion(row.try_get::<i64, _>("version")? as u64),
+                created_by: row.try_get("created_by")?,
+                created_at: row.try_get("created_at")?,
+            });
+        }
+        Ok(out)
+    }
+
+    async fn get_policy_version(&self, version: PolicyVersion) -> Result<AdminPolicy, StoreError> {
+        let json: Option<String> =
+            sqlx::query_scalar("SELECT policy_json FROM admin_policies WHERE version = ?1")
+                .bind(version.0 as i64)
+                .fetch_optional(&self.pool)
+                .await?;
+
+        let json = json
+            .ok_or_else(|| StoreError::NotFound(format!("admin_policy v{}", version.0)))?;
+        Ok(serde_json::from_str(&json)?)
+    }
+
+    async fn rollback_policy(
+        &self,
+        target_version: PolicyVersion,
+        created_by: &str,
+        expected_version: Option<u64>,
+    ) -> Result<(AdminPolicy, OutboxEnvelope), StoreError> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+
+        let current_ver: i64 =
+            sqlx::query_scalar("SELECT COALESCE(MAX(version), 0) FROM admin_policies")
+                .fetch_one(&mut *tx)
+                .await?;
+
+        if let Some(expected) = expected_version
+            && current_ver as u64 != expected
+        {
+            return Err(StoreError::PolicyVersionConflict {
+                expected_version: expected,
+                current_version: current_ver as u64,
+            });
+        }
+
+        let target_json: Option<String> =
+            sqlx::query_scalar("SELECT policy_json FROM admin_policies WHERE version = ?1")
+                .bind(target_version.0 as i64)
+                .fetch_optional(&mut *tx)
+                .await?;
+        let target_json = target_json
+            .ok_or_else(|| StoreError::NotFound(format!("admin_policy v{}", target_version.0)))?;
+
+        let mut restored: AdminPolicy = serde_json::from_str(&target_json)?;
+        let next_ver = current_ver + 1;
+        restored.version = PolicyVersion(next_ver as u64);
+        validate_admin_policy(&restored)?;
+        let policy_json = serde_json::to_string(&restored)?;
+
+        sqlx::query(
+            "INSERT INTO admin_policies (version, policy_json, created_by) VALUES (?, ?, ?)",
+        )
+        .bind(next_ver)
+        .bind(&policy_json)
+        .bind(created_by)
+        .execute(&mut *tx)
+        .await?;
+
+        let outbox = insert_outbox(
+            &mut tx,
+            None,
+            None,
+            SseEvent::PolicyUpdated {
+                version: restored.version,
+            },
+        )
+        .await?;
+
+        tx.commit().await?;
+        Ok((restored, outbox))
     }
 
     async fn register_node(
@@ -1085,8 +1194,8 @@ impl SwarmStore for SqliteStore {
 
         let outbox_head_seq: i64 =
             sqlx::query_scalar("SELECT COALESCE(MAX(seq), 0) FROM outbox_events")
-            .fetch_one(&mut *tx)
-            .await?;
+                .fetch_one(&mut *tx)
+                .await?;
 
         let rows = sqlx::query(
             "SELECT aggregate_json
@@ -1094,9 +1203,9 @@ impl SwarmStore for SqliteStore {
          WHERE target_node_id = ?1
            AND status IN ('active', 'suspended')",
         )
-            .bind(&node_id.0)
-            .fetch_all(&mut *tx)
-            .await?;
+        .bind(&node_id.0)
+        .fetch_all(&mut *tx)
+        .await?;
 
         let mut events = Vec::new();
         for row in rows {
@@ -1142,19 +1251,16 @@ impl SwarmStore for SqliteStore {
         })
     }
 
-    async fn prune_outbox(
-        &self,
-        keep_latest_rows: i64,
-    ) -> Result<u64, StoreError> {
+    async fn prune_outbox(&self, keep_latest_rows: i64) -> Result<u64, StoreError> {
         let keep = keep_latest_rows.max(100);
         let res = sqlx::query(
             "DELETE FROM outbox_events
          WHERE seq < (SELECT COALESCE(MAX(seq), 0) - ?1 FROM outbox_events)
            AND created_at < strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-24 hours')",
         )
-            .bind(keep)
-            .execute(&self.pool)
-            .await?;
+        .bind(keep)
+        .execute(&self.pool)
+        .await?;
         Ok(res.rows_affected())
     }
 }

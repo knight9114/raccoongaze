@@ -1,0 +1,26 @@
+<div class="row">
+  <label>
+    Orchestrator (Planner) Model
+    <select name="planner_model">
+      <option value="">Policy default</option>
+      {% for m in node_opts.planner_models %}
+      <option value="{{ m }}">{{ m }}</option>
+      {% endfor %}
+    </select>
+  </label>
+  <div>
+    <div class="field-label">Worker Model(s)</div>
+    <div class="checks">
+      {% if node_opts.worker_models.is_empty() %}
+      <span class="muted">No enabled worker models on this node; policy default applies.</span>
+      {% else %}
+      {% for m in node_opts.worker_models %}
+      <label class="inline-check">
+        <input type="checkbox" name="worker_models" value="{{ m }}" />
+        <code>{{ m }}</code>
+      </label>
+      {% endfor %}
+      {% endif %}
+    </div>
+  </div>
+</div>
