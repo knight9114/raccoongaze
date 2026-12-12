@@ -558,7 +558,10 @@ pub fn resolve_worker_config(
         task.mcp_servers.as_ref(),
     )?;
 
-    let requested_timeout = task.timeout_secs.or(problem.task_timeout_secs);
+    let requested_timeout = match (task.timeout_secs, problem.task_timeout_secs) {
+        (Some(task_t), Some(problem_t)) => Some(task_t.min(problem_t)),
+        (a, b) => a.or(b),
+    };
     let timeout_secs = resolve_scalar(
         "problems.task_timeout_secs",
         policy.version,

@@ -443,6 +443,16 @@ impl SwarmStore for SqliteStore {
         })?;
         let frozen_config: EffectivePlannerConfig = serde_json::from_str(&frozen_config_json)?;
 
+        let max_tasks_per_turn = (frozen_config.max_parallel_workers().saturating_mul(2)).max(8);
+        if let PlannerDecision::Continue { ref new_tasks } = output.decision
+            && (new_tasks.len() as u64) > max_tasks_per_turn
+        {
+            return Err(StoreError::InvalidPlannerOutput(format!(
+                "planner proposed {} tasks in one turn, exceeding limit of {max_tasks_per_turn}",
+                new_tasks.len()
+            )));
+        }
+
         let output_json = serde_json::to_string(&output)?;
         sqlx::query(
             "UPDATE planner_turns
@@ -1027,11 +1037,14 @@ impl SwarmStore for SqliteStore {
             }
         }
 
+        // swarm-store/src/sqlite.rs (inside fail_planner_turn)
         sqlx::query(
             "UPDATE planner_turns
-             SET finished_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+             SET error_text = ?,
+                 finished_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
              WHERE problem_id = ? AND turn_number = ?",
         )
+        .bind(&error)
         .bind(&problem_id.0)
         .bind(turn_number as i64)
         .execute(&mut *tx)

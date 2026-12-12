@@ -64,6 +64,8 @@ pub fn bootstrap_admin_policy(default_base_url: impl Into<String>) -> AdminPolic
                     ToolCategory::FileWrite,
                     ToolCategory::FileDelete,
                     ToolCategory::Network,
+                    ToolCategory::McpTool,
+                    ToolCategory::Subagent,
                 ]),
                 required: BTreeSet::from([
                     ToolCategory::ShellExec,

@@ -3,6 +3,7 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use serde_json::json;
 
+use swarm_core::state::TransitionError;
 use swarm_store::StoreError;
 
 #[derive(Debug)]
@@ -36,6 +37,18 @@ impl IntoResponse for ApiError {
                 StoreError::TurnMismatch { .. } => {
                     (StatusCode::CONFLICT, "turn_mismatch", err.to_string())
                 }
+                StoreError::InvalidPlannerOutput(msg) => (
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "invalid_planner_output",
+                    msg.clone(),
+                ),
+                StoreError::Transition(
+                    TransitionError::UnknownTaskId(_) | TransitionError::DuplicateTaskId(_),
+                ) => (
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "invalid_planner_output",
+                    err.to_string(),
+                ),
                 StoreError::Transition(_) => {
                     (StatusCode::CONFLICT, "invalid_transition", err.to_string())
                 }

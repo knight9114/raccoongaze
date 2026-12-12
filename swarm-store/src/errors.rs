@@ -46,4 +46,7 @@ pub enum StoreError {
 
     #[error("invalid database path: {}", .0.display())]
     InvalidDbPath(PathBuf),
+
+    #[error("invalid planner output: {0}")]
+    InvalidPlannerOutput(String),
 }

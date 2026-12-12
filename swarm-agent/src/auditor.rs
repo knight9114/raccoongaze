@@ -20,7 +20,7 @@ use swarm_store::{AuditPhase, NewAuditEvent};
 use crate::client::ControlPlaneClient;
 use crate::errors::AgentError;
 use crate::prompts::{
-    audit_decision_schema, auditor_system_prompt, parse_structured_output, pre_task_audit_prompt,
+    audit_decision_schema, auditor_system_prompt, parse_strict_json_output, pre_task_audit_prompt,
     runtime_tool_audit_prompt,
 };
 
@@ -401,7 +401,7 @@ async fn run_direct_http_audit(
             structured,
             is_error: false,
         };
-        let decision: AuditDecision = parse_structured_output(&harness_result)?;
+        let decision: AuditDecision = parse_strict_json_output(&harness_result)?;
 
         return Ok(AuditOutcome {
             decision,
@@ -441,6 +441,16 @@ fn build_auditor_http_client(
     if let Some(cfg) = tls_cfg {
         builder = builder.tls_backend_preconfigured(cfg);
     }
+
+    if let Ok(parsed) = url::Url::parse(&upstream.base_url)
+        && (matches!(parsed.host(), Some(url::Host::Ipv4(ip)) if ip.is_loopback())
+            || matches!(
+                url::Url::parse(&upstream.base_url).ok().and_then(|u| u.host().map(|h| h.to_string())),
+                Some(ref h) if h.eq_ignore_ascii_case("localhost"),
+            ))
+        {
+            builder = builder.no_proxy();
+        }
 
     Ok(builder.build()?)
 }
