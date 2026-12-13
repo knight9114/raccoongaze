@@ -565,12 +565,12 @@ async fn handle_request(req: Request<Incoming>, state: Arc<ProxyState>) -> Respo
                 }
             };
 
-            if let Err(rejection) = check_mcp_rpc_allowed_tools(server_id, &collected, allowed_set)
-            {
-                return rejection;
-            }
+            let check = match check_mcp_rpc_allowed_tools(server_id, &collected, allowed_set) {
+                Ok(canonical) => canonical,
+                Err(rejection) => return rejection,
+            };
 
-            reqwest::Body::from(collected)
+            reqwest::Body::from(check)
         } else {
             let req_stream = incoming_body
                 .into_data_stream()
@@ -877,9 +877,10 @@ fn resolve_mcp_token(
             .cloned()
             .map(Some)
             .ok_or_else(|| SandboxError::MissingHostMcpToken(server_id.0.clone())),
-        ApiKeySource::AdminSecretRef { key_ref } => std::env::var(&key_ref.0)
-            .map(|v| Some(SecretString::new(v)))
-            .map_err(|_| SandboxError::MissingAdminSecret(key_ref.0.clone())),
+        ApiKeySource::AdminSecretRef { key_ref } => match std::env::var(&key_ref.0) {
+            Ok(v) if !v.trim().is_empty() => Ok(Some(SecretString::new(v))),
+            _ => Err(SandboxError::MissingAdminSecret(key_ref.0.clone())),
+        },
     }
 }
 

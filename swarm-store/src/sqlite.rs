@@ -881,16 +881,18 @@ impl SwarmStore for SqliteStore {
         })
     }
 
-    async fn list_nodes(&self) -> Result<Vec<NodeSummary>, StoreError> {
+    async fn list_nodes(&self, owner_email: Option<&str>) -> Result<Vec<NodeSummary>, StoreError> {
         let rows = sqlx::query(
             r#"
             SELECT n.node_id, n.username, n.hostname, n.current_profile_hash,
                    hp.profile_json, n.last_seen_at
             FROM nodes n
             JOIN host_profiles hp ON hp.profile_hash = n.current_profile_hash
+            WHERE (?1 IS NULL OR LOWER(n.owner_email) = LOWER(?1))
             ORDER BY n.last_seen_at DESC, n.node_id ASC
             "#,
         )
+        .bind(owner_email)
         .fetch_all(&self.pool)
         .await?;
 
@@ -910,18 +912,25 @@ impl SwarmStore for SqliteStore {
         Ok(out)
     }
 
-    async fn list_problems(&self, limit: i64) -> Result<Vec<ProblemSummary>, StoreError> {
+    async fn list_problems(
+        &self,
+        limit: i64,
+        owner_email: Option<&str>,
+    ) -> Result<Vec<ProblemSummary>, StoreError> {
         let clamped = limit.clamp(1, 500);
         let rows = sqlx::query(
             r#"
-            SELECT id, target_node_id, created_by, status, planner_status,
-                   revision, created_at, updated_at
-            FROM problems
-            ORDER BY updated_at DESC, id DESC
+            SELECT p.id, p.target_node_id, p.created_by, p.status, p.planner_status,
+                   p.revision, p.created_at, p.updated_at
+            FROM problems p
+            JOIN nodes n ON n.node_id = p.target_node_id
+            WHERE (?2 IS NULL OR LOWER(n.owner_email) = LOWER(?2))
+            ORDER BY p.updated_at DESC, p.id DESC
             LIMIT ?1
             "#,
         )
         .bind(clamped)
+        .bind(owner_email)
         .fetch_all(&self.pool)
         .await?;
 

@@ -113,6 +113,8 @@ async fn smoke_test_linux(bwrap_bin: &Path, pasta_bin: &Path) -> Result<(), Sand
             "/dev",
             "--tmpfs",
             "/tmp",
+            "--remount-ro",
+            "/",
             "--",
             "true",
         ]);

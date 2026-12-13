@@ -18,8 +18,7 @@ use crate::auditor::{AuditorClientCache, RuntimeAuditParams, audit_runtime_tool_
 use crate::client::ControlPlaneClient;
 use crate::errors::AgentError;
 use crate::exec::{
-    ExecOutcome, SandboxRunParams, ToolAuditHook, ToolHookAction, read_only_guard_hook,
-    run_sandboxed_harness,
+    ExecOutcome, SandboxRunParams, ToolAuditHook, ToolHookAction, run_sandboxed_harness, wrap_with_read_only_guard,
 };
 use crate::prompts::{worker_system_prompt, worker_task_prompt};
 
@@ -204,10 +203,16 @@ pub async fn run_worker_task(
             },
         ) as ToolAuditHook
     });
-    let tool_audit_hook: Option<ToolAuditHook> = tool_audit_hook.or_else(|| {
-        (cfg.fs_access_mode() == FsAccessMode::ReadOnly && cfg.harness().kind == HarnessKind::Codex)
-            .then(|| read_only_guard_hook(!cfg.sandbox().mcp_servers.is_empty()))
-    });
+    let tool_audit_hook: Option<ToolAuditHook> = if cfg.fs_access_mode() == FsAccessMode::ReadOnly
+        && cfg.harness().kind == HarnessKind::Codex
+    {
+        Some(wrap_with_read_only_guard(
+            !cfg.sandbox().mcp_servers.is_empty(),
+            tool_audit_hook,
+        ))
+    } else {
+        tool_audit_hook
+    };
 
     let exec_result = run_sandboxed_harness(
         SandboxRunParams {

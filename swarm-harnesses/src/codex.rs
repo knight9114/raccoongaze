@@ -27,11 +27,12 @@ fail_closed() {
   exit 0
 }
 if command -v curl >/dev/null 2>&1; then
-  RESP=$(curl -sS --fail-with-body --max-time 300 \
+  RESP=$(curl -sS -f --max-time 300 \
     -H "Authorization: Bearer ${SWARM_AUDIT_TOKEN}" \
     -H "Content-Type: application/json" \
     --data-binary @- \
     "${SWARM_AUDIT_URL}/hook/codex") || fail_closed "swarm audit hook curl failed (fail-closed)"
+  [ -n "$RESP" ] || fail_closed "swarm audit hook returned empty response (fail-closed)"
   printf '%s\n' "$RESP"
 elif command -v python3 >/dev/null 2>&1; then
   python3 -c '

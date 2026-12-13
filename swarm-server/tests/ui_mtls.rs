@@ -183,7 +183,7 @@ async fn seed_store_and_node(store: &SqliteStore, ca_path: PathBuf, key_path: Pa
     store
         .register_node(
             &NodeId("analyst@localhost".into()),
-            "analyst@corporate.org",
+            "analyst@corp.example.com",
             &profile,
         )
         .await

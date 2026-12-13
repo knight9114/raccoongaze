@@ -206,11 +206,15 @@ pub trait SwarmStore: Send + Sync {
         include_problem_updates: bool,
     ) -> impl Future<Output = Result<Vec<OutboxEnvelope>, StoreError>> + Send;
 
-    fn list_nodes(&self) -> impl Future<Output = Result<Vec<NodeSummary>, StoreError>> + Send;
+    fn list_nodes(
+        &self,
+        owner_email: Option<&str>,
+    ) -> impl Future<Output = Result<Vec<NodeSummary>, StoreError>> + Send;
 
     fn list_problems(
         &self,
         limit: i64,
+        owner_email: Option<&str>,
     ) -> impl Future<Output = Result<Vec<ProblemSummary>, StoreError>> + Send;
 
     fn get_problem_view(

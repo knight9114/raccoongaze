@@ -462,6 +462,10 @@ fn cmd_builder_emits_multi_port_pasta_uid_bwrap_mounts_and_clean_env() {
         args.windows(3)
             .any(|w| w == ["--ro-bind", "/opt/mcp/sqlite-mcp", "/opt/mcp/sqlite-mcp"])
     );
+    assert!(
+        args.windows(2)
+            .any(|w| w == ["--remount-ro", "/"])
+    );
 
     // Clean allowlisted env (no proxy leaks, ephemeral CA trust roots set)
     assert_eq!(

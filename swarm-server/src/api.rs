@@ -137,8 +137,16 @@ async fn get_latest_policy<S: SwarmStore>(
 
 async fn list_nodes<S: SwarmStore>(
     State(state): State<AppState<S>>,
+    Extension(client): Extension<AuthenticatedClient>,
 ) -> Result<Json<Vec<NodeSummary>>, ApiError> {
-    Ok(Json(state.store.list_nodes().await?))
+    let owner_filter = if ensure_admin_user(&state.store, &client).await.is_ok() {
+        None
+    } else {
+        Some(client.email.trim().to_ascii_lowercase())
+    };
+    Ok(Json(
+        state.store.list_nodes(owner_filter.as_deref()).await?,
+    ))
 }
 
 async fn register_node<S: SwarmStore>(
@@ -164,10 +172,21 @@ async fn register_node<S: SwarmStore>(
 
 async fn list_problems<S: SwarmStore>(
     State(state): State<AppState<S>>,
+    Extension(client): Extension<AuthenticatedClient>,
     Query(query): Query<ListProblemsQuery>,
 ) -> Result<Json<Vec<ProblemSummary>>, ApiError> {
+    let owner_filter = if ensure_admin_user(&state.store, &client).await.is_ok() {
+        None
+    } else {
+        Some(client.email.trim().to_ascii_lowercase())
+    };
     let limit = query.limit.unwrap_or(50);
-    Ok(Json(state.store.list_problems(limit).await?))
+    Ok(Json(
+        state
+            .store
+            .list_problems(limit, owner_filter.as_deref())
+            .await?,
+    ))
 }
 
 async fn create_problem<S: SwarmStore>(

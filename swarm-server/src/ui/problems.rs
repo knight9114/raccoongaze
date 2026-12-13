@@ -18,7 +18,7 @@ use swarm_core::state::{PlannerStatus, ProblemEvent, ProblemStatus};
 use swarm_store::{NodeSummary, ProblemDetailView, ProblemSummary, SwarmStore};
 
 use crate::state::AppState;
-use crate::tls::{AuthenticatedClient, ensure_user_allowed};
+use crate::tls::{AuthenticatedClient, ensure_node_owner, ensure_user_allowed};
 use crate::ui::{Banner, UiError, is_admin_client, render_html};
 
 #[derive(Deserialize)]
@@ -155,8 +155,9 @@ pub async fn problems_page<S: SwarmStore>(
 ) -> Result<Html<String>, UiError> {
     let actor = ensure_user_allowed(&state.store, &client).await?;
     let is_admin = is_admin_client(&state.store, &client).await;
-    let nodes = state.store.list_nodes().await?;
-    let problems = state.store.list_problems(query.limit.unwrap_or(50)).await?;
+    let owner_filter = (!is_admin).then_some(actor.as_str());
+    let nodes = state.store.list_nodes(owner_filter).await?;
+    let problems = state.store.list_problems(query.limit.unwrap_or(50), owner_filter).await?;
     let policy = state.store.latest_policy().await?;
 
     let selected_node = nodes.first();
@@ -193,8 +194,13 @@ pub async fn problems_partial<S: SwarmStore>(
     Extension(client): Extension<AuthenticatedClient>,
     Query(query): Query<ProblemsQuery>,
 ) -> Result<Html<String>, UiError> {
-    let _ = ensure_user_allowed(&state.store, &client).await?;
-    let problems = state.store.list_problems(query.limit.unwrap_or(50)).await?;
+    let actor = ensure_user_allowed(&state.store, &client).await?;
+    let is_admin = is_admin_client(&state.store, &client).await;
+    let owner_filter = (!is_admin).then_some(actor.as_str());
+    let problems = state
+        .store
+        .list_problems(query.limit.unwrap_or(50), owner_filter)
+        .await?;
     render_html(ProblemsTableTemplate { problems })
 }
 
@@ -203,9 +209,11 @@ pub async fn node_options_partial<S: SwarmStore>(
     Extension(client): Extension<AuthenticatedClient>,
     Query(query): Query<NodeOptionsQuery>,
 ) -> Result<Html<String>, UiError> {
-    let _ = ensure_user_allowed(&state.store, &client).await?;
+    let actor = ensure_user_allowed(&state.store, &client).await?;
+    let is_admin = is_admin_client(&state.store, &client).await;
+    let owner_filter = (!is_admin).then_some(actor.as_str());
     let policy = state.store.latest_policy().await?;
-    let nodes = state.store.list_nodes().await?;
+    let nodes = state.store.list_nodes(owner_filter).await?;
     let selected = query
         .target_node_id
         .as_deref()
@@ -314,6 +322,7 @@ pub async fn create_problem_ui<S: SwarmStore>(
     };
 
     let target_node = NodeId(target_node_id.trim().to_string());
+    ensure_node_owner(&state.store, &client, &target_node).await?;
     match state.store.create_problem(&target_node, &actor, spec).await {
         Ok((agg, outbox)) => {
             state.hub.publish_all(outbox);
@@ -336,6 +345,8 @@ pub async fn problem_detail_page<S: SwarmStore>(
     Path(problem_id): Path<ProblemId>,
 ) -> Result<Html<String>, UiError> {
     let actor = ensure_user_allowed(&state.store, &client).await?;
+    let target_node_id = state.store.problem_target_node(&problem_id).await?;
+    ensure_node_owner(&state.store, &client, &target_node_id).await?;
     let is_admin = is_admin_client(&state.store, &client).await;
     let view = state.store.get_problem_view(&problem_id).await?;
     let title = format!("Problem {}", problem_id.0);
@@ -353,6 +364,8 @@ pub async fn problem_detail_partial<S: SwarmStore>(
     Path(problem_id): Path<ProblemId>,
 ) -> Result<Html<String>, UiError> {
     let _ = ensure_user_allowed(&state.store, &client).await?;
+    let target_node_id = state.store.problem_target_node(&problem_id).await?;
+    ensure_node_owner(&state.store, &client, &target_node_id).await?;
     let view = state.store.get_problem_view(&problem_id).await?;
     render_html(ProblemLiveTemplate {
         live: build_problem_live_data(&view, None),
@@ -366,6 +379,8 @@ pub async fn submit_message_ui<S: SwarmStore>(
     Form(form): Form<MessageForm>,
 ) -> Result<Html<String>, UiError> {
     let _ = ensure_user_allowed(&state.store, &client).await?;
+    let target_node_id = state.store.problem_target_node(&problem_id).await?;
+    ensure_node_owner(&state.store, &client, &target_node_id).await?;
     let banner = if form.body.trim().is_empty() {
         Some(Banner::error("Message body must not be empty."))
     } else {
@@ -394,6 +409,8 @@ pub async fn cancel_problem_ui<S: SwarmStore>(
     Path(problem_id): Path<ProblemId>,
 ) -> Result<Html<String>, UiError> {
     let _ = ensure_user_allowed(&state.store, &client).await?;
+    let target_node_id = state.store.problem_target_node(&problem_id).await?;
+    ensure_node_owner(&state.store, &client, &target_node_id).await?;
     let banner = match state
         .store
         .apply_problem_event(&problem_id, None, ProblemEvent::UserCancelledProblem)
@@ -418,6 +435,8 @@ pub async fn cancel_task_ui<S: SwarmStore>(
     Path((problem_id, task_id)): Path<(ProblemId, TaskId)>,
 ) -> Result<Html<String>, UiError> {
     let _ = ensure_user_allowed(&state.store, &client).await?;
+    let target_node_id = state.store.problem_target_node(&problem_id).await?;
+    ensure_node_owner(&state.store, &client, &target_node_id).await?;
     let banner = match state
         .store
         .apply_problem_event(

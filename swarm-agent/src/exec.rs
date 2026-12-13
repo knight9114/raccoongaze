@@ -223,26 +223,30 @@ pub async fn run_sandboxed_harness(
 
     // Drain stderr concurrently, keeping the last ~16 KiB so pipe buffers never deadlock.
     let stderr_task = AbortOnDrop::new(tokio::spawn(async move {
-        const MAX_BYTES: usize = 16_384;
-        let mut lines = BufReader::new(stderr).lines();
-        let mut ring: VecDeque<String> = VecDeque::new();
-        let mut total_bytes: usize = 0;
+        use tokio::io::AsyncReadExt;
 
-        while let Ok(Some(line)) = lines.next_line().await {
-            total_bytes += line.len() + 1;
-            ring.push_back(line);
-            while total_bytes > MAX_BYTES {
-                if let Some(dropped) = ring.pop_front() {
-                    total_bytes = total_bytes.saturating_sub(dropped.len() + 1);
-                } else {
-                    break;
+        const MAX_BYTES: usize = 16_384;
+        let mut reader = stderr;
+        let mut ring: VecDeque<u8> = VecDeque::with_capacity(MAX_BYTES);
+        let mut chunk = [0u8; 4096];
+
+        loop {
+            match reader.read(&mut chunk).await {
+                Ok(0) => break,
+                Ok(n) => {
+                    let overflow = (ring.len() + n).saturating_sub(MAX_BYTES);
+                    ring.drain(..overflow);
+                    ring.extend(&chunk[..n]);
                 }
+                Err(_) => break,
             }
         }
-        ring.into_iter().collect::<Vec<_>>().join("\n")
+        let bytes: Vec<u8> = ring.into_iter().collect();
+        String::from_utf8_lossy(&bytes).into_owned()
     }));
 
-    let mut stdout_lines = BufReader::new(stdout).lines();
+    let mut stdout_reader = BufReader::new(stdout);
+    let mut stdout_buf = Vec::new();
     let mut acc = OutputAccumulator::default();
     let deadline = tokio::time::sleep(Duration::from_secs(params.timeout_secs));
     tokio::pin!(deadline);
@@ -282,7 +286,7 @@ pub async fn run_sandboxed_harness(
                 }
                 kill_rx = None;
             }
-            line_res = stdout_lines.next_line() => {
+            line_res = next_lossy_line(&mut stdout_reader, &mut stdout_buf) => {
                 let line = match line_res {
                     Ok(Some(line)) => line,
                     Ok(None) => break Ok(None), // EOF
@@ -345,6 +349,37 @@ pub fn read_only_guard_hook(allow_mcp: bool) -> ToolAuditHook {
     })
 }
 
+/// Wraps an optional LLM runtime auditor with a deterministic ReadOnly pre-check.
+/// `ReadOnlySafe` tools pass immediately; `McpTool` delegates to `inner` when allowed;
+/// all mutating, shell, network, subagent, and unknown tools abort deterministically.
+pub fn wrap_with_read_only_guard(
+    allow_mcp: bool,
+    inner: Option<ToolAuditHook>,
+) -> ToolAuditHook {
+    Arc::new(move |tc: NormalizedToolCall| {
+        let inner = inner.clone();
+        Box::pin(async move {
+            match tc.classification {
+                ToolClassification::ReadOnlySafe => ToolHookAction::Continue,
+                ToolClassification::Category(ToolCategory::McpTool) if allow_mcp => {
+                    match inner {
+                        Some(hook) => hook(tc).await,
+                        None => ToolHookAction::Continue,
+                    }
+                }
+                _ => ToolHookAction::Abort {
+                    reason: format!(
+                        "tool '{}' ({:?}) is blocked in ReadOnly mode",
+                        tc.raw_tool_name, tc.classification
+                    ),
+                    audit_trace: None,
+                    is_auditor_error: false,
+                },
+            }
+        })
+    })
+}
+
 async fn recv_kill(kill_rx: &mut Option<oneshot::Receiver<String>>) -> Option<String> {
     match kill_rx {
         Some(rx) => rx.await.ok(),
@@ -359,4 +394,22 @@ async fn recv_abort(
         Some(rx) => rx.recv().await,
         None => std::future::pending().await,
     }
+}
+
+async fn next_lossy_line<R: tokio::io::AsyncBufRead + Unpin>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+) -> std::io::Result<Option<String>> {
+    buf.clear();
+    let n = reader.read_until(b'\n', buf).await?;
+    if n == 0 {
+        return Ok(None);
+    }
+    if buf.last() == Some(&b'\n') {
+        buf.pop();
+        if buf.last() == Some(&b'\r') {
+            buf.pop();
+        }
+    }
+    Ok(Some(String::from_utf8_lossy(buf).into_owned()))
 }

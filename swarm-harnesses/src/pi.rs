@@ -23,8 +23,13 @@ const PI_AUDIT_EXT_PATH: &str = "/run/swarm/pi-audit-hook.ts";
 const PI_AUDIT_EXTENSION: &str = r#"export default function (pi: any) {
   const auditUrl = process.env.SWARM_AUDIT_URL;
   const token = process.env.SWARM_AUDIT_TOKEN;
-  if (!auditUrl || !token) return;
-
+  if (!auditUrl || !token) {
+    pi.on("tool_call", async () => ({
+      block: true,
+      reason: "Swarm audit hook environment variables missing (fail-closed)",
+    }));
+    return;
+  }
   pi.on("tool_call", async (event: any) => {
     try {
       const resp = await fetch(`${auditUrl}/hook/pi`, {
