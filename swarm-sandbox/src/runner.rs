@@ -49,7 +49,12 @@ impl RunningSandbox {
             && let Some(pid) = rustix::process::Pid::from_raw(pgid)
         {
             let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::TERM);
-            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            if tokio::time::timeout(std::time::Duration::from_millis(200), self.wait())
+                .await
+                .is_ok()
+            {
+                return;
+            }
             let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
         }
         let _ = self.child.start_kill();
@@ -237,7 +242,10 @@ where
         // SAFETY: rustix::process::{getrlimit, setrlimit} issue raw syscalls with zero heap allocations.
         unsafe {
             cmd.pre_exec(move || {
-                use rustix::process::{Resource, Rlimit, Signal, getppid, getrlimit, set_parent_process_death_signal, setrlimit};
+                use rustix::process::{
+                    Resource, Rlimit, Signal, getppid, getrlimit, set_parent_process_death_signal,
+                    setrlimit,
+                };
 
                 set_parent_process_death_signal(Some(Signal::KILL))
                     .map_err(|e| std::io::Error::from_raw_os_error(e.raw_os_error()))?;
@@ -508,8 +516,11 @@ fn validate_canonical_ro_dir(dir: &Path) -> Result<(), String> {
 
     const FORBIDDEN_HOME_SUBDIRS: &[&str] = &[".swarm", ".ssh", ".gnupg", ".aws", ".kube"];
 
-    if dir == Path::new("/") {
-        return Err("canonicalized runtime_ro_dir resolved to '/'".into());
+    if dir == Path::new("/") || dir == Path::new("/home") || dir.starts_with("/root") {
+        return Err(format!(
+            "canonicalized runtime_ro_dir '{}' is forbidden",
+            dir.display()
+        ));
     }
     if let Ok(rel) = dir.strip_prefix("/home") {
         let mut comps = rel.components();

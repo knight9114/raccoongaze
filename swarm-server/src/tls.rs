@@ -186,9 +186,16 @@ pub async fn ensure_user_allowed<S: SwarmStore>(
         None,
     )
     .map_err(|err| ApiError::Forbidden(err.to_string()))?;
+    let admins = resolve_set(
+        "access.admin_users",
+        policy.version,
+        &policy.access.admin_users,
+        None,
+    )
+    .map_err(|err| ApiError::Forbidden(err.to_string()))?;
 
     let normalized = client.email.trim().to_ascii_lowercase();
-    if !approved.contains(&normalized) {
+    if !approved.contains(&normalized) && !admins.contains(&normalized) {
         return Err(ApiError::Forbidden(format!(
             "user '{}' is not in approved users for policy v{}",
             normalized, policy.version.0

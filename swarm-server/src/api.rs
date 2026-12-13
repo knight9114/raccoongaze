@@ -1,5 +1,5 @@
 use axum::extract::{Path, Query, State};
-use axum::http::StatusCode;
+use axum::http::{StatusCode, Method};
 use axum::routing::{get, post, put};
 use axum::{Extension, Json, Router, middleware};
 use serde::{Deserialize, Serialize};
@@ -77,7 +77,8 @@ pub fn api_router<S: SwarmStore + Clone + 'static>(state: AppState<S>) -> Router
         .route_layer(middleware::from_fn_with_state(
             state,
             require_allowed_user_mw::<S>,
-        ));
+        ))
+        .route_layer(middleware::from_fn(api_csrf_guard_mw));
 
     Router::new()
         .route("/health", get(|| async { StatusCode::OK }))
@@ -524,4 +525,43 @@ async fn reconcile_node<S: SwarmStore>(
     let outbox = state.store.reconcile_node_on_startup(&node_id).await?;
     state.hub.publish_all(outbox);
     Ok(StatusCode::NO_CONTENT)
+}
+
+async fn api_csrf_guard_mw(
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Result<axum::response::Response, ApiError> {
+    if matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS) {
+        return Ok(next.run(req).await);
+    }
+
+    if let Some(sfs) = req
+        .headers()
+        .get("sec-fetch-site")
+        .and_then(|v| v.to_str().ok())
+        && !sfs.eq_ignore_ascii_case("same-origin")
+    {
+        return Err(ApiError::Forbidden(
+            "cross-site browser request to API rejected".into(),
+        ));
+    }
+
+    if let Some(origin) = req.headers().get("origin").and_then(|v| v.to_str().ok()) {
+        let host = req
+            .headers()
+            .get("host")
+            .and_then(|v| v.to_str().ok())
+            .or_else(|| req.uri().authority().map(|a| a.as_str()));
+        let same_origin = host.is_some_and(|h| {
+            origin.eq_ignore_ascii_case(&format!("https://{h}"))
+                || origin.eq_ignore_ascii_case(&format!("http://{h}"))
+        });
+        if !same_origin {
+            return Err(ApiError::Forbidden(
+                "cross-origin request to API rejected".into(),
+            ));
+        }
+    }
+
+    Ok(next.run(req).await)
 }

@@ -1283,12 +1283,15 @@ impl SwarmStore for SqliteStore {
 
         let rows = sqlx::query(
             "SELECT aggregate_json
-         FROM problems
-         WHERE target_node_id = ?1
-           AND (
-               status IN ('active', 'suspended')
-               OR aggregate_json LIKE '%\"state\":\"cancelling\"%'
-           )",
+             FROM problems
+             WHERE target_node_id = ?1
+               AND (
+                   status IN ('active', 'suspended')
+                   OR planner_status = 'running'
+                   OR aggregate_json LIKE '%\"state\":\"running\"%'
+                   OR aggregate_json LIKE '%\"state\":\"cancelling\"%'
+                   OR aggregate_json LIKE '%\"state\":\"dispatched\"%'
+               )",
         )
         .bind(&node_id.0)
         .fetch_all(&mut *tx)
@@ -1330,6 +1333,28 @@ impl SwarmStore for SqliteStore {
                 .filter(|(_, t)| matches!(t.state, TaskState::Running))
                 .map(|(id, _)| id.clone())
                 .collect();
+
+            if !matches!(
+                agg.status,
+                ProblemStatus::Active | ProblemStatus::Suspended { .. }
+            ) {
+                let orphaned_dispatched: Vec<TaskId> = agg
+                    .tasks
+                    .iter()
+                    .filter(|(_, t)| matches!(t.state, TaskState::Dispatched))
+                    .map(|(id, _)| id.clone())
+                    .collect();
+
+                for task_id in orphaned_dispatched {
+                    let effects = agg.apply(ProblemEvent::WorkerFailed {
+                        task_id,
+                        reason: TaskFailureReason::ExecutionFailed {
+                            error: "swarm-agent restarted while worker task was dispatched on a non-active problem".into(),
+                        },
+                    })?;
+                    combined_effects.extend(effects);
+                }
+            }
 
             let cancelling_tasks: Vec<TaskId> = agg
                 .tasks

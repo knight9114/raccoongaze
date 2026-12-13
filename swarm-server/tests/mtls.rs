@@ -177,7 +177,7 @@ async fn mtls_enforces_client_certificate_verification() {
 
     // Case 1: No client cert -> MUST fail TLS handshake
     let no_cert_client = reqwest::Client::builder()
-        .add_root_certificate(ca_cert.clone())
+        .tls_certs_only([ca_cert.clone()])
         .timeout(Duration::from_secs(3))
         .build()
         .unwrap();

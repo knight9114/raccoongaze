@@ -29,6 +29,8 @@ use swarm_sandbox::{
 
 use crate::errors::AgentError;
 
+const MAX_STDOUT_LINE_BYTES: usize = 16 * 1024 * 1024;
+
 pub struct SandboxRunParams<'a> {
     pub run_id: &'a str,
     pub username: &'a str,
@@ -401,9 +403,35 @@ async fn next_lossy_line<R: tokio::io::AsyncBufRead + Unpin>(
     buf: &mut Vec<u8>,
 ) -> std::io::Result<Option<String>> {
     buf.clear();
-    let n = reader.read_until(b'\n', buf).await?;
-    if n == 0 {
-        return Ok(None);
+    loop {
+        let available = reader.fill_buf().await?;
+        if available.is_empty() {
+            if buf.is_empty() {
+                return Ok(None);
+            }
+            break;
+        }
+        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+            let to_copy = pos + 1;
+            if buf.len() + to_copy > MAX_STDOUT_LINE_BYTES {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("sandbox stdout line exceeded {MAX_STDOUT_LINE_BYTES} bytes"),
+                ));
+            }
+            buf.extend_from_slice(&available[..to_copy]);
+            reader.consume(to_copy);
+            break;
+        }
+        let len = available.len();
+        if buf.len() + len > MAX_STDOUT_LINE_BYTES {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("sandbox stdout line exceeded {MAX_STDOUT_LINE_BYTES} bytes"),
+            ));
+        }
+        buf.extend_from_slice(available);
+        reader.consume(len);
     }
     if buf.last() == Some(&b'\n') {
         buf.pop();

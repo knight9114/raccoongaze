@@ -142,17 +142,24 @@ async fn csrf_guard_mw(
         return Err(StatusCode::FORBIDDEN);
     }
 
+    let host = req
+        .headers()
+        .get("host")
+        .and_then(|v| v.to_str().ok())
+        .or_else(|| req.uri().authority().map(|a| a.as_str()));
+
     let same_origin = if let Some(sfs) = req
         .headers()
         .get("sec-fetch-site")
         .and_then(|v| v.to_str().ok())
     {
-        sfs == "same-origin" || sfs == "none"
+        sfs.eq_ignore_ascii_case("same-origin")
     } else if let (Some(origin), Some(host)) = (
         req.headers().get("origin").and_then(|v| v.to_str().ok()),
-        req.headers().get("host").and_then(|v| v.to_str().ok()),
+        host,
     ) {
-        origin == format!("https://{host}") || origin == format!("http://{host}")
+        origin.eq_ignore_ascii_case(&format!("https://{host}"))
+            || origin.eq_ignore_ascii_case(&format!("http://{host}"))
     } else {
         false
     };

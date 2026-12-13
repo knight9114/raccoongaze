@@ -5,7 +5,7 @@ use std::{
     sync::{Arc, Once},
 };
 
-use p12_keystore::KeyStore;
+use p12_keystore::{KeyStore, Pkcs12ImportPolicy};
 use rcgen::{
     BasicConstraints, CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose, IsCa,
     KeyPair, KeyUsagePurpose, SanType,
@@ -129,9 +129,11 @@ pub fn build_upstream_client_tls(
         .unwrap_or("");
 
     let keystore =
-        KeyStore::from_pkcs12(&pfx_bytes, password).map_err(|e| SandboxError::PfxLoad {
-            path: identity.pfx_path.clone(),
-            reason: e.to_string(),
+        KeyStore::from_pkcs12(&pfx_bytes, password, Pkcs12ImportPolicy::Strict).map_err(|e| {
+            SandboxError::PfxLoad {
+                path: identity.pfx_path.clone(),
+                reason: e.to_string(),
+            }
         })?;
 
     let (_, key_chain) = keystore
@@ -142,11 +144,12 @@ pub fn build_upstream_client_tls(
         })?;
 
     let client_certs: Vec<CertificateDer<'static>> = key_chain
-        .chain()
+        .certs()
         .iter()
         .map(|c| CertificateDer::from(c.as_der().to_vec()))
         .collect();
-    let client_key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_chain.key().to_vec()));
+    let client_key =
+        PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_chain.key().as_der().to_vec()));
 
     let cfg = ClientConfig::builder()
         .with_root_certificates(root_store)

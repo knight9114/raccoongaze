@@ -47,25 +47,6 @@ pub fn build_api_app<S: SwarmStore + Clone + 'static>(state: AppState<S>) -> Rou
         .with_state(state)
 }
 
-pub async fn serve_with_shutdown<S: SwarmStore + Clone + 'static>(
-    addr: SocketAddr,
-    state: AppState<S>,
-    shutdown_tx: tokio::sync::watch::Sender<bool>,
-) -> std::io::Result<()> {
-    let app = build_app(state);
-    let listener = TcpListener::bind(addr).await?;
-    let bound_addr = listener.local_addr()?;
-    tracing::info!(addr = %bound_addr, tls = false, "swarm-server listening");
-
-    axum::serve(listener, app)
-        .with_graceful_shutdown(async move {
-            shutdown_signal().await;
-            tracing::info!("shutdown signal received; closing SSE streams");
-            let _ = shutdown_tx.send(true);
-        })
-        .await
-}
-
 pub async fn serve_tls_with_shutdown<S: SwarmStore + Clone + 'static>(
     addr: SocketAddr,
     state: AppState<S>,

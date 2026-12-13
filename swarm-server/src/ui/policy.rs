@@ -661,6 +661,9 @@ fn parse_upstream_form(form: &UpstreamForm) -> Result<AllowedUpstream, String> {
                 .trim()
                 .parse::<u16>()
                 .map_err(|_| "Exact port must be a number between 1 and 65535.".to_string())?;
+            if p == 0 {
+                return Err("Exact port must be nonzero".into())
+            }
             PortRule::Exact { port: p }
         }
         "range" => {

@@ -174,10 +174,6 @@ pub fn build_sandbox_command(spec: &SandboxLaunchSpec<'_>) -> BuiltSandboxComman
     for mount in &spec.sandbox.additional_mounts {
         push_bind(&mut args, bind_flag(mount.access), &mount.path, &mount.path);
     }
-
-    for mount in &spec.sandbox.additional_mounts {
-        push_bind(&mut args, bind_flag(mount.access), &mount.path, &mount.path);
-    }
     args.extend([OsString::from("--remount-ro"), OsString::from("/")]);
     args.push(OsString::from("--chdir"));
     args.push(spec.project_dir.as_os_str().to_os_string());

@@ -79,6 +79,12 @@ fn is_file_delete_payload(input: &Value) -> bool {
     if input.get("kind").and_then(Value::as_str) == Some("delete") {
         return true;
     }
+    if input
+        .as_str()
+        .is_some_and(|text| text.contains("*** Delete File:"))
+    {
+        return true;
+    }
     // Catch text-based `apply_patch` deletions (`*** Delete File: ...`)
     for key in ["patch", "input", "diff"] {
         if let Some(text) = input.get(key).and_then(Value::as_str)

@@ -128,26 +128,6 @@ impl NodeRuntime {
             tracing::warn!(error = %err, "startup node reconciliation failed");
         }
 
-        let _last_event_id: i64 = match self.client.get_pending_work(&self.node_id).await {
-            Ok(pending) => {
-                tracing::info!(
-                    node = %self.node_id.0,
-                    outbox_head_seq = pending.outbox_head_seq,
-                    pending_events = pending.events.len(),
-                    "bootstrapped pending node work from control plane"
-                );
-                for ev in pending.events {
-                    self.dispatch_event(ev).await;
-                }
-                pending.outbox_head_seq
-            }
-            Err(err) => {
-                tracing::warn!(error = %err, "pending-work bootstrap failed; falling back to seq 0");
-                0
-            }
-        };
-        let mut backoff = Duration::from_secs(1);
-
         let mut last_event_id: i64 = match self.client.get_pending_work(&self.node_id).await {
             Ok(pending) => {
                 // Re-sync policy after capturing outbox_head_seq so any PolicyUpdated
@@ -179,6 +159,7 @@ impl NodeRuntime {
                 0
             }
         };
+        let mut backoff = Duration::from_secs(1);
 
         'outer: loop {
             if *shutdown.borrow_and_update() {

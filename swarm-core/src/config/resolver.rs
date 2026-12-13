@@ -77,7 +77,7 @@ const RESERVED_ENV_KEYS: &[&str] = &[
 const RESERVED_ENV_PREFIXES: &[&str] = &["SWARM_", "LD_", "DYLD_"];
 
 /// Root/shared directories rejected only on exact match (project subdirs underneath are allowed).
-const FORBIDDEN_EXACT_DIRS: &[&str] = &["/", "/home", "/opt", "/srv", "/tmp", "/var"];
+const FORBIDDEN_EXACT_DIRS: &[&str] = &["/", "/home", "/opt", "/srv", "/tmp", "/var", "/var/tmp"];
 
 /// OS/kernel directories rejected both on exact match AND for any nested subdirectory.
 const FORBIDDEN_SYSTEM_SUBTREES: &[&str] = &[
@@ -1339,10 +1339,10 @@ fn validate_runtime_ro_dirs(
                 reason: "path must be normalized without '.' or '..' segments",
             });
         }
-        if dir == Path::new("/") {
+        if dir == Path::new("/") || dir == Path::new("/home") || dir.starts_with("/root") {
             return Err(ConfigError::InvalidRuntimeDir {
                 path: dir.clone(),
-                reason: "mounting filesystem root '/' as a runtime dir is forbidden",
+                reason: "mounting '/', '/home', or '/root' as a runtime dir is forbidden",
             });
         }
         if pfx_path.starts_with(dir) {

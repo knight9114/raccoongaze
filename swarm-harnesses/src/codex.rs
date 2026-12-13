@@ -44,7 +44,10 @@ req = urllib.request.Request(
     method="POST",
 )
 with urllib.request.urlopen(req, timeout=300) as r:
-    sys.stdout.buffer.write(r.read())
+    body = r.read()
+    if not body:
+        sys.exit(1)
+    sys.stdout.buffer.write(body)
 ' || fail_closed "swarm audit hook python3 failed (fail-closed)"
 else
   fail_closed "neither curl nor python3 available in sandbox (fail-closed)"
