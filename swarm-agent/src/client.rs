@@ -15,7 +15,9 @@ use swarm_core::config::primitives::HostProfileHash;
 use swarm_core::protocol::{NodeId, PlannerOutput, ProblemId, SseEvent, TaskId};
 use swarm_core::state::ProblemAggregate;
 use swarm_sandbox::tls::build_upstream_client_tls;
-use swarm_store::store::{AuditEventResult, ClaimedPlannerTurn, PendingNodeWork, PlannerTurnResult};
+use swarm_store::store::{
+    AuditEventResult, ClaimedPlannerTurn, PendingNodeWork, PlannerTurnResult,
+};
 use swarm_store::{NewAuditEvent, ProblemDetailView, WorkerClaimOutcome, WorkerCompletion};
 
 use crate::errors::AgentError;
@@ -216,7 +218,10 @@ impl ControlPlaneClient {
         node_id: &NodeId,
         last_event_id: i64,
     ) -> Result<SseStream, AgentError> {
-        let url = format!("{}/nodes/{}/events?include_problem_updates=false", self.base_url, node_id.0);
+        let url = format!(
+            "{}/nodes/{}/events?include_problem_updates=false",
+            self.base_url, node_id.0
+        );
         let mut req = self.sse_http.get(&url);
         if last_event_id > 0 {
             req = req.header("Last-Event-ID", last_event_id.to_string());
@@ -241,6 +246,21 @@ impl ControlPlaneClient {
         let url = format!("{}/nodes/{}/pending-work", self.base_url, node_id.0);
         let resp = self.http.get(&url).send().await?;
         parse_json_response(&url, resp).await
+    }
+
+    pub async fn reconcile_node(&self, node_id: &NodeId) -> Result<(), AgentError> {
+        let url = format!("{}/nodes/{}/reconcile", self.base_url, node_id.0);
+        let resp = self.http.post(&url).send().await?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            return Err(AgentError::ServerStatus {
+                endpoint: url,
+                status,
+                body,
+            });
+        }
+        Ok(())
     }
 }
 

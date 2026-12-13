@@ -24,7 +24,10 @@ use swarm_core::{
 };
 
 use crate::{
-    AuditEventRecord, NodeSummary, PolicyVersionSummary, ProblemDetailView, ProblemMessageRecord, ProblemSummary, TaskView, errors::StoreError, store::{
+    AuditEventRecord, NodeSummary, PolicyVersionSummary, ProblemDetailView, ProblemMessageRecord,
+    ProblemSummary, TaskView,
+    errors::StoreError,
+    store::{
         AuditEventResult, AuditPhase, ClaimedPlannerTurn, NewAuditEvent, OutboxEnvelope,
         PendingNodeWork, PlannerTurnResult, SwarmStore, WorkerClaimOutcome, WorkerCompletion,
     },
@@ -130,8 +133,8 @@ impl SwarmStore for SqliteStore {
                 .fetch_optional(&self.pool)
                 .await?;
 
-        let json = json
-            .ok_or_else(|| StoreError::NotFound(format!("admin_policy v{}", version.0)))?;
+        let json =
+            json.ok_or_else(|| StoreError::NotFound(format!("admin_policy v{}", version.0)))?;
         Ok(serde_json::from_str(&json)?)
     }
 
@@ -1199,9 +1202,8 @@ impl SwarmStore for SqliteStore {
 
         let rows = sqlx::query(
             "SELECT aggregate_json
-         FROM problems
-         WHERE target_node_id = ?1
-           AND status IN ('active', 'suspended')",
+             FROM problems
+             WHERE target_node_id = ?1 AND status IN ('active', 'suspended')",
         )
         .bind(&node_id.0)
         .fetch_all(&mut *tx)
@@ -1262,6 +1264,125 @@ impl SwarmStore for SqliteStore {
         .execute(&self.pool)
         .await?;
         Ok(res.rows_affected())
+    }
+
+    async fn reconcile_node_on_startup(
+        &self,
+        node_id: &NodeId,
+    ) -> Result<Vec<OutboxEnvelope>, StoreError> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+
+        let rows = sqlx::query(
+            "SELECT aggregate_json
+         FROM problems
+         WHERE target_node_id = ?1
+           AND (
+               status IN ('active', 'suspended')
+               OR aggregate_json LIKE '%\"state\":\"cancelling\"%'
+           )",
+        )
+        .bind(&node_id.0)
+        .fetch_all(&mut *tx)
+        .await?;
+
+        let mut all_outbox = Vec::new();
+
+        for row in rows {
+            let agg_json: String = row.try_get("aggregate_json")?;
+            let mut agg: ProblemAggregate = serde_json::from_str(&agg_json)?;
+            let loaded_rev = agg.revision;
+            let mut combined_effects = Vec::new();
+
+            // 1. Reconcile orphaned Running planner first so Failed status prevents new dispatches.
+            if let PlannerStatus::Running { turn, .. } = agg.planner {
+                let err_msg = "swarm-agent restarted while planner turn was running".to_string();
+                let effects = agg.apply(ProblemEvent::PlannerTurnFailed {
+                    error: err_msg.clone(),
+                })?;
+                combined_effects.extend(effects);
+
+                sqlx::query(
+                    "UPDATE planner_turns
+                 SET error_text = ?,
+                     finished_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                 WHERE problem_id = ? AND turn_number = ? AND finished_at IS NULL",
+                )
+                .bind(&err_msg)
+                .bind(&agg.id.0)
+                .bind(turn as i64)
+                .execute(&mut *tx)
+                .await?;
+            }
+
+            // 2. Fail orphaned Running workers and confirm orphaned Cancelling workers.
+            let running_tasks: Vec<TaskId> = agg
+                .tasks
+                .iter()
+                .filter(|(_, t)| matches!(t.state, TaskState::Running))
+                .map(|(id, _)| id.clone())
+                .collect();
+
+            let cancelling_tasks: Vec<TaskId> = agg
+                .tasks
+                .iter()
+                .filter(|(_, t)| matches!(t.state, TaskState::Cancelling))
+                .map(|(id, _)| id.clone())
+                .collect();
+
+            for task_id in running_tasks {
+                let err_msg = "swarm-agent restarted while worker task was running".to_string();
+                let effects = agg.apply(ProblemEvent::WorkerFailed {
+                    task_id: task_id.clone(),
+                    reason: TaskFailureReason::ExecutionFailed {
+                        error: err_msg.clone(),
+                    },
+                })?;
+                combined_effects.extend(effects);
+
+                sqlx::query(
+                    "UPDATE task_runs
+                 SET output_text = COALESCE(output_text, ?),
+                     finished_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                 WHERE task_id = ? AND problem_id = ? AND finished_at IS NULL",
+                )
+                .bind(&err_msg)
+                .bind(&task_id.0)
+                .bind(&agg.id.0)
+                .execute(&mut *tx)
+                .await?;
+            }
+
+            for task_id in cancelling_tasks {
+                let effects = agg.apply(ProblemEvent::WorkerCancelled {
+                    task_id: task_id.clone(),
+                })?;
+                combined_effects.extend(effects);
+
+                sqlx::query(
+                    "UPDATE task_runs
+                 SET finished_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                 WHERE task_id = ? AND problem_id = ? AND finished_at IS NULL",
+                )
+                .bind(&task_id.0)
+                .bind(&agg.id.0)
+                .execute(&mut *tx)
+                .await?;
+            }
+
+            if agg.revision != loaded_rev {
+                for eff in &mut combined_effects {
+                    if let Effect::WakePlanner { revision, .. } = eff {
+                        *revision = agg.revision;
+                    }
+                }
+                save_problem_aggregate(&mut tx, &agg, loaded_rev).await?;
+                let outbox = persist_effects_to_outbox(&mut tx, &agg, &combined_effects).await?;
+                all_outbox.extend(outbox);
+            }
+        }
+
+        tx.commit().await?;
+        Ok(all_outbox)
     }
 }
 

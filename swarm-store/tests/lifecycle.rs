@@ -21,7 +21,10 @@ use swarm_core::{
         resolver::ConfigError,
     },
     protocol::{AuditDecision, NodeId, PlannerDecision, PlannerOutput, SseEvent},
-    state::{PlannerInboxItem, ProblemStatus, TaskDenialReason, TaskFailureReason, TaskState},
+    state::{
+        PlannerInboxItem, PlannerStatus, ProblemFailureReason, ProblemStatus, TaskDenialReason,
+        TaskFailureReason, TaskState,
+    },
 };
 use swarm_store::{
     AuditPhase, NewAuditEvent, SqliteStore, StoreError, SwarmStore, WorkerClaimOutcome,
@@ -261,7 +264,10 @@ async fn full_swarm_lifecycle_policy_tightening_and_outbox_replay() {
         min: Some(1),
         max: Some(1),
     };
-    let (p2, _) = store.publish_policy(v2_policy, "admin", None).await.unwrap();
+    let (p2, _) = store
+        .publish_policy(v2_policy, "admin", None)
+        .await
+        .unwrap();
     assert_eq!(p2.version, PolicyVersion(2));
 
     // 8. Worker attempts to claim t2 -> immediately rejected under Policy v2 and wakes Planner
@@ -398,7 +404,10 @@ async fn full_swarm_lifecycle_policy_tightening_and_outbox_replay() {
     );
 
     // 13. Outbox SSE replay returns strictly increasing sequence IDs for this node
-    let replay = store.outbox_since_for_node(&node_id, 0, 100, true).await.unwrap();
+    let replay = store
+        .outbox_since_for_node(&node_id, 0, 100, true)
+        .await
+        .unwrap();
     assert!(replay.len() >= 8);
     assert!(replay.windows(2).all(|w| w[0].seq < w[1].seq));
     assert!(matches!(
@@ -407,4 +416,264 @@ async fn full_swarm_lifecycle_policy_tightening_and_outbox_replay() {
             version: PolicyVersion(1)
         }
     ));
+}
+
+#[tokio::test]
+async fn reconcile_node_on_startup_recovers_orphaned_running_and_post_finish_cancelling_work() {
+    let pool = open_in_memory_pool().await.unwrap();
+    let store = SqliteStore::new(pool.clone());
+
+    store
+        .publish_policy(test_policy_v1(), "admin", None)
+        .await
+        .unwrap();
+    let node_id = NodeId("analyst@workstation-01".into());
+    let host_hash = store
+        .register_node(&node_id, "analyst@corporate.org", &test_host_profile())
+        .await
+        .unwrap();
+
+    // -----------------------------------------------------------------------
+    // 1. Problem A: Orphaned Running planner turn
+    // -----------------------------------------------------------------------
+    let (agg_a, _) = store
+        .create_problem(&node_id, "analyst", test_problem_spec())
+        .await
+        .unwrap();
+    let prob_a = agg_a.id;
+    let turn_a = store.claim_planner_turn(&prob_a).await.unwrap();
+    assert_eq!(turn_a.turn_number, 1);
+
+    // -----------------------------------------------------------------------
+    // 2. Problem B: Orphaned Running worker task
+    // -----------------------------------------------------------------------
+    let (agg_b, _) = store
+        .create_problem(&node_id, "analyst", test_problem_spec())
+        .await
+        .unwrap();
+    let prob_b = agg_b.id;
+    store.claim_planner_turn(&prob_b).await.unwrap();
+    let b_turn_res = store
+        .complete_planner_turn(
+            &prob_b,
+            1,
+            PlannerOutput {
+                status_messages: vec![],
+                cancel_tasks: vec![],
+                decision: PlannerDecision::Continue {
+                    new_tasks: vec![TaskSpec {
+                        role: "engineer".into(),
+                        instructions: "Run long build".into(),
+                        model: ModelId("claude-opus".into()),
+                        requested_fs_access_mode: FsAccessMode::ReadWrite,
+                        timeout_secs: None,
+                        mcp_servers: None,
+                    }],
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let task_b_running = b_turn_res.created_task_ids[0].clone();
+
+    store
+        .record_audit_event(NewAuditEvent {
+            problem_id: prob_b.clone(),
+            task_id: task_b_running.clone(),
+            phase: AuditPhase::PreTask,
+            tool_category: None,
+            policy_version: PolicyVersion(1),
+            host_profile_hash: host_hash.clone(),
+            decision: AuditDecision::Approved,
+            trace: None,
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        store
+            .claim_worker_task(&prob_b, &task_b_running)
+            .await
+            .unwrap(),
+        WorkerClaimOutcome::Claimed { .. }
+    ));
+
+    // -----------------------------------------------------------------------
+    // 3. Problem C: Finished problem with an orphaned Cancelling worker task
+    // -----------------------------------------------------------------------
+    let (agg_c, _) = store
+        .create_problem(&node_id, "analyst", test_problem_spec())
+        .await
+        .unwrap();
+    let prob_c = agg_c.id;
+    store.claim_planner_turn(&prob_c).await.unwrap();
+    let c_turn1 = store
+        .complete_planner_turn(
+            &prob_c,
+            1,
+            PlannerOutput {
+                status_messages: vec![],
+                cancel_tasks: vec![],
+                decision: PlannerDecision::Continue {
+                    new_tasks: vec![
+                        TaskSpec {
+                            role: "fast-worker".into(),
+                            instructions: "Quick check".into(),
+                            model: ModelId("claude-opus".into()),
+                            requested_fs_access_mode: FsAccessMode::ReadOnly,
+                            timeout_secs: None,
+                            mcp_servers: None,
+                        },
+                        TaskSpec {
+                            role: "slow-worker".into(),
+                            instructions: "Long scan".into(),
+                            model: ModelId("claude-opus".into()),
+                            requested_fs_access_mode: FsAccessMode::ReadOnly,
+                            timeout_secs: None,
+                            mcp_servers: None,
+                        },
+                    ],
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let task_c_done = c_turn1.created_task_ids[0].clone();
+    let task_c_cancelling = c_turn1.created_task_ids[1].clone();
+
+    for tid in [&task_c_done, &task_c_cancelling] {
+        store
+            .record_audit_event(NewAuditEvent {
+                problem_id: prob_c.clone(),
+                task_id: tid.clone(),
+                phase: AuditPhase::PreTask,
+                tool_category: None,
+                policy_version: PolicyVersion(1),
+                host_profile_hash: host_hash.clone(),
+                decision: AuditDecision::Approved,
+                trace: None,
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            store.claim_worker_task(&prob_c, tid).await.unwrap(),
+            WorkerClaimOutcome::Claimed { .. }
+        ));
+    }
+
+    // Complete first worker -> wakes turn 2 -> planner Finishes while second worker is still Running,
+    // leaving prob_c in Finished with task_c_cancelling stuck in TaskState::Cancelling.
+    store
+        .complete_worker_task(
+            &prob_c,
+            &task_c_done,
+            WorkerCompletion::Completed {
+                output_text: "found answer".into(),
+            },
+        )
+        .await
+        .unwrap();
+    store.claim_planner_turn(&prob_c).await.unwrap();
+    let c_finish = store
+        .complete_planner_turn(
+            &prob_c,
+            2,
+            PlannerOutput {
+                status_messages: vec![],
+                cancel_tasks: vec![],
+                decision: PlannerDecision::Finish {
+                    summary: "Finished early.".into(),
+                },
+            },
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        c_finish.aggregate.status,
+        ProblemStatus::Finished { .. }
+    ));
+    assert_eq!(
+        c_finish.aggregate.tasks[&task_c_cancelling].state,
+        TaskState::Cancelling
+    );
+
+    // -----------------------------------------------------------------------
+    // Simulate swarm-agent restart -> run startup reconciliation
+    // -----------------------------------------------------------------------
+    let outbox = store.reconcile_node_on_startup(&node_id).await.unwrap();
+
+    // Assert Problem A: Running planner failed cleanly, inbox preserved, planner_turns closed
+    let view_a = store.get_problem_view(&prob_a).await.unwrap();
+    assert!(matches!(
+        view_a.aggregate.status,
+        ProblemStatus::Failed {
+            reason: ProblemFailureReason::PlannerExecutionFailed { ref error }
+        } if error.contains("restarted")
+    ));
+    assert_eq!(view_a.aggregate.planner, PlannerStatus::Idle);
+    assert_eq!(
+        view_a.aggregate.inbox,
+        vec![PlannerInboxItem::ProblemSubmitted]
+    );
+    let turn_a_finished: Option<String> = sqlx::query_scalar(
+        "SELECT finished_at FROM planner_turns WHERE problem_id = ?1 AND turn_number = 1",
+    )
+    .bind(&prob_a.0)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(turn_a_finished.is_some());
+
+    // Assert Problem B: Running worker failed, task_runs closed, planner woken with TaskOutcome
+    let view_b = store.get_problem_view(&prob_b).await.unwrap();
+    assert_eq!(view_b.aggregate.status, ProblemStatus::Active);
+    assert_eq!(view_b.aggregate.planner, PlannerStatus::WakePending);
+    assert!(matches!(
+        view_b.aggregate.tasks[&task_b_running].state,
+        TaskState::Failed {
+            reason: TaskFailureReason::ExecutionFailed { ref error }
+        } if error.contains("restarted")
+    ));
+    assert!(outbox.iter().any(|env| matches!(
+        &env.event,
+        SseEvent::WakePlanner { problem_id, revision, .. }
+            if problem_id == &prob_b && *revision == view_b.aggregate.revision
+    )));
+    let task_b_finished: Option<String> =
+        sqlx::query_scalar("SELECT finished_at FROM task_runs WHERE task_id = ?1")
+            .bind(&task_b_running.0)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(task_b_finished.is_some());
+
+    // Assert Problem C: Post-finish Cancelling task settled to Cancelled, task_runs closed
+    let view_c = store.get_problem_view(&prob_c).await.unwrap();
+    assert!(matches!(
+        view_c.aggregate.status,
+        ProblemStatus::Finished { .. }
+    ));
+    assert_eq!(view_c.aggregate.planner, PlannerStatus::Idle);
+    assert_eq!(
+        view_c.aggregate.tasks[&task_c_cancelling].state,
+        TaskState::Cancelled
+    );
+    let task_c_finished: Option<String> =
+        sqlx::query_scalar("SELECT finished_at FROM task_runs WHERE task_id = ?1")
+            .bind(&task_c_cancelling.0)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(task_c_finished.is_some());
+
+    // Pending work bootstrap now only asks the node to wake Problem B's planner
+    let pending = store.pending_work_for_node(&node_id).await.unwrap();
+    assert_eq!(pending.events.len(), 1);
+    assert!(matches!(
+        &pending.events[0],
+        SseEvent::WakePlanner { problem_id, .. } if problem_id == &prob_b
+    ));
+
+    // Reconciliation is idempotent on a second call
+    let second_pass = store.reconcile_node_on_startup(&node_id).await.unwrap();
+    assert!(second_pass.is_empty());
 }

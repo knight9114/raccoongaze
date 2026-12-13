@@ -1215,14 +1215,18 @@ fn resolve_mcp_servers(
                 } else {
                     None
                 };
+                let resolved_auth = auth_scheme
+                    .clone()
+                    .or(policy_auth)
+                    .unwrap_or(McpAuthScheme::Bearer);
+                if let McpAuthScheme::RawHeader { ref name } = resolved_auth {
+                    validate_header_name(name, policy.version)?;
+                }
                 ResolvedMcpTransport::Http {
                     url: validated_url,
                     require_mtls: policy.mcp.require_upstream_mtls,
                     identity,
-                    auth_scheme: auth_scheme
-                        .clone()
-                        .or(policy_auth)
-                        .unwrap_or(McpAuthScheme::Bearer),
+                    auth_scheme: resolved_auth,
                     api_key_source,
                 }
             }

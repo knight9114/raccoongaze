@@ -75,18 +75,7 @@ pub fn bootstrap_admin_policy(default_base_url: impl Into<String>) -> AdminPolic
         version: PolicyVersion(1),
         models: ModelsPolicy {
             default_base_url,
-            allowed_upstreams: BTreeSet::from([
-                AllowedUpstream {
-                    scheme: AllowedScheme::HttpOrHttps,
-                    host: "127.0.0.1".into(),
-                    port: PortRule::Any,
-                },
-                AllowedUpstream {
-                    scheme: AllowedScheme::HttpOrHttps,
-                    host: "localhost".into(),
-                    port: PortRule::Any,
-                },
-            ]),
+            allowed_upstreams,
             require_upstream_mtls: true,
             models: BTreeMap::new(),
             unlisted_allowed: false,

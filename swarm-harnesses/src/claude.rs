@@ -14,6 +14,7 @@ use crate::types::{
 };
 
 const CLAUDE_AUDIT_TOKEN_ENV: &str = "SWARM_AUDIT_TOKEN";
+const CLAUDE_MCP_CONFIG_PATH: &str = "/run/swarm/mcp.json";
 
 pub struct ClaudeAdapter;
 
@@ -80,7 +81,7 @@ impl HarnessAdapter for ClaudeAdapter {
             req.model.0.clone(),
             "--strict-mcp-config".into(),
             "--mcp-config".into(),
-            mcp_abs.into_string().expect("bad days"),
+            CLAUDE_MCP_CONFIG_PATH.into(),
             "--no-session-persistence".into(),
         ];
 

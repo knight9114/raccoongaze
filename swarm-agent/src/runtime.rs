@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use serde_json::json;
@@ -25,6 +25,7 @@ const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_CONCURRENT_AUDITS: usize = 8;
 
 struct PlannerSlot {
+    generation: u64,
     kill_tx: Option<oneshot::Sender<String>>,
     rewake_pending: bool,
 }
@@ -71,6 +72,7 @@ pub struct NodeRuntime {
     profile_hash: HostProfileHash,
     secrets: Arc<HostSecrets>,
     policy: Arc<RwLock<AdminPolicy>>,
+    planner_generation: Arc<AtomicU64>,
     auditor_clients: Arc<AuditorClientCache>,
     audit_semaphore: Arc<Semaphore>,
     active_planners: Arc<Mutex<HashMap<ProblemId, PlannerSlot>>>,
@@ -108,6 +110,7 @@ impl NodeRuntime {
             profile_hash: reg.profile_hash,
             secrets: Arc::new(secrets),
             policy: Arc::new(RwLock::new(policy)),
+            planner_generation: Arc::new(AtomicU64::new(0)),
             active_planners: Arc::new(Mutex::new(HashMap::new())),
             active_audits: Arc::new(Mutex::new(HashMap::new())),
             active_workers: Arc::new(Mutex::new(HashMap::new())),
@@ -121,6 +124,10 @@ impl NodeRuntime {
     /// Runs the resilient `Last-Event-ID` SSE loop until `shutdown` becomes `true`,
     /// then terminates and drains all active sandboxes cleanly.
     pub async fn run(&self, mut shutdown: watch::Receiver<bool>) {
+        if let Err(err) = self.client.reconcile_node(&self.node_id).await {
+            tracing::warn!(error = %err, "startup node reconciliation failed");
+        }
+
         let mut last_event_id: i64 = match self.client.get_pending_work(&self.node_id).await {
             Ok(pending) => {
                 tracing::info!(
@@ -251,6 +258,7 @@ impl NodeRuntime {
                 if target_node_id != self.node_id {
                     return;
                 }
+                let generation = self.planner_generation.fetch_add(1, Ordering::Relaxed);
                 let (kill_tx, mut kill_rx) = oneshot::channel();
                 {
                     let mut active = self.active_planners.lock().await;
@@ -261,6 +269,7 @@ impl NodeRuntime {
                     active.insert(
                         problem_id.clone(),
                         PlannerSlot {
+                            generation,
                             kill_tx: Some(kill_tx),
                             rewake_pending: false,
                         },
@@ -285,18 +294,27 @@ impl NodeRuntime {
 
                         let mut active = rt.active_planners.lock().await;
                         if rt.shutting_down.load(Ordering::SeqCst) {
-                            active.remove(&problem_id);
+                            if active
+                                .get(&problem_id)
+                                .is_some_and(|s| s.generation == generation)
+                            {
+                                active.remove(&problem_id);
+                            }
                             break;
                         }
                         match active.get_mut(&problem_id) {
-                            Some(slot) if slot.rewake_pending => {
+                            Some(slot) if slot.generation == generation && slot.rewake_pending => {
                                 slot.rewake_pending = false;
                                 let (next_tx, next_rx) = oneshot::channel();
                                 slot.kill_tx = Some(next_tx);
                                 kill_rx = next_rx;
                             }
-                            _ => {
+                            Some(slot) if slot.generation == generation => {
                                 active.remove(&problem_id);
+                                break;
+                            }
+                            _ => {
+                                // Superseded by KillPlanner + a newer WakePlanner; leave the new slot intact.
                                 break;
                             }
                         }

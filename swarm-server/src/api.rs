@@ -34,6 +34,7 @@ pub fn api_router<S: SwarmStore + Clone + 'static>(state: AppState<S>) -> Router
         .route("/nodes/{node_id}", put(register_node::<S>))
         .route("/nodes/{node_id}/events", get(node_events_sse::<S>))
         .route("/nodes/{node_id}/pending-work", get(node_pending_work::<S>))
+        .route("/nodes/{node_id}/reconcile", post(reconcile_node::<S>))
         .route(
             "/problems",
             get(list_problems::<S>).post(create_problem::<S>),
@@ -174,6 +175,7 @@ async fn create_problem<S: SwarmStore>(
     Extension(client): Extension<AuthenticatedClient>,
     Json(req): Json<CreateProblemRequest>,
 ) -> Result<(StatusCode, Json<ProblemAggregate>), ApiError> {
+    ensure_node_owner(&state.store, &client, &req.target_node_id).await?;
     let actor = ensure_user_allowed(&state.store, &client).await?;
     require_identifier("target_node_id", &req.target_node_id.0)?;
     require_non_empty("created_by", &req.created_by)?;
@@ -189,17 +191,23 @@ async fn create_problem<S: SwarmStore>(
 
 async fn get_problem_view<S: SwarmStore>(
     State(state): State<AppState<S>>,
+    Extension(client): Extension<AuthenticatedClient>,
     Path(problem_id): Path<ProblemId>,
 ) -> Result<Json<ProblemDetailView>, ApiError> {
+    let target_node_id = state.store.problem_target_node(&problem_id).await?;
+    ensure_node_owner(&state.store, &client, &target_node_id).await?;
     Ok(Json(state.store.get_problem_view(&problem_id).await?))
 }
 
 async fn submit_message<S: SwarmStore>(
     State(state): State<AppState<S>>,
+    Extension(client): Extension<AuthenticatedClient>,
     Path(problem_id): Path<ProblemId>,
     Json(req): Json<SubmitMessageRequest>,
 ) -> Result<Json<SubmitMessageResponse>, ApiError> {
     require_non_empty("body", &req.body)?;
+    let target_node_id = state.store.problem_target_node(&problem_id).await?;
+    ensure_node_owner(&state.store, &client, &target_node_id).await?;
 
     let (message_id, aggregate, outbox) = state
         .store
@@ -214,9 +222,12 @@ async fn submit_message<S: SwarmStore>(
 
 async fn cancel_problem<S: SwarmStore>(
     State(state): State<AppState<S>>,
+    Extension(client): Extension<AuthenticatedClient>,
     Path(problem_id): Path<ProblemId>,
     Json(req): Json<CancelProblemRequest>,
 ) -> Result<Json<ProblemAggregate>, ApiError> {
+    let target_node_id = state.store.problem_target_node(&problem_id).await?;
+    ensure_node_owner(&state.store, &client, &target_node_id).await?;
     let (agg, outbox) = state
         .store
         .apply_problem_event(
@@ -380,9 +391,12 @@ async fn require_allowed_user_mw<S: SwarmStore>(
 
 async fn cancel_task<S: SwarmStore>(
     State(state): State<AppState<S>>,
+    Extension(client): Extension<AuthenticatedClient>,
     Path((problem_id, task_id)): Path<(ProblemId, TaskId)>,
     Json(req): Json<CancelProblemRequest>,
 ) -> Result<Json<ProblemAggregate>, ApiError> {
+    let target_node_id = state.store.problem_target_node(&problem_id).await?;
+    ensure_node_owner(&state.store, &client, &target_node_id).await?;
     let (agg, outbox) = state
         .store
         .apply_problem_event(
@@ -480,4 +494,15 @@ async fn rollback_policy<S: SwarmStore>(
         .await?;
     state.hub.publish(envelope);
     Ok((StatusCode::CREATED, Json(policy)))
+}
+
+async fn reconcile_node<S: SwarmStore>(
+    State(state): State<AppState<S>>,
+    Extension(client): Extension<AuthenticatedClient>,
+    Path(node_id): Path<NodeId>,
+) -> Result<StatusCode, ApiError> {
+    ensure_node_owner(&state.store, &client, &node_id).await?;
+    let outbox = state.store.reconcile_node_on_startup(&node_id).await?;
+    state.hub.publish_all(outbox);
+    Ok(StatusCode::NO_CONTENT)
 }

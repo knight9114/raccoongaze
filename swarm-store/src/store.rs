@@ -250,6 +250,11 @@ pub trait SwarmStore: Send + Sync {
         &self,
         keep_latest_rows: i64,
     ) -> impl Future<Output = Result<u64, StoreError>> + Send;
+
+    fn reconcile_node_on_startup(
+        &self,
+        node_id: &NodeId,
+    ) -> impl Future<Output = Result<Vec<OutboxEnvelope>, StoreError>> + Send;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

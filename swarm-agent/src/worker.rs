@@ -8,7 +8,7 @@ use uuid::Uuid;
 
 use swarm_core::config::effective::EffectiveAuditorConfig;
 use swarm_core::config::host::HostSecrets;
-use swarm_core::config::primitives::AgentRole;
+use swarm_core::config::primitives::{AgentRole, FsAccessMode, HarnessKind};
 use swarm_core::protocol::{AuditDecision, ProblemId, TaskId};
 use swarm_core::state::TaskFailureReason;
 use swarm_harnesses::{NormalizedToolCall, requires_runtime_audit};
@@ -18,7 +18,8 @@ use crate::auditor::{AuditorClientCache, RuntimeAuditParams, audit_runtime_tool_
 use crate::client::ControlPlaneClient;
 use crate::errors::AgentError;
 use crate::exec::{
-    ExecOutcome, SandboxRunParams, ToolAuditHook, ToolHookAction, run_sandboxed_harness,
+    ExecOutcome, SandboxRunParams, ToolAuditHook, ToolHookAction, read_only_guard_hook,
+    run_sandboxed_harness,
 };
 use crate::prompts::{worker_system_prompt, worker_task_prompt};
 
@@ -202,6 +203,10 @@ pub async fn run_worker_task(
                 })
             },
         ) as ToolAuditHook
+    });
+    let tool_audit_hook: Option<ToolAuditHook> = tool_audit_hook.or_else(|| {
+        (cfg.fs_access_mode() == FsAccessMode::ReadOnly && cfg.harness().kind == HarnessKind::Codex)
+            .then(|| read_only_guard_hook(!cfg.sandbox().mcp_servers.is_empty()))
     });
 
     let exec_result = run_sandboxed_harness(

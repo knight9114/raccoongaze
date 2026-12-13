@@ -169,8 +169,7 @@ where
     let plan = build_plan(&binding, &canon_sandbox)?;
 
     // 3. Prepare isolated per-run local EXT4 scratch directories (mode 0700)
-    let run_dir = params
-        .sandbox
+    let run_dir = canon_sandbox
         .scratch_dir
         .join(format!("run-{}", params.run_id));
     let setup_and_spawn = async {
@@ -178,7 +177,7 @@ where
         let home_dir = run_dir.join("home");
         let ca_pem_file = run_dir.join("ca.pem");
 
-        tokio::fs::create_dir_all(&params.sandbox.scratch_dir).await?;
+        tokio::fs::create_dir_all(&canon_sandbox.scratch_dir).await?;
         tokio::fs::DirBuilder::new()
             .mode(0o700)
             .create(&run_dir)
@@ -233,10 +232,21 @@ where
             .stderr(Stdio::piped())
             .process_group(0);
 
+        let parent_pid = rustix::process::getpid();
+
         // SAFETY: rustix::process::{getrlimit, setrlimit} issue raw syscalls with zero heap allocations.
         unsafe {
             cmd.pre_exec(move || {
-                use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
+                use rustix::process::{Resource, Rlimit, Signal, getppid, getrlimit, set_parent_process_death_signal, setrlimit};
+
+                set_parent_process_death_signal(Some(Signal::KILL))
+                    .map_err(|e| std::io::Error::from_raw_os_error(e.raw_os_error()))?;
+                if getppid() != Some(parent_pid) {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::BrokenPipe,
+                        "parent process exited before sandbox exec",
+                    ));
+                }
 
                 let limits = [
                     (Resource::As, rlimits.max_memory_bytes),

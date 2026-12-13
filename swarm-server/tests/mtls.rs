@@ -307,7 +307,7 @@ async fn mtls_enforces_user_allowlist_and_derives_created_by_from_cert_email() {
         local_rlimits_cap: None,
     };
     store
-        .register_node(&node_id, "analyst@corporate.org", &profile)
+        .register_node(&node_id, analyst_email, &profile)
         .await
         .unwrap();
 

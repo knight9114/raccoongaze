@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Mutex as StdMutex;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime};
 
 use rand::Rng;
 use reqwest::header::{HeaderMap, RETRY_AFTER};
@@ -36,6 +36,7 @@ const MAX_RETRIES: usize = 4;
 const BASE_BACKOFF_MS: u64 = 500;
 const MAX_BACKOFF_MS: u64 = 15_000;
 const CONNECT_TIMEOUT_SECS: u64 = 15;
+const ATTEMPT_TIMEOUT_SECS: u64 = 60;
 
 #[derive(Debug)]
 pub struct AuditOutcome {
@@ -458,23 +459,41 @@ fn build_auditor_http_client(
 
     let mut builder = Client::builder()
         .connect_timeout(Duration::from_secs(CONNECT_TIMEOUT_SECS))
+        .timeout(Duration::from_secs(ATTEMPT_TIMEOUT_SECS))
         .redirect(reqwest::redirect::Policy::none());
 
     if let Some(cfg) = tls_cfg {
         builder = builder.tls_backend_preconfigured(cfg);
     }
 
-    if let Ok(parsed) = url::Url::parse(&upstream.base_url)
-        && (matches!(parsed.host(), Some(url::Host::Ipv4(ip)) if ip.is_loopback())
-            || matches!(
-                url::Url::parse(&upstream.base_url).ok().and_then(|u| u.host().map(|h| h.to_string())),
-                Some(ref h) if h.eq_ignore_ascii_case("localhost"),
-            ))
-    {
+    if is_loopback_base_url(&upstream.base_url) {
         builder = builder.no_proxy();
     }
 
     Ok(builder.build()?)
+}
+
+/// Exponential backoff with equal jitter, honoring `Retry-After` as a floor
+/// (capped at `MAX_BACKOFF_MS`).
+fn compute_backoff(attempt: usize, retry_after: Option<Duration>) -> Duration {
+    let shift = attempt.min(10) as u32;
+    let exp_ms = BASE_BACKOFF_MS
+        .saturating_mul(1u64 << shift)
+        .min(MAX_BACKOFF_MS);
+
+    let half = exp_ms / 2;
+    let jitter = if half > 0 {
+        rand::rng().random_range(0..=half)
+    } else {
+        0
+    };
+    let jittered_ms = half.saturating_add(jitter).min(MAX_BACKOFF_MS);
+
+    let final_ms = match retry_after {
+        Some(ra) => (ra.as_millis() as u64).min(MAX_BACKOFF_MS).max(jittered_ms),
+        None => jittered_ms,
+    };
+    Duration::from_millis(final_ms)
 }
 
 fn resolve_audit_api_key(
@@ -565,29 +584,6 @@ fn parse_retry_after(headers: &HeaderMap) -> Option<Duration> {
         }
     }
     None
-}
-
-/// Exponential backoff with full/equal jitter, capped at `MAX_BACKOFF_MS`.
-fn compute_backoff(attempt: usize, retry_after: Option<Duration>) -> Duration {
-    let shift = attempt.min(10) as u32;
-    let exp_ms = BASE_BACKOFF_MS
-        .saturating_mul(1u64 << shift)
-        .min(MAX_BACKOFF_MS);
-
-    let base_ms = match retry_after {
-        Some(ra) => (ra.as_millis() as u64).min(MAX_BACKOFF_MS).max(exp_ms),
-        None => exp_ms,
-    };
-
-    // Half-base + up to 50% random jitter so retries don't stampede in lockstep.
-    let half = base_ms / 2;
-    let jitter = if half > 0 {
-        rand::rng().random_range(0..=half)
-    } else {
-        0
-    };
-    let _ = UNIX_EPOCH;
-    Duration::from_millis(half.saturating_add(jitter).min(MAX_BACKOFF_MS))
 }
 
 pub(crate) fn fail_closed_denial(reason: String) -> AuditDecision {

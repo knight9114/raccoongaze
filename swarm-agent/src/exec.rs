@@ -15,7 +15,9 @@ use swarm_core::config::effective::{
     PlannerCapabilities, ResolvedHarness, ResolvedSandbox, ResolvedUpstream,
 };
 use swarm_core::config::host::HostSecrets;
+use swarm_core::config::primitives::ToolCategory;
 use swarm_core::config::primitives::{AgentRole, FsAccessMode, ModelId};
+use swarm_harnesses::ToolClassification;
 use swarm_harnesses::{
     FinalHarnessResult, HarnessRunRequest, NormalizedToolCall, OutputAccumulator, adapter_for,
     classify_tool_name, summarize_tool_input,
@@ -316,6 +318,30 @@ pub async fn run_sandboxed_harness(
         exit_code: status.code(),
         result: acc.finish(),
         stderr_tail,
+    })
+}
+
+/// In-process PreToolUse guard for ReadOnly runs without an LLM Auditor
+/// (e.g., Codex Planner or ReadOnly Worker with `on_worker_tool = false`).
+pub fn read_only_guard_hook(allow_mcp: bool) -> ToolAuditHook {
+    Arc::new(move |tc: NormalizedToolCall| {
+        Box::pin(async move {
+            match tc.classification {
+                ToolClassification::ReadOnlySafe => ToolHookAction::Continue,
+                ToolClassification::Category(ToolCategory::McpTool) if allow_mcp => {
+                    // Planner/ReadOnly MCP servers are already filtered to McpAccessTier::ReadOnly.
+                    ToolHookAction::Continue
+                }
+                _ => ToolHookAction::Abort {
+                    reason: format!(
+                        "tool '{}' ({:?}) is blocked in ReadOnly mode",
+                        tc.raw_tool_name, tc.classification
+                    ),
+                    audit_trace: None,
+                    is_auditor_error: false,
+                },
+            }
+        })
     })
 }
 

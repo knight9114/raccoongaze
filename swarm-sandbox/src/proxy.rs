@@ -700,7 +700,7 @@ fn check_mcp_rpc_allowed_tools(
     server_id: &McpServerId,
     body: &[u8],
     allowed_tools: &BTreeSet<String>,
-) -> Result<(), Response<BoxBody>> {
+) -> Result<Vec<u8>, Response<BoxBody>> {
     let parsed: Value = serde_json::from_slice(body).map_err(|_| {
         json_rpc_error_response(
             StatusCode::BAD_REQUEST,
@@ -711,20 +711,30 @@ fn check_mcp_rpc_allowed_tools(
     })?;
 
     match &parsed {
-        Value::Object(_) => check_single_rpc_object(server_id, &parsed, allowed_tools),
+        Value::Object(_) => check_single_rpc_object(server_id, &parsed, allowed_tools)?,
         Value::Array(items) => {
             for item in items {
                 check_single_rpc_object(server_id, item, allowed_tools)?;
             }
-            Ok(())
         }
-        _ => Err(json_rpc_error_response(
-            StatusCode::BAD_REQUEST,
-            Value::Null,
-            -32600,
-            "JSON-RPC payload must be an object or batch array",
-        )),
+        _ => {
+            return Err(json_rpc_error_response(
+                StatusCode::BAD_REQUEST,
+                Value::Null,
+                -32600,
+                "JSON-RPC payload must be an object or batch array",
+            ));
+        }
     }
+
+    serde_json::to_vec(&parsed).map_err(|_| {
+        json_rpc_error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Value::Null,
+            -32603,
+            "failed to serialize validated JSON-RPC payload",
+        )
+    })
 }
 
 fn check_single_rpc_object(
@@ -821,11 +831,13 @@ fn join_upstream_url(base: &Url, uri: &hyper::Uri) -> Result<Url, String> {
         base.path().to_string()
     } else {
         let base_path = base.path().trim_end_matches('/');
-        if req_path.starts_with('/') {
+        let merged = if req_path.starts_with('/') {
             format!("{base_path}{req_path}")
         } else {
             format!("{base_path}/{req_path}")
-        }
+        };
+
+        merged.replace("/v1/v1", "/v1")
     };
     target.set_path(&combined);
     target.set_query(uri.query());
