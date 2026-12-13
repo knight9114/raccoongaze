@@ -195,7 +195,15 @@ where
         .scratch_dir
         .join(format!("run-{}", params.run_id));
     let setup_and_spawn = async {
+        tokio::fs::create_dir_all(&canon_sandbox.scratch_dir).await?;
+        tokio::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&run_dir)
+            .await?;
+        tokio::fs::set_permissions(&run_dir, std::fs::Permissions::from_mode(0o700)).await?;
+
         let tmp_dir = run_dir.join("tmp");
+        tokio::fs::create_dir(&tmp_dir).await?;
         let home_dir = match &preserved_home {
             Some(dir) => {
                 tokio::fs::create_dir_all(dir).await?;
@@ -209,15 +217,6 @@ where
             }
         };
         let ca_pem_file = run_dir.join("ca.pem");
-
-        tokio::fs::create_dir_all(&canon_sandbox.scratch_dir).await?;
-        tokio::fs::DirBuilder::new()
-            .mode(0o700)
-            .create(&run_dir)
-            .await?;
-        tokio::fs::create_dir(&tmp_dir).await?;
-        tokio::fs::create_dir(&home_dir).await?;
-        tokio::fs::set_permissions(&run_dir, std::fs::Permissions::from_mode(0o700)).await?;
         tokio::fs::write(&ca_pem_file, binding.ca_cert_pem.as_bytes()).await?;
         tokio::fs::set_permissions(&ca_pem_file, std::fs::Permissions::from_mode(0o400)).await?;
 
