@@ -90,13 +90,22 @@ impl HarnessAdapter for PiAdapter {
         let mut args = vec![
             "--mode".into(),
             "json".into(),
-            "--no-session".into(),
             "--no-extensions".into(),
             "--provider".into(),
             "swarm".into(),
             "--model".into(),
             req.model.0.clone(),
         ];
+        match req.session_id {
+            Some(sid) => {
+                args.push("--session".into());
+                args.push(format!(
+                    "{}/.pi/sessions/{sid}.jsonl",
+                    req.sandbox_home.display()
+                ));
+            }
+            None => args.push("--no-session".into()),
+        }
 
         // 2. $PI_CODING_AGENT_DIR/mcp.json for Pi's MCP extension
         if !req.mcp_servers.is_empty() {

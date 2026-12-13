@@ -42,6 +42,9 @@ pub struct SandboxRunParams<'a> {
     pub secrets: &'a HostSecrets,
     pub project_dir: &'a Path,
     pub project_access: FsAccessMode,
+    pub preserved_home_rel: Option<&'a Path>,
+    pub session_id: Option<&'a str>,
+    pub resume_session: bool,
     pub output_schema: Option<&'a Value>,
     pub planner_capabilities: Option<&'a PlannerCapabilities>,
     pub system_prompt: Option<&'a str>,
@@ -172,6 +175,7 @@ pub async fn run_sandboxed_harness(
             sandbox: params.sandbox,
             project_dir: params.project_dir,
             project_access: params.project_access,
+            preserved_home_rel: params.preserved_home_rel,
             harness_bin: &params.harness.bin,
             audit_handler,
         },
@@ -202,6 +206,8 @@ pub async fn run_sandboxed_harness(
                     prompt: params.prompt,
                     extra_path_dirs: &extra_path_dirs,
                     sandbox_home: Path::new(SANDBOX_HOME_PATH),
+                    session_id: params.session_id,
+                    resume_session: params.resume_session,
                 })
                 .map_err(|e| SandboxError::Io(std::io::Error::other(e.to_string())))?;
 

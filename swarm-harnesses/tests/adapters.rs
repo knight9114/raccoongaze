@@ -95,6 +95,8 @@ fn claude_prepare_stages_strict_mcp_config_and_enforces_fs_modes() {
             prompt: "Inspect the repo.",
             extra_path_dirs: &extra_path,
             sandbox_home: Path::new(SANDBOX_HOME_PATH),
+            session_id: None,
+            resume_session: false,
         })
         .unwrap();
 
@@ -180,6 +182,8 @@ fn claude_prepare_stages_strict_mcp_config_and_enforces_fs_modes() {
             prompt: "Fix tests.",
             extra_path_dirs: &[],
             sandbox_home: Path::new(SANDBOX_HOME_PATH),
+            session_id: None,
+            resume_session: false,
         })
         .unwrap();
 
@@ -221,6 +225,8 @@ fn codex_prepare_stages_config_toml_approval_policy_and_output_schema() {
             prompt: "Patch parser.",
             extra_path_dirs: &[],
             sandbox_home: Path::new(SANDBOX_HOME_PATH),
+            session_id: None,
+            resume_session: false,
         })
         .unwrap();
 
@@ -332,6 +338,8 @@ fn pi_prepare_stages_models_json_optional_mcp_and_readonly_tools() {
             prompt: "Review command.",
             extra_path_dirs: &[],
             sandbox_home: Path::new(SANDBOX_HOME_PATH),
+            session_id: None,
+            resume_session: false,
         })
         .unwrap();
 
@@ -396,6 +404,8 @@ fn pi_prepare_stages_models_json_optional_mcp_and_readonly_tools() {
             prompt: "Review command.",
             extra_path_dirs: &[],
             sandbox_home: Path::new(SANDBOX_HOME_PATH),
+            session_id: None,
+            resume_session: false,
         })
         .unwrap();
 
@@ -422,6 +432,8 @@ fn pi_prepare_stages_models_json_optional_mcp_and_readonly_tools() {
             prompt: "Run build.",
             extra_path_dirs: &[],
             sandbox_home: Path::new(SANDBOX_HOME_PATH),
+            session_id: None,
+            resume_session: false,
         })
         .unwrap();
 
@@ -461,6 +473,8 @@ fn all_adapters_fail_closed_when_http_mcp_endpoint_is_missing_from_proxy() {
                 prompt: "hi",
                 extra_path_dirs: &[],
                 sandbox_home: Path::new(SANDBOX_HOME_PATH),
+                session_id: None,
+                resume_session: false,
             })
             .unwrap_err();
 

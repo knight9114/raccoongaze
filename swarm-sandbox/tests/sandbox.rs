@@ -539,6 +539,7 @@ async fn spawn_sandbox_rejects_symlink_escape_to_system_dir() {
             project_access: FsAccessMode::ReadOnly,
             harness_bin: Path::new("/usr/bin/true"),
             audit_handler: None,
+            preserved_home_rel: None,
         },
         |_binding, _canon| Ok(HarnessPlan::default()),
     )

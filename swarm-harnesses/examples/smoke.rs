@@ -63,6 +63,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         prompt: "List the files in the current directory using a read-only tool, then reply in one sentence.",
         extra_path_dirs: &[],
         sandbox_home: &home_dir,
+        session_id: None,
+        resume_session: false,
     })?;
 
     for (rel, content) in &prepared.staged_home_files {

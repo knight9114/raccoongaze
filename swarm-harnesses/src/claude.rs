@@ -82,8 +82,21 @@ impl HarnessAdapter for ClaudeAdapter {
             "--strict-mcp-config".into(),
             "--mcp-config".into(),
             CLAUDE_MCP_CONFIG_PATH.into(),
-            "--no-session-persistence".into(),
         ];
+
+        match (req.session_id, req.resume_session) {
+            (Some(sid), true) => {
+                args.push("--resume".into());
+                args.push(sid.to_string());
+            }
+            (Some(sid), false) => {
+                args.push("--session-id".into());
+                args.push(sid.to_string());
+            }
+            (None, _) => {
+                args.push("--no-session-persistence".into());
+            }
+        }
 
         if let Some(sys) = req.system_prompt {
             args.push("--append-system-prompt".into());

@@ -2,20 +2,14 @@
 {% block content %}
 <div class="breadcrumb"><a href="/ui/problems">&larr; Back to Problems</a></div>
 
-<div id="problem-live"
-     hx-get="/ui/partials/problems/{{ live.problem_id }}"
-     hx-trigger="every 2s"
-     hx-swap="innerHTML">
-  {% include "partials/problem_live.html" %}
-</div>
+{% include "partials/problem_live.html" %}
 
-<article class="card">
-  <h3>Send Guidance / Reply</h3>
+<article class="card composer-sticky">
   <form hx-post="/ui/problems/{{ live.problem_id }}/messages"
         hx-target="#problem-live"
-        hx-swap="innerHTML"
+        hx-swap="outerHTML"
         data-reset-on-success="true">
-    <textarea name="body" rows="3" placeholder="Reply to a suspended question or send guidance..." required></textarea>
+    <textarea name="body" rows="2" placeholder="Reply to a suspended question or send guidance..." required></textarea>
     <div style="margin-top: 0.5rem;">
       <button type="submit">Send Message</button>
     </div>

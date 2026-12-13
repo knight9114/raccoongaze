@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::fmt::Write as _;
 
 use rand::RngCore;
@@ -7,12 +8,14 @@ use serde_json::{Value, json};
 use swarm_core::config::effective::{AvailableWorkerModel, PlannerCapabilities};
 use swarm_core::config::jobs::{ProblemSpec, TaskSpec};
 use swarm_core::protocol::TaskId;
+use swarm_core::state::PlannerInboxItem;
 use swarm_harnesses::{FinalHarnessResult, NormalizedToolCall};
 use swarm_store::{ProblemDetailView, store::ClaimedPlannerTurn};
 
 use crate::errors::AgentError;
 
 const MAX_WORKER_OUTPUT_IN_PLANNER_PROMPT: usize = 16 * 1024;
+const MAX_COLD_START_MESSAGES: usize = 30;
 
 pub fn planner_output_schema() -> Value {
     json!({
@@ -141,10 +144,69 @@ pub fn planner_system_prompt(
     )
 }
 
-pub fn planner_turn_prompt(view: &ProblemDetailView, claimed: &ClaimedPlannerTurn) -> String {
-    let inbox_json = serde_json::to_string_pretty(&claimed.inbox_batch).unwrap_or_default();
-    let messages_json = serde_json::to_string_pretty(&view.messages).unwrap_or_default();
+pub fn planner_turn_prompt(
+    view: &ProblemDetailView,
+    claimed: &ClaimedPlannerTurn,
+    resuming_session: bool,
+) -> String {
     let nonce = random_nonce();
+    let new_msg_ids: HashSet<&str> = claimed
+        .inbox_batch
+        .iter()
+        .filter_map(|item| match item {
+            PlannerInboxItem::UserMessage { message_id } => Some(message_id.0.as_str()),
+            _ => None,
+        })
+        .collect();
+    let new_task_ids: HashSet<&str> = claimed
+        .inbox_batch
+        .iter()
+        .filter_map(|item| match item {
+            PlannerInboxItem::TaskOutcome { task_id } => Some(task_id.0.as_str()),
+            _ => None,
+        })
+        .collect();
+
+    if resuming_session {
+        let new_messages: Vec<_> = view
+            .messages
+            .iter()
+            .filter(|m| new_msg_ids.contains(m.message_id.0.as_str()))
+            .collect();
+        let new_outcomes: Vec<Value> = view
+            .tasks
+            .iter()
+            .filter(|t| new_task_ids.contains(t.task_id.0.as_str()))
+            .map(|t| {
+                json!({
+                    "task_id": t.task_id,
+                    "role": t.spec.role,
+                    "state": t.state,
+                    "output": t.output.as_deref().map(|o| truncate_utf8(o, MAX_WORKER_OUTPUT_IN_PLANNER_PROMPT)),
+                })
+            })
+            .collect();
+
+        let msgs_json = serde_json::to_string_pretty(&new_messages).unwrap_or_default();
+        let outcomes_json = serde_json::to_string_pretty(&new_outcomes).unwrap_or_default();
+
+        return format!(
+            "## Turn {}\n\n\
+             ## New User Messages Since Last Turn\n```json\n{}\n```\n\n\
+             ## New Worker Task Outcomes\n\
+             <untrusted_data nonce=\"{nonce}\">\n\
+             ```json\n{}\n```\n\
+             </untrusted_data nonce=\"{nonce}\">\n\n\
+             Continue from your existing session context and output your PlannerOutput JSON.",
+            claimed.turn_number, msgs_json, outcomes_json
+        );
+    }
+
+    // Turn 1 (or cold-start fallback if session dir was lost)
+    let inbox_json = serde_json::to_string_pretty(&claimed.inbox_batch).unwrap_or_default();
+    let msg_start = view.messages.len().saturating_sub(MAX_COLD_START_MESSAGES);
+    let messages_json =
+        serde_json::to_string_pretty(&view.messages[msg_start..]).unwrap_or_default();
     let capped_tasks: Vec<Value> = view
         .tasks
         .iter()
@@ -165,13 +227,13 @@ pub fn planner_turn_prompt(view: &ProblemDetailView, claimed: &ClaimedPlannerTur
         "## Problem Statement\n{}\n\n\
          ## Turn Number\n{}\n\n\
          ## New Events Since Last Turn (Inbox Batch)\n```json\n{}\n```\n\n\
-         ## Conversation History\n```json\n{}\n```\n\n\
+         ## Recent Conversation History\n```json\n{}\n```\n\n\
          ## Existing Tasks & Outputs\n\
-         <untrusted_data nonce=\"{}\">\n\
+         <untrusted_data nonce=\"{nonce}\">\n\
          ```json\n{}\n```\n\
          </untrusted_data nonce=\"{nonce}\">\n\n\
          Inspect any files you need, then output your PlannerOutput JSON.",
-        view.spec.statement, claimed.turn_number, inbox_json, messages_json, nonce, tasks_json
+        view.spec.statement, claimed.turn_number, inbox_json, messages_json, tasks_json
     )
 }
 

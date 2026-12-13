@@ -144,18 +144,27 @@ impl HarnessAdapter for CodexAdapter {
         })?;
         staged_ro_files.insert(req.sandbox_home.join(".codex/config.toml"), config_toml);
 
-        let mut args = vec![
-            "exec".into(),
-            "--json".into(),
-            "--ephemeral".into(),
+        let mut args = if req.resume_session {
+            vec![
+                "exec".into(),
+                "resume".into(),
+                "--last".into(),
+                "--json".into(),
+            ]
+        } else {
+            let mut v = vec!["exec".into(), "--json".into()];
+            if req.session_id.is_none() {
+                v.push("--ephemeral".into());
+            }
+            v
+        };
+        args.extend([
             "--model".into(),
             req.model.0.clone(),
             "--skip-git-repo-check".into(),
-            // Outer swarm-sandbox (bwrap + pasta -4) enforces FS read-only mounts and network
-            // isolation; Codex's inner bwrap sandbox fails inside an unprivileged outer bwrap.
             "--sandbox".into(),
             "danger-full-access".into(),
-        ];
+        ]);
 
         for mount in req.additional_mounts {
             args.push("--add-dir".into());

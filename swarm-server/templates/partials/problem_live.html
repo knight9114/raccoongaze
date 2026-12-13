@@ -1,92 +1,113 @@
-{% if let Some(b) = live.banner %}
-<div class="{% if b.is_error %}alert{% else %}notice{% endif %}">{{ b.message }}</div>
-{% endif %}
+<div id="problem-live"
+     hx-get="/ui/partials/problems/{{ live.problem_id }}?rev={{ live.revision }}"
+     hx-trigger="every 2s"
+     hx-swap="outerHTML">
 
-<article class="card">
-  <div class="card-header">
-    <div>
-      <h2>Problem <code>{{ live.problem_id }}</code></h2>
-      <div class="muted">
-        Node: <code>{{ live.target_node_id }}</code> &middot;
-        Created by: <strong>{{ live.created_by }}</strong> &middot;
-        Turns: {{ live.turns_used }}/{{ live.turn_limit }} &middot;
-        Rev {{ live.revision }}
-      </div>
-    </div>
-    <div class="actions">
-      <span class="badge">{{ live.status_label }}</span>
-      <span class="badge">{{ live.planner_label }}</span>
-      {% if live.can_cancel %}
-      <form hx-post="/ui/problems/{{ live.problem_id }}/cancel"
-            hx-target="#problem-live"
-            hx-swap="innerHTML"
-            class="inline">
-        <button type="submit" class="danger">Cancel Problem</button>
-      </form>
-      {% endif %}
-    </div>
-  </div>
-  <p><strong>Statement:</strong> {{ live.statement }}</p>
-  <p class="muted">Workspace: <code>{{ live.project_directory }}</code></p>
-</article>
-
-<section class="grid">
-  <article class="card">
-    <h3>Conversation</h3>
-    {% if live.messages.is_empty() %}
-    <p class="muted">No messages yet.</p>
-    {% else %}
-    {% for m in live.messages %}
-    <div class="subcard">
-      <div class="muted">
-        <strong>{{ m.sender }}</strong>{% if m.blocking %} [blocking]{% endif %} &middot; {{ m.created_at }}
-      </div>
-      <div>{{ m.body }}</div>
-    </div>
-    {% endfor %}
-    {% endif %}
-  </article>
+  {% if let Some(b) = live.banner %}
+  <div class="{% if b.is_error %}alert{% else %}notice{% endif %}">{{ b.message }}</div>
+  {% endif %}
 
   <article class="card">
-    <h3>Tasks</h3>
-    {% if live.tasks.is_empty() %}
-    <p class="muted">No tasks spawned yet.</p>
-    {% else %}
-    {% for t in live.tasks %}
-    <div class="subcard">
-      <div class="card-header">
-        <div>
-          <strong>{{ t.role }}</strong> &middot; model <code>{{ t.model }}</code> &middot;
-          <span class="badge">{{ t.state }}</span>
+    <div class="card-header">
+      <div>
+        <h2>Problem <code>{{ live.problem_id }}</code></h2>
+        <div class="muted">
+          Node: <code>{{ live.target_node_id }}</code> &middot;
+          Created by: <strong>{{ live.created_by }}</strong> &middot;
+          Turns: {{ live.turns_used }}/{{ live.turn_limit }} &middot;
+          Rev {{ live.revision }}
         </div>
-        {% if t.can_cancel %}
-        <form hx-post="/ui/problems/{{ live.problem_id }}/tasks/{{ t.task_id }}/cancel"
+      </div>
+      <div class="actions">
+        <span class="badge">{{ live.status_label }}</span>
+        <span class="badge">{{ live.planner_label }}</span>
+        {% if live.can_cancel %}
+        <form hx-post="/ui/problems/{{ live.problem_id }}/cancel"
               hx-target="#problem-live"
-              hx-swap="innerHTML"
+              hx-swap="outerHTML"
               class="inline">
-          <button type="submit" class="danger">Cancel Task</button>
+          <button type="submit" class="danger">Cancel Problem</button>
         </form>
         {% endif %}
       </div>
-      <div class="muted">ID: <code>{{ t.task_id }}</code></div>
-      <pre>{{ t.body }}</pre>
     </div>
-    {% endfor %}
-    {% endif %}
-
-    <h3>Audit Events</h3>
-    {% if live.audit_events.is_empty() %}
-    <p class="muted">No audit events recorded.</p>
-    {% else %}
-    <ul>
-      {% for a in live.audit_events %}
-      <li>
-        #{{ a.id }} <code>{{ a.phase }}</code> &rarr;
-        <strong>{% if a.approved %}approved{% else %}denied{% endif %}</strong>
-        {% if !a.reason.is_empty() %}({{ a.reason }}){% endif %}
-      </li>
-      {% endfor %}
-    </ul>
-    {% endif %}
+    <p><strong>Statement:</strong> {{ live.statement }}</p>
+    <p class="muted">Workspace: <code>{{ live.project_directory }}</code></p>
   </article>
-</section>
+
+  <section class="grid">
+    <article class="card">
+      <h3>Conversation</h3>
+      <div class="scroll-pane">
+        {% if live.hidden_messages > 0 %}
+          {% if let Some(oldest) = live.oldest_shown_id %}
+          <button type="button"
+                  class="secondary load-more"
+                  hx-get="/ui/partials/problems/{{ live.problem_id }}/messages?before={{ oldest }}&limit=50"
+                  hx-swap="outerHTML">
+            Load earlier messages ({{ live.hidden_messages }} older)
+          </button>
+          {% endif %}
+        {% endif %}
+
+        {% if live.messages.is_empty() %}
+        <p class="muted">No messages yet.</p>
+        {% else %}
+        {% for m in live.messages %}
+        <div class="subcard">
+          <div class="muted">
+            <strong>{{ m.sender }}</strong>{% if m.blocking %} [blocking]{% endif %} &middot; {{ m.created_at }}
+          </div>
+          <div>{{ m.body }}</div>
+        </div>
+        {% endfor %}
+        {% endif %}
+      </div>
+    </article>
+
+    <article class="card">
+      <h3>Tasks</h3>
+      <div class="scroll-pane">
+        {% if live.tasks.is_empty() %}
+        <p class="muted">No tasks spawned yet.</p>
+        {% else %}
+        {% for t in live.tasks %}
+        <div class="subcard">
+          <div class="card-header">
+            <div>
+              <strong>{{ t.role }}</strong> &middot; model <code>{{ t.model }}</code> &middot;
+              <span class="badge">{{ t.state }}</span>
+            </div>
+            {% if t.can_cancel %}
+            <form hx-post="/ui/problems/{{ live.problem_id }}/tasks/{{ t.task_id }}/cancel"
+                  hx-target="#problem-live"
+                  hx-swap="outerHTML"
+                  class="inline">
+              <button type="submit" class="danger">Cancel Task</button>
+            </form>
+            {% endif %}
+          </div>
+          <div class="muted">ID: <code>{{ t.task_id }}</code></div>
+          <pre>{{ t.body }}</pre>
+        </div>
+        {% endfor %}
+        {% endif %}
+
+        <h3>Audit Events</h3>
+        {% if live.audit_events.is_empty() %}
+        <p class="muted">No audit events recorded.</p>
+        {% else %}
+        <ul>
+          {% for a in live.audit_events %}
+          <li>
+            #{{ a.id }} <code>{{ a.phase }}</code> &rarr;
+            <strong>{% if a.approved %}approved{% else %}denied{% endif %}</strong>
+            {% if !a.reason.is_empty() %}({{ a.reason }}){% endif %}
+          </li>
+          {% endfor %}
+        </ul>
+        {% endif %}
+      </div>
+    </article>
+  </section>
+</div>

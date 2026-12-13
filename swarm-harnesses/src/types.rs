@@ -28,6 +28,8 @@ pub struct HarnessRunRequest<'a> {
     /// Optional extra PATH directories (e.g., harness `runtime_ro_dirs` containing `node`).
     pub extra_path_dirs: &'a [PathBuf],
     pub sandbox_home: &'a Path,
+    pub session_id: Option<&'a str>,
+    pub resume_session: bool,
 }
 
 /// Pure output consumed directly by `swarm-sandbox::spawn_sandbox`.

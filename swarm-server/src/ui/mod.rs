@@ -39,6 +39,10 @@ pub fn ui_router<S: SwarmStore + Clone + 'static>() -> Router<AppState<S>> {
             get(problems::problem_detail_partial::<S>),
         )
         .route(
+            "/partials/problems/{problem_id}/messages",
+            get(problems::problem_messages_partial::<S>),
+        )
+        .route(
             "/problems/{problem_id}/messages",
             post(problems::submit_message_ui::<S>),
         )

@@ -214,6 +214,10 @@ pub async fn run_worker_task(
         tool_audit_hook
     };
 
+    let home_rel = std::path::PathBuf::from(&problem_id.0)
+        .join("workers")
+        .join(&run_id);
+
     let exec_result = run_sandboxed_harness(
         SandboxRunParams {
             run_id: &run_id,
@@ -231,6 +235,9 @@ pub async fn run_worker_task(
             system_prompt: Some(&sys_prompt),
             prompt: &task_prompt,
             timeout_secs: cfg.timeout_secs(),
+            preserved_home_rel: Some(&home_rel),
+            session_id: Some(&run_id),
+            resume_session: false,
         },
         Some(kill_rx),
         tool_audit_hook,

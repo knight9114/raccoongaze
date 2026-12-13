@@ -111,6 +111,7 @@ pub struct SpawnSandboxParams<'a> {
     pub sandbox: &'a ResolvedSandbox,
     pub project_dir: &'a Path,
     pub project_access: FsAccessMode,
+    pub preserved_home_rel: Option<&'a Path>,
     pub harness_bin: &'a Path,
     pub audit_handler: Option<AuditHookHandler>,
 }
@@ -174,12 +175,39 @@ where
     let plan = build_plan(&binding, &canon_sandbox)?;
 
     // 3. Prepare isolated per-run local EXT4 scratch directories (mode 0700)
+    let preserved_home = match params.preserved_home_rel {
+        Some(rel) => {
+            use std::path::Component;
+            if rel.is_absolute()
+                || rel.as_os_str().is_empty()
+                || !rel.components().all(|c| matches!(c, Component::Normal(_)))
+            {
+                return Err(SandboxError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("invalid preserved_home_rel: {}", rel.display()),
+                )));
+            }
+            Some(canon_sandbox.scratch_dir.join("sessions").join(rel))
+        }
+        None => None,
+    };
     let run_dir = canon_sandbox
         .scratch_dir
         .join(format!("run-{}", params.run_id));
     let setup_and_spawn = async {
         let tmp_dir = run_dir.join("tmp");
-        let home_dir = run_dir.join("home");
+        let home_dir = match &preserved_home {
+            Some(dir) => {
+                tokio::fs::create_dir_all(dir).await?;
+                tokio::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).await?;
+                dir.clone()
+            }
+            None => {
+                let dir = run_dir.join("home");
+                tokio::fs::create_dir(&dir).await?;
+                dir
+            }
+        };
         let ca_pem_file = run_dir.join("ca.pem");
 
         tokio::fs::create_dir_all(&canon_sandbox.scratch_dir).await?;

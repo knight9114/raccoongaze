@@ -21,6 +21,8 @@ use crate::state::AppState;
 use crate::tls::{AuthenticatedClient, ensure_node_owner, ensure_user_allowed};
 use crate::ui::{Banner, UiError, is_admin_client, render_html};
 
+const INITIAL_MESSAGE_WINDOW: usize = 50;
+
 #[derive(Deserialize)]
 pub struct ProblemsQuery {
     pub limit: Option<i64>,
@@ -34,6 +36,17 @@ pub struct NodeOptionsQuery {
 #[derive(Deserialize)]
 pub struct MessageForm {
     pub body: String,
+}
+
+#[derive(Deserialize)]
+pub struct ProblemLiveQuery {
+    pub rev: Option<u64>,
+}
+
+#[derive(Deserialize)]
+pub struct OlderMessagesQuery {
+    pub before: String,
+    pub limit: Option<usize>,
 }
 
 // ---------------------------------------------------------------------------
@@ -121,6 +134,8 @@ struct ProblemLiveData {
     tasks: Vec<TaskItemView>,
     audit_events: Vec<AuditItemView>,
     banner: Option<Banner>,
+    hidden_messages: usize,
+    oldest_shown_id: Option<String>,
 }
 
 #[derive(Template)]
@@ -142,6 +157,15 @@ struct ProblemLiveTemplate {
 #[template(source = r#"<div class="alert">{{ message }}</div>"#, ext = "html")]
 struct InlineAlertTemplate {
     message: String,
+}
+
+#[derive(Template)]
+#[template(path = "partials/older_messages.html")]
+struct OlderMessagesTemplate {
+    problem_id: String,
+    messages: Vec<MessageItemView>,
+    hidden_messages: usize,
+    oldest_shown_id: Option<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -362,13 +386,59 @@ pub async fn problem_detail_partial<S: SwarmStore>(
     State(state): State<AppState<S>>,
     Extension(client): Extension<AuthenticatedClient>,
     Path(problem_id): Path<ProblemId>,
+    Query(query): Query<ProblemLiveQuery>,
+) -> Result<Response, UiError> {
+    let _ = ensure_user_allowed(&state.store, &client).await?;
+    let target_node_id = state.store.problem_target_node(&problem_id).await?;
+    ensure_node_owner(&state.store, &client, &target_node_id).await?;
+    let view = state.store.get_problem_view(&problem_id).await?;
+
+    if query.rev == Some(view.aggregate.revision) {
+        return Ok(StatusCode::NO_CONTENT.into_response());
+    }
+
+    Ok(render_html(ProblemLiveTemplate {
+        live: build_problem_live_data(&view, None),
+    })?
+    .into_response())
+}
+
+pub async fn problem_messages_partial<S: SwarmStore>(
+    State(state): State<AppState<S>>,
+    Extension(client): Extension<AuthenticatedClient>,
+    Path(problem_id): Path<ProblemId>,
+    Query(query): Query<OlderMessagesQuery>,
 ) -> Result<Html<String>, UiError> {
     let _ = ensure_user_allowed(&state.store, &client).await?;
     let target_node_id = state.store.problem_target_node(&problem_id).await?;
     ensure_node_owner(&state.store, &client, &target_node_id).await?;
     let view = state.store.get_problem_view(&problem_id).await?;
-    render_html(ProblemLiveTemplate {
-        live: build_problem_live_data(&view, None),
+
+    let limit = query.limit.unwrap_or(50).clamp(1, 200);
+    let end_idx = view
+        .messages
+        .iter()
+        .position(|m| m.message_id.0 == query.before)
+        .unwrap_or(0);
+    let start_idx = end_idx.saturating_sub(limit);
+
+    let slice = &view.messages[start_idx..end_idx];
+    let oldest_shown_id = slice.first().map(|m| m.message_id.0.clone());
+    let messages = slice
+        .iter()
+        .map(|m| MessageItemView {
+            sender: m.sender.clone(),
+            blocking: m.blocking,
+            created_at: m.created_at.clone(),
+            body: m.body.clone(),
+        })
+        .collect();
+
+    render_html(OlderMessagesTemplate {
+        problem_id: problem_id.0,
+        messages,
+        hidden_messages: start_idx,
+        oldest_shown_id,
     })
 }
 
@@ -480,8 +550,11 @@ fn build_problem_live_data(view: &ProblemDetailView, banner: Option<Banner>) -> 
         ProblemStatus::Active | ProblemStatus::Suspended { .. }
     );
 
-    let messages = view
-        .messages
+    let total_msgs = view.messages.len();
+    let start_idx = total_msgs.saturating_sub(INITIAL_MESSAGE_WINDOW);
+    let visible_slice = &view.messages[start_idx..];
+    let oldest_shown_id = visible_slice.first().map(|m| m.message_id.0.clone());
+    let messages = visible_slice
         .iter()
         .map(|m| MessageItemView {
             sender: m.sender.clone(),
@@ -537,6 +610,8 @@ fn build_problem_live_data(view: &ProblemDetailView, banner: Option<Banner>) -> 
         tasks,
         audit_events,
         banner,
+        oldest_shown_id,
+        hidden_messages: total_msgs - start_idx,
     }
 }
 

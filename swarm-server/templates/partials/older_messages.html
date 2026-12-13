@@ -1,0 +1,18 @@
+{% if hidden_messages > 0 %}
+  {% if let Some(oldest) = oldest_shown_id %}
+  <button type="button"
+          class="secondary load-more"
+          hx-get="/ui/partials/problems/{{ problem_id }}/messages?before={{ oldest }}&limit=50"
+          hx-swap="outerHTML">
+    Load earlier messages ({{ hidden_messages }} older)
+  </button>
+  {% endif %}
+{% endif %}
+{% for m in messages %}
+<div class="subcard">
+  <div class="muted">
+    <strong>{{ m.sender }}</strong>{% if m.blocking %} [blocking]{% endif %} &middot; {{ m.created_at }}
+  </div>
+  <div>{{ m.body }}</div>
+</div>
+{% endfor %}

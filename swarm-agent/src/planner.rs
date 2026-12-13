@@ -60,9 +60,17 @@ pub async fn run_planner_turn(
         }
     };
 
+    let home_rel = std::path::PathBuf::from(&problem_id.0).join("planner");
+    let session_marker = cfg
+        .sandbox()
+        .scratch_dir
+        .join("sessions")
+        .join(&home_rel)
+        .join(".initialized");
+    let resuming_session = turn > 1 && session_marker.exists();
     let capabilities = cfg.capabilities();
     let sys_prompt = planner_system_prompt(&capabilities, cfg.available_worker_models());
-    let turn_prompt = planner_turn_prompt(&view, &claimed);
+    let turn_prompt = planner_turn_prompt(&view, &claimed, resuming_session);
     let schema = planner_output_schema();
     let run_id = format!("plan-{}-t{turn}-{}", problem_id.0, Uuid::now_v7());
     let tool_audit_hook = (cfg.harness().kind == HarnessKind::Codex)
@@ -80,6 +88,9 @@ pub async fn run_planner_turn(
             secrets,
             project_dir: cfg.project_dir(),
             project_access: FsAccessMode::ReadOnly,
+            preserved_home_rel: Some(&home_rel),
+            session_id: Some(&problem_id.0),
+            resume_session: resuming_session,
             output_schema: Some(&schema),
             planner_capabilities: Some(&capabilities),
             system_prompt: Some(&sys_prompt),
@@ -152,6 +163,9 @@ pub async fn run_planner_turn(
                     }
                     _ => return Err(err),
                 }
+            }
+            if !resuming_session {
+                let _ = tokio::fs::write(&session_marker, b"1").await;
             }
             tracing::info!(problem = %problem_id.0, turn, elapsed_ms = turn_started.elapsed().as_millis() as u64, "completed planner turn");
         }
