@@ -34,22 +34,30 @@
       <div class="row-3">
         <label>
           Max Planner Turns
-          <input type="number" name="max_planner_turns" min="1"
-                 {% if let Some(max) = limits.max_turns_max %}max="{{ max }}"{% endif %}
-                 placeholder="policy default" />
+          <input type="number" name="max_planner_turns"
+                 min="{% if let Some(min) = limits.max_turns.min %}{{ min }}{% else %}1{% endif %}"
+                 {% if let Some(max) = limits.max_turns.max %}max="{{ max }}"{% endif %}
+                 {% if limits.max_turns.locked %}disabled{% endif %}
+                 placeholder="{{ limits.max_turns.default }}" />
+          <span class="muted">{{ limits.max_turns.bounds_label }}</span>
         </label>
         <label>
           Max Parallel Workers
-          <input type="number" name="max_parallel_workers" min="1"
-                 {% if let Some(max) = limits.max_workers_max %}max="{{ max }}"{% endif %}
-                 placeholder="policy default" />
+          <input type="number" name="max_parallel_workers"
+                 min="{% if let Some(min) = limits.max_workers.min %}{{ min }}{% else %}1{% endif %}"
+                 {% if let Some(max) = limits.max_workers.max %}max="{{ max }}"{% endif %}
+                 {% if limits.max_workers.locked %}disabled{% endif %}
+                 placeholder="{{ limits.max_workers.default }}" />
+          <span class="muted">{{ limits.max_workers.bounds_label }}</span>
         </label>
         <label>
           Task Timeout (secs)
           <input type="number" name="task_timeout_secs"
-                 {% if let Some(min) = limits.timeout_min %}min="{{ min }}"{% endif %}
-                 {% if let Some(max) = limits.timeout_max %}max="{{ max }}"{% endif %}
-                 placeholder="policy default" />
+                 {% if let Some(min) = limits.timeout.min %}min="{{ min }}"{% endif %}
+                 {% if let Some(max) = limits.timeout.max %}max="{{ max }}"{% endif %}
+                 {% if limits.timeout.locked %}disabled{% endif %}
+                 placeholder="{{ limits.timeout.default }}" />
+          <span class="muted">{{ limits.timeout.bounds_label }}</span>
         </label>
       </div>
       <button type="submit">Launch Problem</button>

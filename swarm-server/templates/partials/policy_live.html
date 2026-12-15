@@ -10,6 +10,7 @@
     <span class="badge">Upstream mTLS: {% if live.require_upstream_mtls %}required{% else %}off{% endif %}</span>
     <span class="badge">Workers: {{ live.limits.workers_default }} (max {{ live.limits.workers_max }})</span>
     <span class="badge">Turns: {{ live.limits.turns_default }} (max {{ live.limits.turns_max }})</span>
+    <span class="badge">Timeout: {{ live.limits.timeout_default }}s (max {{ live.limits.timeout_max }}s)</span>
   </div>
 </div>
 

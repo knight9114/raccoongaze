@@ -2,7 +2,13 @@
   <label>
     Orchestrator (Planner) Model
     <select name="planner_model">
-      <option value="">Policy default</option>
+      <option value="">
+        {% if let Some(def) = node_opts.planner_default_model %}
+        Node default ({{ def }})
+        {% else %}
+        Select a model (no node default)
+        {% endif %}
+      </option>
       {% for m in node_opts.planner_models %}
       <option value="{{ m }}">{{ m }}</option>
       {% endfor %}
@@ -12,7 +18,7 @@
     <div class="field-label">Worker Model(s)</div>
     <div class="checks">
       {% if node_opts.worker_models.is_empty() %}
-      <span class="muted">No enabled worker models on this node; policy default applies.</span>
+      <span class="muted">No enabled worker models available for this node.</span>
       {% else %}
       {% for m in node_opts.worker_models %}
       <label class="inline-check">
@@ -22,5 +28,8 @@
       {% endfor %}
       {% endif %}
     </div>
+    {% if !node_opts.worker_models.is_empty() %}
+    <div class="muted">Leave unchecked to allow all {{ node_opts.worker_models.len() }} enabled worker model(s).</div>
+    {% endif %}
   </div>
 </div>

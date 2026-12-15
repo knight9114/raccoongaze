@@ -264,6 +264,10 @@ async fn ui_problems_flow_and_admin_allowlist_enforcement() {
         .unwrap();
     assert!(probs_html.contains("New Problem"));
     assert!(probs_html.contains("analyst@localhost"));
+    assert!(probs_html.contains("Default: 20 (min 1, max 50)"));
+    assert!(probs_html.contains("Default: 4 (min 1, max 8)"));
+    assert!(probs_html.contains("Default: 1800s (min 60s, max 21600s)"));
+    assert!(probs_html.contains("Node default (inkling-2-mini)"));
 
     let policy_html = admin_http
         .get(format!("{base_ui}/policy"))

@@ -59,15 +59,23 @@ struct NodeOption {
 }
 
 struct NodeModelOptions {
+    planner_default_model: Option<String>,
     planner_models: Vec<String>,
     worker_models: Vec<String>,
 }
 
+struct ScalarLimitHint {
+    default: u64,
+    min: Option<u64>,
+    max: Option<u64>,
+    locked: bool,
+    bounds_label: String,
+}
+
 struct LimitsHint {
-    max_turns_max: Option<u64>,
-    max_workers_max: Option<u64>,
-    timeout_min: Option<u64>,
-    timeout_max: Option<u64>,
+    max_turns: ScalarLimitHint,
+    max_workers: ScalarLimitHint,
+    timeout: ScalarLimitHint,
 }
 
 #[derive(Template)]
@@ -187,10 +195,9 @@ pub async fn problems_page<S: SwarmStore>(
     let selected_node = nodes.first();
     let node_opts = compute_node_model_options(&policy, selected_node);
     let limits = LimitsHint {
-        max_turns_max: scalar_max(&policy.problems.max_planner_turns),
-        max_workers_max: scalar_max(&policy.problems.max_parallel_workers),
-        timeout_min: scalar_min(&policy.problems.task_timeout_secs),
-        timeout_max: scalar_max(&policy.problems.task_timeout_secs),
+        max_turns: scalar_limit_hint(&policy.problems.max_planner_turns, ""),
+        max_workers: scalar_limit_hint(&policy.problems.max_parallel_workers, ""),
+        timeout: scalar_limit_hint(&policy.problems.task_timeout_secs, "s"),
     };
 
     let node_list = nodes
@@ -621,6 +628,13 @@ fn compute_node_model_options(
 ) -> NodeModelOptions {
     let planner_models = legal_models_for_role(policy, AgentRole::Planner);
     let policy_workers = legal_models_for_role(policy, AgentRole::Worker);
+    let planner_default_model = node.and_then(|n| {
+        n.profile
+            .planner
+            .model
+            .as_ref()
+            .map(|m| m.0.clone())
+    });
 
     let worker_models = match node {
         Some(n) if !n.profile.worker.inherit_policy_models => policy_workers
@@ -631,6 +645,7 @@ fn compute_node_model_options(
     };
 
     NodeModelOptions {
+        planner_default_model,
         planner_models,
         worker_models,
     }
@@ -658,19 +673,39 @@ fn legal_models_for_role(policy: &AdminPolicy, role: AgentRole) -> Vec<String> {
         .collect()
 }
 
-fn scalar_min(rule: &ScalarPolicy<u64>) -> Option<u64> {
+fn scalar_limit_hint(rule: &ScalarPolicy<u64>, unit: &str) -> ScalarLimitHint {
     match rule {
-        ScalarPolicy::Locked { value } => Some(*value),
-        ScalarPolicy::Bounded { min, .. } => *min,
-        ScalarPolicy::Default { .. } => None,
-    }
-}
-
-fn scalar_max(rule: &ScalarPolicy<u64>) -> Option<u64> {
-    match rule {
-        ScalarPolicy::Locked { value } => Some(*value),
-        ScalarPolicy::Bounded { max, .. } => *max,
-        ScalarPolicy::Default { .. } => None,
+        ScalarPolicy::Locked { value } => ScalarLimitHint {
+            default: *value,
+            min: Some(*value),
+            max: Some(*value),
+            locked: true,
+            bounds_label: format!("Locked at {value}{unit}"),
+        },
+        ScalarPolicy::Bounded { default, min, max } => {
+            let bounds_label = match (min, max) {
+                (Some(lo), Some(hi)) => {
+                    format!("Default: {default}{unit} (min {lo}{unit}, max {hi}{unit})")
+                }
+                (Some(lo), None) => format!("Default: {default}{unit} (min {lo}{unit})"),
+                (None, Some(hi)) => format!("Default: {default}{unit} (max {hi}{unit})"),
+                (None, None) => format!("Default: {default}{unit}"),
+            };
+            ScalarLimitHint {
+                default: *default,
+                min: *min,
+                max: *max,
+                locked: false,
+                bounds_label,
+            }
+        }
+        ScalarPolicy::Default { value } => ScalarLimitHint {
+            default: *value,
+            min: None,
+            max: None,
+            locked: false,
+            bounds_label: format!("Default: {value}{unit}"),
+        },
     }
 }
 

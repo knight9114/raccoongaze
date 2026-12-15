@@ -617,7 +617,7 @@ async fn load_policy_live<S: SwarmStore>(
                 base_url: spec
                     .base_url
                     .clone()
-                    .unwrap_or_else(|| "(default)".into()),
+                    .unwrap_or_else(|| format!("default ({})", policy.models.default_base_url)),
             }
         })
         .collect();
