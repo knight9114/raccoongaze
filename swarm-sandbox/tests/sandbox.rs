@@ -154,6 +154,7 @@ async fn proxy_enforces_ephemeral_auth_swaps_llm_keys_and_streams_sse() {
 
     let upstream = ResolvedUpstream {
         base_url: format!("http://127.0.0.1:{}/v1", mock_llm.addr.port()),
+        tls_server_name: None,
         require_mtls: false,
         identity: None,
         api_key_source: ApiKeySource::HostLocal,
@@ -231,6 +232,7 @@ async fn proxy_routes_mcp_injects_raw_header_and_blocks_disallowed_tools() {
 
     let upstream = ResolvedUpstream {
         base_url: format!("http://127.0.0.1:{}/v1", mock_llm.addr.port()),
+        tls_server_name: None,
         require_mtls: false,
         identity: None,
         api_key_source: ApiKeySource::None,
@@ -522,6 +524,7 @@ async fn spawn_sandbox_rejects_symlink_escape_to_system_dir() {
     let model = ModelId("local-model".into());
     let upstream = ResolvedUpstream {
         base_url: "http://127.0.0.1:1".into(),
+        tls_server_name: None,
         require_mtls: false,
         identity: None,
         api_key_source: ApiKeySource::None,

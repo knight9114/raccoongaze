@@ -116,6 +116,9 @@ pub struct HostModelConfig {
     pub max_fs_access_mode: Option<FsAccessMode>,
     #[serde(default)]
     pub base_url: Option<String>,
+    /// Optional expected TLS certificate hostname when `base_url` is an SSH-forwarded loopback URL.
+    #[serde(default)]
+    pub tls_server_name: Option<String>,
     #[serde(default)]
     pub has_local_api_key: bool,
 }

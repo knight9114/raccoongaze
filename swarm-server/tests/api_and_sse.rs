@@ -66,6 +66,7 @@ async fn start_test_server(broadcast_capacity: usize) -> TestServer {
                 max: Some(FsAccessMode::ReadWrite),
             },
             base_url: None,
+            tls_server_name: None,
             api_key_ref: None,
         },
     );

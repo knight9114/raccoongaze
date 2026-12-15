@@ -59,7 +59,9 @@ impl ControlPlaneClient {
         let base_url = format!("{}/api/v1", server_url.into().trim_end_matches('/'));
 
         let tls_cfg = match mtls_identity {
-            Some((identity, secrets)) => build_upstream_client_tls(true, Some(identity), secrets)?,
+            Some((identity, secrets)) => {
+                build_upstream_client_tls(true, Some(identity), secrets, None)?
+            }
             None => None,
         };
 

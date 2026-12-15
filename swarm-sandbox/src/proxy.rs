@@ -179,6 +179,7 @@ pub async fn start_sandbox_proxy(
         upstream.require_mtls,
         upstream.identity.as_ref(),
         secrets,
+        upstream.tls_server_name.as_deref(),
     )?;
 
     let (loopback_addr, llm_task) = spawn_forwarder(
@@ -212,7 +213,13 @@ pub async fn start_sandbox_proxy(
 
         let mcp_url = Url::parse(url).map_err(|_| SandboxError::InvalidBaseUrl(url.clone()))?;
         let mcp_token = resolve_mcp_token(&server.id, api_key_source, secrets)?;
-        let mcp_client = build_reqwest_client(&mcp_url, *require_mtls, identity.as_ref(), secrets)?;
+        let mcp_client = build_reqwest_client(
+            &mcp_url,
+            *require_mtls,
+            identity.as_ref(),
+            secrets,
+            None,
+        )?;
         let mcp_listener_token = generate_random_token();
 
         let (mcp_addr, mcp_task) = spawn_forwarder(
@@ -499,6 +506,7 @@ fn build_reqwest_client(
     require_mtls: bool,
     identity: Option<&swarm_core::config::host::IdentityProfile>,
     secrets: &HostSecrets,
+    tls_server_name: Option<&str>,
 ) -> Result<reqwest::Client, SandboxError> {
     let mut builder = reqwest::Client::builder()
         .connect_timeout(std::time::Duration::from_secs(15))
@@ -508,7 +516,9 @@ fn build_reqwest_client(
     if is_loopback_url(upstream_url) {
         builder = builder.no_proxy();
     }
-    if let Some(tls_cfg) = build_upstream_client_tls(require_mtls, identity, secrets)? {
+    if let Some(tls_cfg) =
+        build_upstream_client_tls(require_mtls, identity, secrets, tls_server_name)?
+    {
         builder = builder.tls_backend_preconfigured(tls_cfg);
     }
     Ok(builder.build()?)

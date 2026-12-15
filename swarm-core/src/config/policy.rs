@@ -23,6 +23,10 @@ pub struct AdminPolicy {
 #[serde(deny_unknown_fields)]
 pub struct ModelsPolicy {
     pub default_base_url: String,
+    /// Optional expected TLS certificate hostname when tunneling over loopback/SSH
+    /// (e.g., `"llm.official.corp"` when `base_url` is `"https://127.0.0.1:9443/v1"`).
+    #[serde(default)]
+    pub default_tls_server_name: Option<String>,
     /// Fail-closed allowlist of permitted upstream LLM hostnames or URL prefixes.
     pub allowed_upstreams: BTreeSet<AllowedUpstream>,
     /// Admin-only invariant: require host proxy to present client mTLS certs upstream.
@@ -45,6 +49,9 @@ pub struct ModelSpec {
     pub fs_access_mode: ScalarPolicy<FsAccessMode>,
     #[serde(default)]
     pub base_url: Option<String>,
+    /// Optional expected TLS certificate hostname override for this model.
+    #[serde(default)]
+    pub tls_server_name: Option<String>,
     /// Reference to an admin-managed secret rather than raw key material.
     #[serde(default)]
     pub api_key_ref: Option<SecretRef>,

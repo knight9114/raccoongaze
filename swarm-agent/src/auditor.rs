@@ -453,9 +453,13 @@ fn build_auditor_http_client(
     secrets: &HostSecrets,
 ) -> Result<Client, AgentError> {
     ensure_rustls_provider();
-    let tls_cfg =
-        build_upstream_client_tls(upstream.require_mtls, upstream.identity.as_ref(), secrets)
-            .map_err(|e| AgentError::ConfigValidation(format!("auditor TLS setup failed: {e}")))?;
+    let tls_cfg = build_upstream_client_tls(
+        upstream.require_mtls,
+        upstream.identity.as_ref(),
+        secrets,
+        upstream.tls_server_name.as_deref(),
+    )
+    .map_err(|e| AgentError::ConfigValidation(format!("auditor TLS setup failed: {e}")))?;
 
     let mut builder = Client::builder()
         .connect_timeout(Duration::from_secs(CONNECT_TIMEOUT_SECS))
@@ -599,6 +603,7 @@ struct AuditorClientKey {
     is_loopback: bool,
     ca_bundle_path: Option<PathBuf>,
     pfx_path: Option<PathBuf>,
+    tls_server_name: Option<String>,
 }
 
 #[derive(Default)]
@@ -617,6 +622,7 @@ impl AuditorClientCache {
             is_loopback: is_loopback_base_url(&upstream.base_url),
             ca_bundle_path: upstream.identity.as_ref().map(|i| i.ca_bundle_path.clone()),
             pfx_path: upstream.identity.as_ref().map(|i| i.pfx_path.clone()),
+            tls_server_name: upstream.tls_server_name.clone(),
         };
 
         if let Some(existing) = self
@@ -807,6 +813,7 @@ mod tests {
         let model = ModelId("inkling-2-mini".into());
         let upstream = ResolvedUpstream {
             base_url: base_url.clone(),
+            tls_server_name: None,
             require_mtls: false,
             identity: None,
             api_key_source: ApiKeySource::None,
@@ -854,6 +861,7 @@ mod tests {
         let model = ModelId("inkling-2-mini".into());
         let upstream = ResolvedUpstream {
             base_url,
+            tls_server_name: None,
             require_mtls: false,
             identity: None,
             api_key_source: ApiKeySource::None,
@@ -876,6 +884,7 @@ mod tests {
             spawn_scripted_http_server(|_| (401, "", r#"{"error":"unauthorized"}"#)).await;
         let upstream401 = ResolvedUpstream {
             base_url: auth_err_url,
+            tls_server_name: None,
             require_mtls: false,
             identity: None,
             api_key_source: ApiKeySource::None,
@@ -911,6 +920,7 @@ mod tests {
         let model = ModelId("inkling-2-mini".into());
         let upstream = ResolvedUpstream {
             base_url,
+            tls_server_name: None,
             require_mtls: false,
             identity: None,
             api_key_source: ApiKeySource::None,
@@ -1045,6 +1055,7 @@ mod tests {
         };
         let upstream = ResolvedUpstream {
             base_url: format!("https://127.0.0.1:{}/v1", addr.port()),
+            tls_server_name: None,
             require_mtls: true,
             identity: Some(identity),
             api_key_source: ApiKeySource::None,
@@ -1067,5 +1078,148 @@ mod tests {
         .unwrap();
         assert_eq!(out.decision, AuditDecision::Approved);
         let _ = server_task.await;
+    }
+
+    #[tokio::test]
+    async fn direct_http_auditor_verifies_tls_server_name_override_over_loopback() {
+        ensure_rustls_provider();
+        let dir = TempDir::new().unwrap();
+
+        let mut ca_params = CertificateParams::default();
+        ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        ca_params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+        ca_params
+            .distinguished_name
+            .push(DnType::CommonName, "Corp CA");
+        let ca_key = KeyPair::generate().unwrap();
+        let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+
+        // Server cert ONLY contains the official corporate hostname SAN (no 127.0.0.1 SAN)
+        let mut srv_params = CertificateParams::new(vec!["llm.official.corp".into()]).unwrap();
+        srv_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+        let srv_key = KeyPair::generate().unwrap();
+        let srv_cert = srv_params.signed_by(&srv_key, &ca_cert, &ca_key).unwrap();
+
+        let mut cli_params = CertificateParams::default();
+        cli_params
+            .distinguished_name
+            .push(DnType::CommonName, "auditor-client");
+        cli_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
+        let cli_key = KeyPair::generate().unwrap();
+        let cli_cert = cli_params.signed_by(&cli_key, &ca_cert, &ca_key).unwrap();
+
+        let ca_path: PathBuf = dir.path().join("ca.pem");
+        std::fs::write(&ca_path, ca_cert.pem()).unwrap();
+
+        let pfx_path: PathBuf = dir.path().join("client.pfx");
+        let mut ks = p12_keystore::KeyStore::new();
+        let pkey = p12_keystore::PrivateKey::from_der(&cli_key.serialize_der()).unwrap();
+        let entry = p12_keystore::PrivateKeyChain::new(
+            "client-key",
+            pkey,
+            vec![p12_keystore::Certificate::from_der(cli_cert.der().as_ref()).unwrap()],
+        );
+        ks.add_entry(
+            "client",
+            p12_keystore::KeyStoreEntry::PrivateKeyChain(entry),
+        );
+        std::fs::write(&pfx_path, ks.writer("secret-pass").write().unwrap()).unwrap();
+
+        let mut roots = RootCertStore::empty();
+        roots.add(ca_cert.der().clone()).unwrap();
+        let verifier = WebPkiClientVerifier::builder(Arc::new(roots))
+            .build()
+            .unwrap();
+        let srv_cfg = rustls::ServerConfig::builder()
+            .with_client_cert_verifier(verifier)
+            .with_single_cert(
+                vec![srv_cert.der().clone(), ca_cert.der().clone()],
+                rustls_pki_types::PrivateKeyDer::Pkcs8(rustls_pki_types::PrivatePkcs8KeyDer::from(
+                    srv_key.serialize_der(),
+                )),
+            )
+            .unwrap();
+        let acceptor = TlsAcceptor::from(Arc::new(srv_cfg));
+
+        let listener = TcpListener::bind(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            loop {
+                let Ok((tcp, _)) = listener.accept().await else {
+                    break;
+                };
+                let acceptor = acceptor.clone();
+                tokio::spawn(async move {
+                    if let Ok(mut tls) = acceptor.accept(tcp).await {
+                        let mut buf = [0u8; 2048];
+                        let _ = tls.read(&mut buf).await;
+                        let body = r#"{"choices":[{"message":{"role":"assistant","content":"{\"verdict\":\"approved\"}"}}]}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = tls.write_all(resp.as_bytes()).await;
+                        let _ = tls.shutdown().await;
+                    }
+                });
+            }
+        });
+
+        let model = ModelId("corp-model".into());
+        let identity = IdentityProfile {
+            ca_bundle_path: ca_path,
+            pfx_path,
+        };
+        let secrets = HostSecrets {
+            pfx_password: Some(SecretString::new("secret-pass")),
+            ..Default::default()
+        };
+        let cache = AuditorClientCache::default();
+        let base_url = format!("https://127.0.0.1:{}/v1", addr.port());
+
+        // 1. Without tls_server_name -> fails SAN check against 127.0.0.1
+        let no_override = ResolvedUpstream {
+            base_url: base_url.clone(),
+            tls_server_name: None,
+            require_mtls: true,
+            identity: Some(identity.clone()),
+            api_key_source: ApiKeySource::None,
+        };
+        assert!(
+            run_direct_http_audit(&cache, &model, &no_override, &secrets, "check")
+                .await
+                .is_err()
+        );
+
+        // 2. With mismatched tls_server_name -> fails SAN check
+        let wrong_override = ResolvedUpstream {
+            base_url: base_url.clone(),
+            tls_server_name: Some("wrong.official.corp".into()),
+            require_mtls: true,
+            identity: Some(identity.clone()),
+            api_key_source: ApiKeySource::None,
+        };
+        assert!(
+            run_direct_http_audit(&cache, &model, &wrong_override, &secrets, "check")
+                .await
+                .is_err()
+        );
+
+        // 3. With matching tls_server_name -> verifies chain + SAN and succeeds
+        let ok_override = ResolvedUpstream {
+            base_url,
+            tls_server_name: Some("llm.official.corp".into()),
+            require_mtls: true,
+            identity: Some(identity),
+            api_key_source: ApiKeySource::None,
+        };
+        let out = run_direct_http_audit(&cache, &model, &ok_override, &secrets, "check")
+            .await
+            .unwrap();
+        assert_eq!(out.decision, AuditDecision::Approved);
+
+        server_task.abort();
     }
 }

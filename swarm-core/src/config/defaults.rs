@@ -75,6 +75,7 @@ pub fn bootstrap_admin_policy(default_base_url: impl Into<String>) -> AdminPolic
         version: PolicyVersion(1),
         models: ModelsPolicy {
             default_base_url,
+            default_tls_server_name: None,
             allowed_upstreams,
             require_upstream_mtls: true,
             models: BTreeMap::new(),

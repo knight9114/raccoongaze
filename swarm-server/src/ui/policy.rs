@@ -378,11 +378,18 @@ pub async fn upsert_model_ui<S: SwarmStore>(
         description: form.description.trim().to_string(),
         fs_access_mode,
         base_url,
+        tls_server_name: None,
         api_key_ref,
     };
 
     mutate_and_publish(&state, &actor, |policy| {
-        policy.models.models.insert(ModelId(id.clone()), spec.clone());
+        let mut spec = spec.clone();
+        spec.tls_server_name = policy
+            .models
+            .models
+            .get(&ModelId(id.clone()))
+            .and_then(|m| m.tls_server_name.clone());
+        policy.models.models.insert(ModelId(id.clone()), spec);
         Ok(format!("Saved model '{id}'"))
     })
     .await

@@ -15,6 +15,7 @@ async fn spawn_hook_proxy(
     let model = ModelId("claude-opus".into());
     let upstream = ResolvedUpstream {
         base_url: "http://127.0.0.1:1".into(), // unused by /hook/* routes
+        tls_server_name: None,
         require_mtls: false,
         identity: None,
         api_key_source: ApiKeySource::None,

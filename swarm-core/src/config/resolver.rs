@@ -385,6 +385,11 @@ pub fn validate_admin_policy(policy: &AdminPolicy) -> Result<(), ConfigError> {
         &policy.models.allowed_upstreams,
         policy.version,
     )?;
+    if let Some(ref name) = policy.models.default_tls_server_name
+        && !name.trim().is_empty()
+    {
+        validate_tls_server_name(&ModelId("default_tls_server_name".into()), name)?;
+    }
 
     // 3. Per-model rules
     for (model_id, spec) in &policy.models.models {
@@ -404,6 +409,11 @@ pub fn validate_admin_policy(policy: &AdminPolicy) -> Result<(), ConfigError> {
                 &policy.models.allowed_upstreams,
                 policy.version,
             )?;
+        }
+        if let Some(ref name) = spec.tls_server_name
+            && !name.trim().is_empty()
+        {
+            validate_tls_server_name(model_id, name)?;
         }
     }
 
@@ -1512,50 +1522,52 @@ fn resolve_model_for_role<'a>(
     let host_model: Option<&HostModelConfig> = host.models.get(model);
     let policy_model: Option<&ModelSpec> = policy.models.models.get(model);
 
-    let (fs_policy, policy_base_url, policy_desc, api_key_ref) = match policy_model {
-        Some(spec) => {
-            if !spec.enabled {
-                return Err(ConfigError::ModelDisabled {
-                    model: model.clone(),
-                    policy_version: policy.version.0,
-                });
-            }
-            let permitted_roles = match &spec.allowed_roles {
-                SetPolicy::SubsetOf { default, allowed } => {
-                    if !default.is_subset(allowed) {
-                        return Err(ConfigError::InvalidPolicyBounds {
-                            field: "models.allowed_roles",
-                            policy_version: policy.version.0,
-                        });
-                    }
-                    allowed.clone()
+    let (fs_policy, policy_base_url, policy_tls_server_name, policy_desc, api_key_ref) =
+        match policy_model {
+            Some(spec) => {
+                if !spec.enabled {
+                    return Err(ConfigError::ModelDisabled {
+                        model: model.clone(),
+                        policy_version: policy.version.0,
+                    });
                 }
-                other => resolve_set("models.allowed_roles", policy.version, other, None)?,
-            };
-            if !permitted_roles.contains(&role) {
-                return Err(ConfigError::ModelRoleDisallowed {
-                    model: model.clone(),
-                    role,
-                    policy_version: policy.version.0,
-                });
+                let permitted_roles = match &spec.allowed_roles {
+                    SetPolicy::SubsetOf { default, allowed } => {
+                        if !default.is_subset(allowed) {
+                            return Err(ConfigError::InvalidPolicyBounds {
+                                field: "models.allowed_roles",
+                                policy_version: policy.version.0,
+                            });
+                        }
+                        allowed.clone()
+                    }
+                    other => resolve_set("models.allowed_roles", policy.version, other, None)?,
+                };
+                if !permitted_roles.contains(&role) {
+                    return Err(ConfigError::ModelRoleDisallowed {
+                        model: model.clone(),
+                        role,
+                        policy_version: policy.version.0,
+                    });
+                }
+                (
+                    &spec.fs_access_mode,
+                    spec.base_url.as_deref(),
+                    spec.tls_server_name.as_deref(),
+                    spec.description.as_str(),
+                    spec.api_key_ref.clone(),
+                )
             }
-            (
-                &spec.fs_access_mode,
-                spec.base_url.as_deref(),
-                spec.description.as_str(),
-                spec.api_key_ref.clone(),
-            )
-        }
-        None => {
-            if !policy.models.unlisted_allowed {
-                return Err(ConfigError::UnlistedModelDisallowed {
-                    model: model.clone(),
-                    policy_version: policy.version.0,
-                });
+            None => {
+                if !policy.models.unlisted_allowed {
+                    return Err(ConfigError::UnlistedModelDisallowed {
+                        model: model.clone(),
+                        policy_version: policy.version.0,
+                    });
+                }
+                (&policy.models.unlisted_fs_access_mode, None, None, "", None)
             }
-            (&policy.models.unlisted_fs_access_mode, None, "", None)
-        }
-    };
+        };
 
     let raw_url = host_model
         .and_then(|m| m.base_url.as_deref())
@@ -1569,6 +1581,18 @@ fn resolve_model_for_role<'a>(
         policy.version,
     )?;
 
+    let raw_tls_server_name = host_model
+        .and_then(|m| m.tls_server_name.as_deref())
+        .or(policy_tls_server_name)
+        .or(policy.models.default_tls_server_name.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let tls_server_name = match raw_tls_server_name {
+        Some(name) => Some(validate_tls_server_name(model, name)?),
+        None => None,
+    };
+
     let api_key_source = if host_model.is_some_and(|m| m.has_local_api_key) {
         ApiKeySource::HostLocal
     } else if let Some(key_ref) = api_key_ref {
@@ -1577,7 +1601,9 @@ fn resolve_model_for_role<'a>(
         ApiKeySource::None
     };
 
-    let identity = if policy.models.require_upstream_mtls {
+    let identity = if policy.models.require_upstream_mtls
+        || (base_url.starts_with("https://") && tls_server_name.is_some())
+    {
         Some(host.identity.clone())
     } else {
         None
@@ -1590,6 +1616,7 @@ fn resolve_model_for_role<'a>(
     Ok(ResolvedModelMeta {
         upstream: ResolvedUpstream {
             base_url,
+            tls_server_name,
             require_mtls: policy.models.require_upstream_mtls,
             identity,
             api_key_source,
@@ -1598,6 +1625,35 @@ fn resolve_model_for_role<'a>(
         fs_policy,
         host_fs_cap: host_model.and_then(|m| m.max_fs_access_mode),
     })
+}
+
+fn validate_tls_server_name(model: &ModelId, raw: &str) -> Result<String, ConfigError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.contains('/')
+        || trimmed.contains(':')
+        || trimmed.chars().any(char::is_whitespace)
+    {
+        return Err(ConfigError::InvalidUpstreamUrl {
+            model: model.clone(),
+            url: raw.to_string(),
+            reason: "tls_server_name must be a bare hostname or IPv4 address",
+        });
+    }
+    match Host::parse(trimmed) {
+        Ok(Host::Domain(d)) => Ok(d.to_ascii_lowercase()),
+        Ok(Host::Ipv4(ip)) => Ok(ip.to_string()),
+        Ok(Host::Ipv6(_)) => Err(ConfigError::InvalidUpstreamUrl {
+            model: model.clone(),
+            url: raw.to_string(),
+            reason: "IPv6 tls_server_name is disallowed (IPv4-only policy)",
+        }),
+        Err(_) => Err(ConfigError::InvalidUpstreamUrl {
+            model: model.clone(),
+            url: raw.to_string(),
+            reason: "invalid tls_server_name",
+        }),
+    }
 }
 
 fn worker_fs_ceiling(
@@ -1856,6 +1912,7 @@ mod tests {
                     max: Some(FsAccessMode::ReadWrite),
                 },
                 base_url: None,
+                tls_server_name: None,
                 api_key_ref: Some(SecretRef("CORP_CLAUDE_KEY".into())),
             },
         );
@@ -1871,6 +1928,7 @@ mod tests {
                     value: FsAccessMode::ReadOnly,
                 },
                 base_url: None,
+                tls_server_name: None,
                 api_key_ref: None,
             },
         );
@@ -1879,6 +1937,7 @@ mod tests {
             version: PolicyVersion(10),
             models: ModelsPolicy {
                 default_base_url: "https://api.official.corporate.com/v1".into(),
+                default_tls_server_name: None,
                 allowed_upstreams: BTreeSet::from([
                     AllowedUpstream {
                         scheme: AllowedScheme::HttpsOnly,
@@ -2024,6 +2083,7 @@ mod tests {
                 description: None,
                 max_fs_access_mode: None,
                 base_url: None,
+                tls_server_name: None,
                 has_local_api_key: false,
             },
         );
@@ -2033,6 +2093,7 @@ mod tests {
                 description: None,
                 max_fs_access_mode: None,
                 base_url: Some("http://127.0.0.1:11434/v1".into()),
+                tls_server_name: None,
                 has_local_api_key: true,
             },
         );

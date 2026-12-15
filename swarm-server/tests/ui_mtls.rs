@@ -136,6 +136,7 @@ async fn seed_store_and_node(store: &SqliteStore, ca_path: PathBuf, key_path: Pa
                 max: Some(FsAccessMode::ReadWrite),
             },
             base_url: None,
+            tls_server_name: None,
             api_key_ref: None,
         },
     );

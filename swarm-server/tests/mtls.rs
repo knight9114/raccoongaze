@@ -261,6 +261,7 @@ async fn mtls_enforces_user_allowlist_and_derives_created_by_from_cert_email() {
                 max: Some(FsAccessMode::ReadWrite),
             },
             base_url: None,
+            tls_server_name: None,
             api_key_ref: None,
         },
     );

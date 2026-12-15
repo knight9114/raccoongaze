@@ -32,6 +32,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // 1. Start the real ephemeral IPv4 TLS proxy pointing at local llama-server
     let upstream = ResolvedUpstream {
         base_url,
+        tls_server_name: None,
         require_mtls: false,
         identity: None,
         api_key_source: ApiKeySource::None,

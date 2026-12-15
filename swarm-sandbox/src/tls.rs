@@ -11,8 +11,12 @@ use rcgen::{
     KeyPair, KeyUsagePurpose, SanType,
 };
 use rustls::{
-    ClientConfig, RootCertStore, ServerConfig,
-    pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer},
+    ClientConfig, DigitallySignedStruct, RootCertStore, ServerConfig, SignatureScheme,
+    client::{
+        WebPkiServerVerifier,
+        danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
+    },
+    pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime},
 };
 
 use swarm_core::config::host::HostSecrets;
@@ -25,6 +29,55 @@ pub fn ensure_rustls_provider() {
     INSTALL_CRYPTO_PROVIDER.call_once(|| {
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     });
+}
+
+/// Delegates full WebPKI chain, validity, and signature verification to `rustls`,
+/// substituting a configured `ServerName` for SAN matching (for SSH-tunneled loopback proxies).
+#[derive(Debug)]
+struct OverrideNameServerVerifier {
+    inner: Arc<dyn ServerCertVerifier>,
+    expected_name: ServerName<'static>,
+}
+
+impl ServerCertVerifier for OverrideNameServerVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        ocsp_response: &[u8],
+        now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        self.inner.verify_server_cert(
+            end_entity,
+            intermediates,
+            &self.expected_name,
+            ocsp_response,
+            now,
+        )
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        self.inner.verify_tls12_signature(message, cert, dss)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        self.inner.verify_tls13_signature(message, cert, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.inner.supported_verify_schemes()
+    }
 }
 
 /// Output of ephemeral loopback TLS generation.
@@ -80,21 +133,24 @@ pub fn generate_ephemeral_loopback_tls() -> Result<EphemeralLoopbackTls, Sandbox
     })
 }
 
-/// Builds the host-side upstream `rustls::ClientConfig` using the corporate CA bundle
-/// and (when `upstream.require_mtls` is true) the analyst's `.pfx` client identity.
+/// Builds the host-side upstream `rustls::ClientConfig` using the corporate CA bundle,
+/// optional `tls_server_name` SAN override (for SSH-forwarded endpoints), and (when
+/// `require_mtls` is true) the analyst's `.pfx` client identity.
 pub fn build_upstream_client_tls(
     require_mtls: bool,
     identity: Option<&swarm_core::config::host::IdentityProfile>,
     secrets: &HostSecrets,
+    tls_server_name: Option<&str>,
 ) -> Result<Option<ClientConfig>, SandboxError> {
     ensure_rustls_provider();
 
     let Some(identity) = identity else {
-        if !require_mtls {
+        if !require_mtls && tls_server_name.is_none() {
             return Ok(None);
         }
         return Err(SandboxError::Tls(
-            "upstream requires mTLS but IdentityProfile is None".into(),
+            "upstream requires mTLS or tls_server_name verification, but IdentityProfile is None"
+                .into(),
         ));
     };
 
@@ -114,11 +170,25 @@ pub fn build_upstream_client_tls(
         )));
     }
 
+    let client_builder = if let Some(override_name) = tls_server_name {
+        let expected_name = ServerName::try_from(override_name.to_string()).map_err(|e| {
+            SandboxError::Tls(format!("invalid tls_server_name '{override_name}': {e}"))
+        })?;
+        let inner = WebPkiServerVerifier::builder(Arc::new(root_store))
+            .build()
+            .map_err(|e| SandboxError::Tls(format!("failed to build server verifier: {e}")))?;
+        ClientConfig::builder()
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(OverrideNameServerVerifier {
+                inner,
+                expected_name,
+            }))
+    } else {
+        ClientConfig::builder().with_root_certificates(root_store)
+    };
+
     if !require_mtls {
-        let cfg = ClientConfig::builder()
-            .with_root_certificates(root_store)
-            .with_no_client_auth();
-        return Ok(Some(cfg));
+        return Ok(Some(client_builder.with_no_client_auth()));
     }
 
     let pfx_bytes = std::fs::read(&identity.pfx_path)?;
@@ -151,8 +221,7 @@ pub fn build_upstream_client_tls(
     let client_key =
         PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_chain.key().as_der().to_vec()));
 
-    let cfg = ClientConfig::builder()
-        .with_root_certificates(root_store)
+    let cfg = client_builder
         .with_client_auth_cert(client_certs, client_key)
         .map_err(|e| SandboxError::Tls(format!("invalid mTLS client cert/key: {e}")))?;
 

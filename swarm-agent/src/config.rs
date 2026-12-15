@@ -79,6 +79,8 @@ pub struct HostModelFile {
     #[serde(default)]
     pub base_url: Option<String>,
     #[serde(default)]
+    pub tls_server_name: Option<String>,
+    #[serde(default)]
     pub api_key: Option<SecretString>,
     #[serde(default)]
     pub api_key_env: Option<String>,
@@ -190,6 +192,7 @@ impl HostConfigFile {
                     description: cfg.description,
                     max_fs_access_mode: cfg.max_fs_access_mode,
                     base_url: cfg.base_url,
+                    tls_server_name: cfg.tls_server_name,
                     has_local_api_key,
                 },
             );

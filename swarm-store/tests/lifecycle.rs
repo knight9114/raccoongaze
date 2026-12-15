@@ -52,6 +52,7 @@ fn test_policy_v1() -> AdminPolicy {
                 max: Some(FsAccessMode::ReadWrite),
             },
             base_url: None,
+            tls_server_name: None,
             api_key_ref: None,
         },
     );
@@ -104,6 +105,7 @@ fn test_host_profile() -> HostProfile {
                 description: None,
                 max_fs_access_mode: None,
                 base_url: None,
+                tls_server_name: None,
                 has_local_api_key: true,
             },
         )]),

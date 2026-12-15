@@ -63,8 +63,12 @@ pub enum ApiKeySource {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResolvedUpstream {
     pub base_url: String,
+    /// Optional expected certificate DNS name/IP when connecting through an SSH tunnel
+    /// or local loopback forwarder whose URL host does not match the upstream cert SAN.
+    #[serde(default)]
+    pub tls_server_name: Option<String>,
     pub require_mtls: bool,
-    /// Non-secret cert/bundle paths on the analyst host (`None` only when mTLS is off).
+    /// Non-secret cert/bundle paths on the analyst host (`None` only when mTLS is off and no TLS override is active).
     pub identity: Option<IdentityProfile>,
     pub api_key_source: ApiKeySource,
 }
