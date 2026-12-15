@@ -23,7 +23,7 @@ use swarm_store::{AuditPhase, NewAuditEvent};
 use crate::client::ControlPlaneClient;
 use crate::errors::AgentError;
 use crate::prompts::{
-    audit_decision_schema, auditor_system_prompt, parse_strict_json_output, pre_task_audit_prompt,
+    audit_decision_schema, auditor_system_prompt, parse_audit_decision, pre_task_audit_prompt,
     runtime_tool_audit_prompt,
 };
 
@@ -424,7 +424,7 @@ async fn run_direct_http_audit(
             structured,
             is_error: false,
         };
-        let decision: AuditDecision = parse_strict_json_output(&harness_result)?;
+        let decision: AuditDecision = parse_audit_decision(&harness_result)?;
 
         return Ok(AuditOutcome {
             decision,

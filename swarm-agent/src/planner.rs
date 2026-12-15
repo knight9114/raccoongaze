@@ -11,7 +11,7 @@ use crate::client::ControlPlaneClient;
 use crate::errors::AgentError;
 use crate::exec::{ExecOutcome, SandboxRunParams, read_only_guard_hook, run_sandboxed_harness};
 use crate::prompts::{
-    parse_structured_output, planner_output_schema, planner_system_prompt, planner_turn_prompt,
+    parse_planner_output, planner_output_schema, planner_system_prompt, planner_turn_prompt,
 };
 
 /// Handles `SseEvent::WakePlanner`: claims the next turn atomically, runs the Planner
@@ -107,8 +107,7 @@ pub async fn run_planner_turn(
             exit_code: Some(0),
             result: Some(res),
             stderr_tail,
-        }) => parse_structured_output::<PlannerOutput>(&res)
-            .map_err(|e| format!("{e}; stderr: {stderr_tail}")),
+        }) => parse_planner_output(&res).map_err(|e| format!("{e}; stderr: {stderr_tail}")),
         Ok(ExecOutcome::Completed {
             exit_code,
             stderr_tail,
