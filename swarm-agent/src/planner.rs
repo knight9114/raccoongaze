@@ -116,15 +116,21 @@ pub async fn run_planner_turn(
             ),
             Ok(ExecOutcome::Completed {
                 exit_code,
+                result,
                 stderr_tail,
                 usage,
-                ..
-            }) => (
-                Err(format!(
-                    "planner exited ({exit_code:?}) unsuccessfully or with no output; stderr: {stderr_tail}"
-                )),
-                usage,
-            ),
+            }) => {
+                let mut parts = vec![format!("planner exited ({exit_code:?})")];
+                if let Some(res) = &result
+                    && !res.text.trim().is_empty()
+                {
+                    parts.push(format!("output: {}", res.text.trim()));
+                }
+                if !stderr_tail.trim().is_empty() {
+                    parts.push(format!("stderr: {}", stderr_tail.trim()));
+                }
+                (Err(parts.join("; ")), usage)
+            }
             Ok(ExecOutcome::TimedOut {
                 timeout_secs,
                 usage,

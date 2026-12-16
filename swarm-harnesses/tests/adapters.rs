@@ -269,6 +269,33 @@ fn codex_prepare_stages_config_toml_approval_policy_and_output_schema() {
         Some("mcp-tmp-tok")
     );
 
+    // Resumed Codex sessions omit --sandbox and --add-dir (not accepted by `codex exec resume`)
+    let mut resumed_proxy = sample_proxy();
+    resumed_proxy.audit_endpoint = Some(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 18445));
+    resumed_proxy.audit_token = Some(SecretString::new("audit-tmp-tok"));
+
+    let resumed = adapter
+        .prepare(&HarnessRunRequest {
+            role: AgentRole::Planner,
+            model: &model,
+            fs_access: FsAccessMode::ReadOnly,
+            output_schema: Some(&schema),
+            planner_capabilities: None,
+            additional_mounts: &mounts,
+            mcp_servers: &[],
+            proxy: &resumed_proxy,
+            system_prompt: None,
+            prompt: "Continue.",
+            extra_path_dirs: &[],
+            sandbox_home: Path::new(SANDBOX_HOME_PATH),
+            session_id: Some("sess-1"),
+            resume_session: true,
+        })
+        .unwrap();
+    assert_eq!(&resumed.args[..4], ["exec", "resume", "--last", "--json"]);
+    assert!(!resumed.args.iter().any(|a| a == "--sandbox"));
+    assert!(!resumed.args.iter().any(|a| a == "--add-dir"));
+
     // Verify staged TOML parses cleanly and keeps the raw token out of config.toml
     let raw_toml = prepared
         .staged_ro_files
@@ -290,6 +317,10 @@ fn codex_prepare_stages_config_toml_approval_policy_and_output_schema() {
     assert_eq!(
         cfg["model_providers"]["swarm"]["wire_api"].as_str(),
         Some("responses")
+    );
+    assert_eq!(
+        cfg["model_providers"]["swarm"]["supports_websockets"].as_bool(),
+        Some(false)
     );
     assert_eq!(
         cfg["mcp_servers"]["docs-ro"]["url"].as_str(),

@@ -121,6 +121,7 @@ impl HarnessAdapter for CodexAdapter {
             toml::Value::String(CODEX_API_KEY_ENV.into()),
         );
         provider.insert("wire_api".into(), toml::Value::String("responses".into()));
+        provider.insert("supports_websockets".into(), toml::Value::Boolean(false));
 
         let mut providers = toml::map::Map::new();
         providers.insert("swarm".into(), toml::Value::Table(provider));
@@ -151,26 +152,28 @@ impl HarnessAdapter for CodexAdapter {
                 "resume".into(),
                 "--last".into(),
                 "--json".into(),
+                "--model".into(),
+                req.model.0.clone(),
+                "--skip-git-repo-check".into(),
             ]
         } else {
             let mut v = vec!["exec".into(), "--json".into()];
             if req.session_id.is_none() {
                 v.push("--ephemeral".into());
             }
+            v.extend([
+                "--model".into(),
+                req.model.0.clone(),
+                "--skip-git-repo-check".into(),
+                "--sandbox".into(),
+                "danger-full-access".into(),
+            ]);
+            for mount in req.additional_mounts {
+                v.push("--add-dir".into());
+                v.push(mount.path.to_string_lossy().into_owned());
+            }
             v
         };
-        args.extend([
-            "--model".into(),
-            req.model.0.clone(),
-            "--skip-git-repo-check".into(),
-            "--sandbox".into(),
-            "danger-full-access".into(),
-        ]);
-
-        for mount in req.additional_mounts {
-            args.push("--add-dir".into());
-            args.push(mount.path.to_string_lossy().into_owned());
-        }
 
         if let Some(schema) = req.output_schema {
             let schema_str = serde_json::to_string_pretty(schema).map_err(|e| {
@@ -290,13 +293,24 @@ impl HarnessAdapter for CodexAdapter {
                 events.push(HarnessEvent::TurnComplete);
                 events
             }
-            Some("turn.failed") | Some("error") => {
+            Some("turn.failed") | Some("error") | Some("response.failed") => {
                 let msg = val
                     .get("message")
-                    .or_else(|| val.get("error").and_then(|e| e.get("message")))
                     .and_then(Value::as_str)
-                    .unwrap_or("codex turn failed")
-                    .to_string();
+                    .or_else(|| val.get("error").and_then(Value::as_str))
+                    .or_else(|| {
+                        val.get("error")
+                            .and_then(|e| e.get("message"))
+                            .and_then(Value::as_str)
+                    })
+                    .or_else(|| {
+                        val.get("response")
+                            .and_then(|r| r.get("error"))
+                            .and_then(|e| e.get("message"))
+                            .and_then(Value::as_str)
+                    })
+                    .map(String::from)
+                    .unwrap_or_else(|| val.to_string());
                 vec![HarnessEvent::FinalOutput {
                     text: msg,
                     structured: None,
