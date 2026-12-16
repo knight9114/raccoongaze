@@ -1,0 +1,59 @@
+<article class="card">
+  <div class="card-header">
+    <h3>Collaborators</h3>
+    <span class="muted">
+      Host owner: <strong>{{ collab.owner_email }}</strong> &middot; Collaborators can view, message, and cancel tasks/problems.
+    </span>
+  </div>
+
+  {% if let Some(b) = collab.banner %}
+  <div class="{% if b.is_error %}alert{% else %}notice{% endif %}" style="margin-top: 0.5rem;">{{ b.message }}</div>
+  {% endif %}
+
+  {% if collab.collaborators.is_empty() %}
+  <p class="muted">No collaborators added yet.</p>
+  {% else %}
+  <table>
+    <thead>
+      <tr>
+        <th>Email</th>
+        <th>Added By</th>
+        <th>Added At</th>
+        {% if collab.can_manage %}<th>Action</th>{% endif %}
+      </tr>
+    </thead>
+    <tbody>
+      {% for c in collab.collaborators %}
+      <tr>
+        <td><code>{{ c.user_email }}</code></td>
+        <td class="muted">{{ c.added_by }}</td>
+        <td class="muted">{{ c.added_at }}</td>
+        {% if collab.can_manage %}
+        <td>
+          <form hx-post="/ui/problems/{{ collab.problem_id }}/collaborators/remove"
+                hx-target="#problem-collaborators"
+                hx-swap="innerHTML"
+                class="inline">
+            <input type="hidden" name="email" value="{{ c.user_email }}" />
+            <button type="submit" class="danger">Remove</button>
+          </form>
+        </td>
+        {% endif %}
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% endif %}
+
+  {% if collab.can_manage %}
+  <form hx-post="/ui/problems/{{ collab.problem_id }}/collaborators/add"
+        hx-target="#problem-collaborators"
+        hx-swap="innerHTML"
+        data-reset-on-success="true"
+        class="row"
+        style="margin-top: 0.75rem;">
+    <input type="email" name="email" placeholder="collaborator@corp.example.com" required />
+    <button type="submit">Add Collaborator</button>
+  </form>
+  {% endif %}
+</article>

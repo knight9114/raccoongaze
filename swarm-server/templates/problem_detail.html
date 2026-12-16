@@ -4,6 +4,10 @@
 
 {% include "partials/problem_live.html" %}
 
+<div id="problem-collaborators">
+  {% include "partials/problem_collaborators.html" %}
+</div>
+
 <article class="card composer-sticky">
   <form hx-post="/ui/problems/{{ live.problem_id }}/messages"
         hx-target="#problem-live"

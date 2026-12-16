@@ -7,8 +7,8 @@ pub use db::{open_in_memory_pool, open_sqlite_pool};
 pub use errors::StoreError;
 pub use sqlite::SqliteStore;
 pub use store::{
-    AuditEventRecord, AuditEventResult, AuditPhase, ClaimedPlannerTurn, NewAuditEvent, NodeSummary,
-    OutboxEnvelope, PlannerTurnResult, PolicyVersionSummary, ProblemDetailView,
-    ProblemMessageRecord, ProblemSummary, SwarmStore, TaskView, UsageBreakdownRow, UsageQuery,
-    UsageReport, WorkerClaimOutcome, WorkerCompletion,
+    AuditEventRecord, AuditEventResult, AuditPhase, ClaimedPlannerTurn, CollaboratorRecord,
+    NewAuditEvent, NodeSummary, OutboxEnvelope, PlannerTurnResult, PolicyVersionSummary,
+    ProblemAccessInfo, ProblemDetailView, ProblemMessageRecord, ProblemSummary, SwarmStore,
+    TaskView, UsageBreakdownRow, UsageQuery, UsageReport, WorkerClaimOutcome, WorkerCompletion,
 };

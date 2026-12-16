@@ -11,7 +11,7 @@
 {% for m in messages %}
 <div class="subcard">
   <div class="muted">
-    <strong>{{ m.sender }}</strong>{% if m.blocking %} [blocking]{% endif %} &middot; {{ m.created_at }}
+    <strong>{{ m.sender_label }}</strong>{% if m.blocking %} [blocking]{% endif %} &middot; {{ m.created_at }}
   </div>
   <div>{{ m.body }}</div>
 </div>

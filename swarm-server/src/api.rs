@@ -1,6 +1,6 @@
 use axum::extract::{Path, Query, State};
-use axum::http::{StatusCode, Method};
-use axum::routing::{get, post, put};
+use axum::http::{Method, StatusCode};
+use axum::routing::{delete, get, post, put};
 use axum::{Extension, Json, Router, middleware};
 use serde::{Deserialize, Serialize};
 
@@ -12,16 +12,17 @@ use swarm_core::config::primitives::{AgentRole, HostProfileHash, PolicyVersion};
 use swarm_core::protocol::{MessageId, NodeId, PlannerOutput, ProblemId, TaskId, TokenUsage};
 use swarm_store::store::{AuditEventResult, ClaimedPlannerTurn, PendingNodeWork, PlannerTurnResult};
 use swarm_store::{
-    NewAuditEvent, NodeSummary, PolicyVersionSummary, ProblemDetailView, ProblemSummary,
-    SwarmStore, UsageQuery, UsageReport, WorkerClaimOutcome, WorkerCompletion,
+    CollaboratorRecord, NewAuditEvent, NodeSummary, PolicyVersionSummary, ProblemDetailView,
+    ProblemSummary, SwarmStore, UsageQuery, UsageReport, WorkerClaimOutcome, WorkerCompletion,
 };
 
 use crate::errors::ApiError;
 use crate::sse::node_events_sse;
 use crate::state::AppState;
 use crate::tls::{
-    AuthenticatedClient, ensure_admin_user, ensure_can_register_node, ensure_node_owner,
-    ensure_user_allowed,
+    AuthenticatedClient, ensure_admin_user, ensure_can_register_node,
+    ensure_email_allowed_by_policy, ensure_node_owner, ensure_problem_access,
+    ensure_problem_manager, ensure_user_allowed,
 };
 
 pub fn api_router<S: SwarmStore + Clone + 'static>(state: AppState<S>) -> Router<AppState<S>> {
@@ -74,6 +75,14 @@ pub fn api_router<S: SwarmStore + Clone + 'static>(state: AppState<S>) -> Router
         .route(
             "/problems/{problem_id}/tasks/{task_id}/cancel",
             post(cancel_task::<S>),
+        )
+        .route(
+            "/problems/{problem_id}/collaborators",
+            get(list_collaborators::<S>).post(add_collaborator::<S>),
+        )
+        .route(
+            "/problems/{problem_id}/collaborators/{email}",
+            delete(remove_collaborator::<S>),
         )
         .route("/usage", get(get_usage_report::<S>))
         .route_layer(middleware::from_fn_with_state(
@@ -157,6 +166,12 @@ pub struct UsageQueryParams {
     pub limit: Option<i64>,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CollaboratorRequest {
+    pub email: String,
+}
+
 async fn get_latest_policy<S: SwarmStore>(
     State(state): State<AppState<S>>,
 ) -> Result<Json<AdminPolicy>, ApiError> {
@@ -234,57 +249,6 @@ async fn create_problem<S: SwarmStore>(
         .await?;
     state.hub.publish_all(outbox);
     Ok((StatusCode::CREATED, Json(agg)))
-}
-
-async fn get_problem_view<S: SwarmStore>(
-    State(state): State<AppState<S>>,
-    Extension(client): Extension<AuthenticatedClient>,
-    Path(problem_id): Path<ProblemId>,
-) -> Result<Json<ProblemDetailView>, ApiError> {
-    let target_node_id = state.store.problem_target_node(&problem_id).await?;
-    ensure_node_owner(&state.store, &client, &target_node_id).await?;
-    Ok(Json(state.store.get_problem_view(&problem_id).await?))
-}
-
-async fn submit_message<S: SwarmStore>(
-    State(state): State<AppState<S>>,
-    Extension(client): Extension<AuthenticatedClient>,
-    Path(problem_id): Path<ProblemId>,
-    Json(req): Json<SubmitMessageRequest>,
-) -> Result<Json<SubmitMessageResponse>, ApiError> {
-    require_non_empty("body", &req.body)?;
-    let target_node_id = state.store.problem_target_node(&problem_id).await?;
-    ensure_node_owner(&state.store, &client, &target_node_id).await?;
-
-    let (message_id, aggregate, outbox) = state
-        .store
-        .submit_user_message(&problem_id, req.body, req.expected_revision)
-        .await?;
-    state.hub.publish_all(outbox);
-    Ok(Json(SubmitMessageResponse {
-        message_id,
-        aggregate,
-    }))
-}
-
-async fn cancel_problem<S: SwarmStore>(
-    State(state): State<AppState<S>>,
-    Extension(client): Extension<AuthenticatedClient>,
-    Path(problem_id): Path<ProblemId>,
-    Json(req): Json<CancelProblemRequest>,
-) -> Result<Json<ProblemAggregate>, ApiError> {
-    let target_node_id = state.store.problem_target_node(&problem_id).await?;
-    ensure_node_owner(&state.store, &client, &target_node_id).await?;
-    let (agg, outbox) = state
-        .store
-        .apply_problem_event(
-            &problem_id,
-            req.expected_revision,
-            ProblemEvent::UserCancelledProblem,
-        )
-        .await?;
-    state.hub.publish_all(outbox);
-    Ok(Json(agg))
 }
 
 async fn claim_planner_turn<S: SwarmStore>(
@@ -387,18 +351,6 @@ fn clean_opt(raw: Option<String>) -> Option<String> {
     raw.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
 }
 
-async fn get_task_spec<S: SwarmStore>(
-    State(state): State<AppState<S>>,
-    Extension(client): Extension<AuthenticatedClient>,
-    Path((problem_id, task_id)): Path<(ProblemId, TaskId)>,
-) -> Result<Json<TaskSpec>, ApiError> {
-    let target_node_id = state.store.problem_target_node(&problem_id).await?;
-    ensure_node_owner(&state.store, &client, &target_node_id).await?;
-    Ok(Json(
-        state.store.get_task_spec(&problem_id, &task_id).await?,
-    ))
-}
-
 async fn claim_worker_task<S: SwarmStore>(
     State(state): State<AppState<S>>,
     Extension(client): Extension<AuthenticatedClient>,
@@ -489,26 +441,6 @@ async fn require_allowed_user_mw<S: SwarmStore>(
         .ok_or_else(|| ApiError::Forbidden("mTLS client certificate identity required".into()))?;
     let _ = crate::tls::ensure_user_allowed(&state.store, &client).await?;
     Ok(next.run(req).await)
-}
-
-async fn cancel_task<S: SwarmStore>(
-    State(state): State<AppState<S>>,
-    Extension(client): Extension<AuthenticatedClient>,
-    Path((problem_id, task_id)): Path<(ProblemId, TaskId)>,
-    Json(req): Json<CancelProblemRequest>,
-) -> Result<Json<ProblemAggregate>, ApiError> {
-    let target_node_id = state.store.problem_target_node(&problem_id).await?;
-    ensure_node_owner(&state.store, &client, &target_node_id).await?;
-    let (agg, outbox) = state
-        .store
-        .apply_problem_event(
-            &problem_id,
-            req.expected_revision,
-            ProblemEvent::UserCancelledTask { task_id },
-        )
-        .await?;
-    state.hub.publish_all(outbox);
-    Ok(Json(agg))
 }
 
 async fn node_pending_work<S: SwarmStore>(
@@ -646,4 +578,132 @@ async fn api_csrf_guard_mw(
     }
 
     Ok(next.run(req).await)
+}
+
+async fn get_problem_view<S: SwarmStore>(
+    State(state): State<AppState<S>>,
+    Extension(client): Extension<AuthenticatedClient>,
+    Path(problem_id): Path<ProblemId>,
+) -> Result<Json<ProblemDetailView>, ApiError> {
+    let _ = ensure_problem_access(&state.store, &client, &problem_id).await?;
+    Ok(Json(state.store.get_problem_view(&problem_id).await?))
+}
+
+async fn submit_message<S: SwarmStore>(
+    State(state): State<AppState<S>>,
+    Extension(client): Extension<AuthenticatedClient>,
+    Path(problem_id): Path<ProblemId>,
+    Json(req): Json<SubmitMessageRequest>,
+) -> Result<Json<SubmitMessageResponse>, ApiError> {
+    require_non_empty("body", &req.body)?;
+    let (actor, _) = ensure_problem_access(&state.store, &client, &problem_id).await?;
+
+    let (message_id, aggregate, outbox) = state
+        .store
+        .submit_user_message(&problem_id, Some(actor), req.body, req.expected_revision)
+        .await?;
+    state.hub.publish_all(outbox);
+    Ok(Json(SubmitMessageResponse {
+        message_id,
+        aggregate,
+    }))
+}
+
+async fn cancel_problem<S: SwarmStore>(
+    State(state): State<AppState<S>>,
+    Extension(client): Extension<AuthenticatedClient>,
+    Path(problem_id): Path<ProblemId>,
+    Json(req): Json<CancelProblemRequest>,
+) -> Result<Json<ProblemAggregate>, ApiError> {
+    let _ = ensure_problem_access(&state.store, &client, &problem_id).await?;
+    let (agg, outbox) = state
+        .store
+        .apply_problem_event(
+            &problem_id,
+            req.expected_revision,
+            ProblemEvent::UserCancelledProblem,
+        )
+        .await?;
+    state.hub.publish_all(outbox);
+    Ok(Json(agg))
+}
+
+async fn get_task_spec<S: SwarmStore>(
+    State(state): State<AppState<S>>,
+    Extension(client): Extension<AuthenticatedClient>,
+    Path((problem_id, task_id)): Path<(ProblemId, TaskId)>,
+) -> Result<Json<TaskSpec>, ApiError> {
+    let _ = ensure_problem_access(&state.store, &client, &problem_id).await?;
+    Ok(Json(
+        state.store.get_task_spec(&problem_id, &task_id).await?,
+    ))
+}
+
+async fn cancel_task<S: SwarmStore>(
+    State(state): State<AppState<S>>,
+    Extension(client): Extension<AuthenticatedClient>,
+    Path((problem_id, task_id)): Path<(ProblemId, TaskId)>,
+    Json(req): Json<CancelProblemRequest>,
+) -> Result<Json<ProblemAggregate>, ApiError> {
+    let _ = ensure_problem_access(&state.store, &client, &problem_id).await?;
+    let (agg, outbox) = state
+        .store
+        .apply_problem_event(
+            &problem_id,
+            req.expected_revision,
+            ProblemEvent::UserCancelledTask { task_id },
+        )
+        .await?;
+    state.hub.publish_all(outbox);
+    Ok(Json(agg))
+}
+
+async fn list_collaborators<S: SwarmStore>(
+    State(state): State<AppState<S>>,
+    Extension(client): Extension<AuthenticatedClient>,
+    Path(problem_id): Path<ProblemId>,
+) -> Result<Json<Vec<CollaboratorRecord>>, ApiError> {
+    let _ = ensure_problem_access(&state.store, &client, &problem_id).await?;
+    Ok(Json(state.store.list_collaborators(&problem_id).await?))
+}
+
+async fn add_collaborator<S: SwarmStore>(
+    State(state): State<AppState<S>>,
+    Extension(client): Extension<AuthenticatedClient>,
+    Path(problem_id): Path<ProblemId>,
+    Json(req): Json<CollaboratorRequest>,
+) -> Result<Json<Vec<CollaboratorRecord>>, ApiError> {
+    let actor = ensure_problem_manager(&state.store, &client, &problem_id).await?;
+    let email = req.email.trim().to_ascii_lowercase();
+    if email.is_empty() || !email.contains('@') || email.chars().any(char::is_whitespace) {
+        return Err(ApiError::BadRequest(
+            "collaborator email must be a valid email address".into(),
+        ));
+    }
+    if ensure_email_allowed_by_policy(&state.store, &email)
+        .await
+        .is_err()
+    {
+        return Err(ApiError::BadRequest(format!(
+            "user '{email}' is not in AdminPolicy allowed_users"
+        )));
+    }
+    let updated = state
+        .store
+        .add_collaborator(&problem_id, &email, &actor)
+        .await?;
+    Ok(Json(updated))
+}
+
+async fn remove_collaborator<S: SwarmStore>(
+    State(state): State<AppState<S>>,
+    Extension(client): Extension<AuthenticatedClient>,
+    Path((problem_id, email)): Path<(ProblemId, String)>,
+) -> Result<Json<Vec<CollaboratorRecord>>, ApiError> {
+    let _ = ensure_problem_manager(&state.store, &client, &problem_id).await?;
+    let updated = state
+        .store
+        .remove_collaborator(&problem_id, &email)
+        .await?;
+    Ok(Json(updated))
 }

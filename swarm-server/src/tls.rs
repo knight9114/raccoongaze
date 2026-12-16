@@ -6,7 +6,7 @@ use std::sync::{Arc, Once};
 use rustls::server::WebPkiClientVerifier;
 use rustls::{RootCertStore, ServerConfig};
 use rustls_pki_types::{CertificateDer, PrivateKeyDer};
-use swarm_core::protocol::NodeId;
+use swarm_core::protocol::{NodeId, ProblemId};
 use x509_parser::extensions::{GeneralName, ParsedExtension};
 use x509_parser::oid_registry::Oid;
 use x509_parser::prelude::*;
@@ -173,10 +173,11 @@ pub fn extract_client_email(peer_certs: &[CertificateDer<'_>]) -> Result<String,
     ))
 }
 
-/// Verifies that the authenticated mTLS client email is permitted by the latest `AdminPolicy`.
-pub async fn ensure_user_allowed<S: SwarmStore>(
+/// Verifies that an email address is permitted by the latest `AdminPolicy`
+/// (`allowed_users` or `admin_users`).
+pub async fn ensure_email_allowed_by_policy<S: SwarmStore>(
     store: &S,
-    client: &AuthenticatedClient,
+    email: &str,
 ) -> Result<String, ApiError> {
     let policy = store.latest_policy().await?;
     let approved = resolve_set(
@@ -194,7 +195,7 @@ pub async fn ensure_user_allowed<S: SwarmStore>(
     )
     .map_err(|err| ApiError::Forbidden(err.to_string()))?;
 
-    let normalized = client.email.trim().to_ascii_lowercase();
+    let normalized = email.trim().to_ascii_lowercase();
     if !approved.contains(&normalized) && !admins.contains(&normalized) {
         return Err(ApiError::Forbidden(format!(
             "user '{}' is not in approved users for policy v{}",
@@ -202,6 +203,14 @@ pub async fn ensure_user_allowed<S: SwarmStore>(
         )));
     }
     Ok(normalized)
+}
+
+/// Verifies that the authenticated mTLS client email is permitted by the latest `AdminPolicy`.
+pub async fn ensure_user_allowed<S: SwarmStore>(
+    store: &S,
+    client: &AuthenticatedClient,
+) -> Result<String, ApiError> {
+    ensure_email_allowed_by_policy(store, &client.email).await
 }
 
 /// Verifies that the authenticated mTLS client email is permitted by the latest `AdminPolicy`.
@@ -272,5 +281,67 @@ pub async fn ensure_node_owner<S: SwarmStore>(
     Err(ApiError::Forbidden(format!(
         "user '{caller}' does not own node '{}'",
         node_id.0
+    )))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProblemAccessLevel {
+    OwnerOrAdmin,
+    Collaborator,
+}
+
+/// Verifies that the caller can manage collaborators on a problem
+/// (the node owner, the problem creator, or an admin).
+pub async fn ensure_problem_manager<S: SwarmStore>(
+    store: &S,
+    client: &AuthenticatedClient,
+    problem_id: &ProblemId,
+) -> Result<String, ApiError> {
+    let caller = client.email.trim().to_ascii_lowercase();
+    let info = store.problem_access_info(problem_id).await?;
+
+    let is_owner = (!info.node_owner_email.is_empty()
+        && info.node_owner_email.eq_ignore_ascii_case(&caller))
+        || (!info.created_by.is_empty() && info.created_by.eq_ignore_ascii_case(&caller));
+
+    if is_owner || ensure_admin_user(store, client).await.is_ok() {
+        return Ok(caller);
+    }
+
+    Err(ApiError::Forbidden(format!(
+        "user '{caller}' is not permitted to manage collaborators for problem '{}'",
+        problem_id.0
+    )))
+}
+
+/// Verifies that the caller can view, message, or cancel a problem/its tasks:
+/// allowed for the node owner, problem creator, admin, or an added collaborator.
+pub async fn ensure_problem_access<S: SwarmStore>(
+    store: &S,
+    client: &AuthenticatedClient,
+    problem_id: &ProblemId,
+) -> Result<(String, ProblemAccessLevel), ApiError> {
+    let caller = client.email.trim().to_ascii_lowercase();
+    let info = store.problem_access_info(problem_id).await?;
+
+    let is_owner = (!info.node_owner_email.is_empty()
+        && info.node_owner_email.eq_ignore_ascii_case(&caller))
+        || (!info.created_by.is_empty() && info.created_by.eq_ignore_ascii_case(&caller));
+
+    if is_owner || ensure_admin_user(store, client).await.is_ok() {
+        return Ok((caller, ProblemAccessLevel::OwnerOrAdmin));
+    }
+
+    if info
+        .collaborators
+        .iter()
+        .any(|c| c.eq_ignore_ascii_case(&caller))
+    {
+        return Ok((caller, ProblemAccessLevel::Collaborator));
+    }
+
+    Err(ApiError::Forbidden(format!(
+        "user '{caller}' does not have access to problem '{}'",
+        problem_id.0
     )))
 }

@@ -124,6 +124,21 @@ pub struct PolicyVersionSummary {
     pub created_at: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CollaboratorRecord {
+    pub user_email: String,
+    pub added_by: String,
+    pub added_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProblemAccessInfo {
+    pub target_node_id: NodeId,
+    pub node_owner_email: String,
+    pub created_by: String,
+    pub collaborators: Vec<String>,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct UsageQuery {
     pub user_email: Option<String>,
@@ -233,6 +248,7 @@ pub trait SwarmStore: Send + Sync {
     fn submit_user_message(
         &self,
         problem_id: &ProblemId,
+        sender_email: Option<String>,
         body: String,
         expected_revision: Option<u64>,
     ) -> impl Future<Output = Result<(MessageId, ProblemAggregate, Vec<OutboxEnvelope>), StoreError>>
@@ -310,6 +326,29 @@ pub trait SwarmStore: Send + Sync {
         &self,
         query: &UsageQuery,
     ) -> impl Future<Output = Result<UsageReport, StoreError>> + Send;
+
+    fn problem_access_info(
+        &self,
+        problem_id: &ProblemId,
+    ) -> impl Future<Output = Result<ProblemAccessInfo, StoreError>> + Send;
+
+    fn list_collaborators(
+        &self,
+        problem_id: &ProblemId,
+    ) -> impl Future<Output = Result<Vec<CollaboratorRecord>, StoreError>> + Send;
+
+    fn add_collaborator(
+        &self,
+        problem_id: &ProblemId,
+        user_email: &str,
+        added_by: &str,
+    ) -> impl Future<Output = Result<Vec<CollaboratorRecord>, StoreError>> + Send;
+
+    fn remove_collaborator(
+        &self,
+        problem_id: &ProblemId,
+        user_email: &str,
+    ) -> impl Future<Output = Result<Vec<CollaboratorRecord>, StoreError>> + Send;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -339,6 +378,8 @@ pub struct ProblemSummary {
 pub struct ProblemMessageRecord {
     pub message_id: MessageId,
     pub sender: String,
+    #[serde(default)]
+    pub sender_email: Option<String>,
     pub blocking: bool,
     pub body: String,
     pub created_at: String,
@@ -379,6 +420,8 @@ pub struct ProblemDetailView {
     pub messages: Vec<ProblemMessageRecord>,
     pub tasks: Vec<TaskView>,
     pub audit_events: Vec<AuditEventRecord>,
+    #[serde(default)]
+    pub collaborators: Vec<CollaboratorRecord>,
     #[serde(default)]
     pub usage_total: TokenUsage,
     #[serde(default)]

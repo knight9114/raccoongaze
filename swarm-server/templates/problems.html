@@ -17,6 +17,9 @@
           <option value="{{ n.node_id }}">{{ n.label }}</option>
           {% endfor %}
         </select>
+        {% if nodes.is_empty() %}
+        <span class="muted">No nodes registered to your account yet. Problems shared with you appear on the right.</span>
+        {% endif %}
       </label>
       <label>
         Project Directory (on target host)

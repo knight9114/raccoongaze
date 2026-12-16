@@ -26,8 +26,9 @@ use swarm_core::{
 };
 
 use crate::{
-    AuditEventRecord, NodeSummary, PolicyVersionSummary, ProblemDetailView, ProblemMessageRecord,
-    ProblemSummary, TaskView, UsageBreakdownRow, UsageQuery, UsageReport,
+    AuditEventRecord, CollaboratorRecord, NodeSummary, PolicyVersionSummary, ProblemAccessInfo,
+    ProblemDetailView, ProblemMessageRecord, ProblemSummary, TaskView, UsageBreakdownRow,
+    UsageQuery, UsageReport,
     errors::StoreError,
     store::{
         AuditEventResult, AuditPhase, ClaimedPlannerTurn, NewAuditEvent, OutboxEnvelope,
@@ -599,7 +600,7 @@ impl SwarmStore for SqliteStore {
         // Persist non-blocking status messages.
         let mut non_blocking_messages = Vec::with_capacity(output.status_messages.len());
         for body in &output.status_messages {
-            let msg_id = insert_message(&mut tx, problem_id, "planner", false, body).await?;
+            let msg_id = insert_message(&mut tx, problem_id, "planner", None, false, body).await?;
             non_blocking_messages.push(msg_id);
         }
 
@@ -635,12 +636,12 @@ impl SwarmStore for SqliteStore {
                 }
             }
             PlannerDecision::Suspend { message } => {
-                let msg_id = insert_message(&mut tx, problem_id, "planner", true, &message).await?;
+                let msg_id = insert_message(&mut tx, problem_id, "planner", None, true, &message).await?;
                 PlannerTurnOutcome::Suspend { message_id: msg_id }
             }
             PlannerDecision::Finish { summary } => {
                 let msg_id =
-                    insert_message(&mut tx, problem_id, "planner", false, &summary).await?;
+                    insert_message(&mut tx, problem_id, "planner", None, false, &summary).await?;
                 PlannerTurnOutcome::Finish { message_id: msg_id }
             }
         };
@@ -789,6 +790,7 @@ impl SwarmStore for SqliteStore {
     async fn submit_user_message(
         &self,
         problem_id: &ProblemId,
+        sender_email: Option<String>,
         body: String,
         expected_revision: Option<u64>,
     ) -> Result<(MessageId, ProblemAggregate, Vec<OutboxEnvelope>), StoreError> {
@@ -824,7 +826,19 @@ impl SwarmStore for SqliteStore {
             )
         })?;
 
-        let message_id = insert_message(&mut tx, problem_id, "user", false, &body).await?;
+        let normalized_sender = sender_email
+            .as_deref()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+        let message_id = insert_message(
+            &mut tx,
+            problem_id,
+            "user",
+            normalized_sender.as_deref(),
+            false,
+            &body,
+        )
+        .await?;
         let effects = agg.apply(ProblemEvent::UserMessageReceived {
             message_id: message_id.clone(),
             turn_refill_amount,
@@ -985,7 +999,16 @@ impl SwarmStore for SqliteStore {
                    p.revision, p.created_at, p.updated_at
             FROM problems p
             JOIN nodes n ON n.node_id = p.target_node_id
-            WHERE (?2 IS NULL OR LOWER(n.owner_email) = LOWER(?2))
+            WHERE (
+                ?2 IS NULL
+                OR LOWER(n.owner_email) = LOWER(?2)
+                OR LOWER(p.created_by) = LOWER(?2)
+                OR EXISTS (
+                    SELECT 1 FROM problem_collaborators pc
+                    WHERE pc.problem_id = p.id
+                      AND LOWER(pc.user_email) = LOWER(?2)
+                )
+            )
             ORDER BY p.updated_at DESC, p.id DESC
             LIMIT ?1
             "#,
@@ -1035,7 +1058,7 @@ impl SwarmStore for SqliteStore {
 
         let msg_rows = sqlx::query(
             r#"
-            SELECT id, sender, blocking, body, created_at
+            SELECT id, sender, sender_email, blocking, body, created_at
             FROM messages
             WHERE problem_id = ?1
             ORDER BY rowid ASC
@@ -1050,6 +1073,7 @@ impl SwarmStore for SqliteStore {
             messages.push(ProblemMessageRecord {
                 message_id: MessageId(row.try_get("id")?),
                 sender: row.try_get("sender")?,
+                sender_email: row.try_get("sender_email")?,
                 blocking: row.try_get::<i64, _>("blocking")? != 0,
                 body: row.try_get("body")?,
                 created_at: row.try_get("created_at")?,
@@ -1245,6 +1269,8 @@ impl SwarmStore for SqliteStore {
             });
         }
 
+        let collaborators = load_collaborators(&mut tx, problem_id).await?;
+
         Ok(ProblemDetailView {
             problem_id: problem_id.clone(),
             target_node_id: NodeId(prob_row.try_get("target_node_id")?),
@@ -1254,6 +1280,7 @@ impl SwarmStore for SqliteStore {
             messages,
             tasks,
             audit_events,
+            collaborators,
             usage_total,
             usage_by_role,
             usage_by_model,
@@ -1666,6 +1693,100 @@ impl SwarmStore for SqliteStore {
             by_task,
         })
     }
+
+    async fn problem_access_info(
+        &self,
+        problem_id: &ProblemId,
+    ) -> Result<ProblemAccessInfo, StoreError> {
+        let mut tx = self.pool.begin().await?;
+        let row = sqlx::query(
+            r#"
+            SELECT p.target_node_id, p.created_by, n.owner_email
+            FROM problems p
+            JOIN nodes n ON n.node_id = p.target_node_id
+            WHERE p.id = ?1
+            "#,
+        )
+        .bind(&problem_id.0)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| StoreError::NotFound(format!("problem '{}'", problem_id.0)))?;
+
+        let collaborators: Vec<String> = sqlx::query_scalar(
+            "SELECT user_email
+             FROM problem_collaborators
+             WHERE problem_id = ?1
+             ORDER BY user_email ASC",
+        )
+        .bind(&problem_id.0)
+        .fetch_all(&mut *tx)
+        .await?;
+
+        Ok(ProblemAccessInfo {
+            target_node_id: NodeId(row.try_get("target_node_id")?),
+            node_owner_email: row.try_get("owner_email")?,
+            created_by: row.try_get("created_by")?,
+            collaborators,
+        })
+    }
+
+    async fn list_collaborators(
+        &self,
+        problem_id: &ProblemId,
+    ) -> Result<Vec<CollaboratorRecord>, StoreError> {
+        let mut tx = self.pool.begin().await?;
+        ensure_problem_exists(&mut tx, problem_id).await?;
+        load_collaborators(&mut tx, problem_id).await
+    }
+
+    async fn add_collaborator(
+        &self,
+        problem_id: &ProblemId,
+        user_email: &str,
+        added_by: &str,
+    ) -> Result<Vec<CollaboratorRecord>, StoreError> {
+        let normalized = user_email.trim().to_ascii_lowercase();
+        let added_by_norm = added_by.trim().to_ascii_lowercase();
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        ensure_problem_exists(&mut tx, problem_id).await?;
+
+        sqlx::query(
+            "INSERT OR IGNORE INTO problem_collaborators (problem_id, user_email, added_by)
+             VALUES (?1, ?2, ?3)",
+        )
+        .bind(&problem_id.0)
+        .bind(&normalized)
+        .bind(&added_by_norm)
+        .execute(&mut *tx)
+        .await?;
+
+        let list = load_collaborators(&mut tx, problem_id).await?;
+        tx.commit().await?;
+        Ok(list)
+    }
+
+    async fn remove_collaborator(
+        &self,
+        problem_id: &ProblemId,
+        user_email: &str,
+    ) -> Result<Vec<CollaboratorRecord>, StoreError> {
+        let normalized = user_email.trim().to_ascii_lowercase();
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        ensure_problem_exists(&mut tx, problem_id).await?;
+
+        sqlx::query(
+            "DELETE FROM problem_collaborators
+             WHERE problem_id = ?1 AND LOWER(user_email) = ?2",
+        )
+        .bind(&problem_id.0)
+        .bind(&normalized)
+        .execute(&mut *tx)
+        .await?;
+
+        let list = load_collaborators(&mut tx, problem_id).await?;
+        tx.commit().await?;
+        Ok(list)
+    }
 }
 
 async fn persist_effects_to_outbox(
@@ -1976,23 +2097,67 @@ async fn insert_message(
     tx: &mut Transaction<'_, Sqlite>,
     problem_id: &ProblemId,
     sender: &str,
+    sender_email: Option<&str>,
     blocking: bool,
     body: &str,
 ) -> Result<MessageId, StoreError> {
     let message_id = MessageId(Uuid::now_v7().to_string());
     sqlx::query(
-        "INSERT INTO messages (id, problem_id, sender, blocking, body)
-         VALUES (?, ?, ?, ?, ?)",
+        "INSERT INTO messages (id, problem_id, sender, sender_email, blocking, body)
+         VALUES (?, ?, ?, ?, ?, ?)",
     )
     .bind(&message_id.0)
     .bind(&problem_id.0)
     .bind(sender)
+    .bind(sender_email)
     .bind(i64::from(blocking))
     .bind(body)
     .execute(&mut **tx)
     .await?;
 
     Ok(message_id)
+}
+
+async fn ensure_problem_exists(
+    tx: &mut Transaction<'_, Sqlite>,
+    problem_id: &ProblemId,
+) -> Result<(), StoreError> {
+    let exists: Option<i64> = sqlx::query_scalar("SELECT 1 FROM problems WHERE id = ?1")
+        .bind(&problem_id.0)
+        .fetch_optional(&mut **tx)
+        .await?;
+    if exists.is_none() {
+        return Err(StoreError::NotFound(format!(
+            "problem '{}'",
+            problem_id.0
+        )));
+    }
+    Ok(())
+}
+
+async fn load_collaborators(
+    tx: &mut Transaction<'_, Sqlite>,
+    problem_id: &ProblemId,
+) -> Result<Vec<CollaboratorRecord>, StoreError> {
+    let rows = sqlx::query(
+        "SELECT user_email, added_by, added_at
+         FROM problem_collaborators
+         WHERE problem_id = ?1
+         ORDER BY user_email ASC",
+    )
+    .bind(&problem_id.0)
+    .fetch_all(&mut **tx)
+    .await?;
+
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        out.push(CollaboratorRecord {
+            user_email: row.try_get("user_email")?,
+            added_by: row.try_get("added_by")?,
+            added_at: row.try_get("added_at")?,
+        });
+    }
+    Ok(out)
 }
 
 fn tool_category_as_str(cat: ToolCategory) -> &'static str {

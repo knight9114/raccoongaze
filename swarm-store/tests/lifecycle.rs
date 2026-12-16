@@ -355,7 +355,7 @@ async fn full_swarm_lifecycle_policy_tightening_and_outbox_replay() {
 
     // 10. Optimistic lock check: stale revision is rejected
     let stale_err = store
-        .submit_user_message(&problem_id, "stale tab".into(), Some(0))
+        .submit_user_message(&problem_id, Some("analyst".into()), "stale tab".into(), Some(0))
         .await
         .unwrap_err();
     assert!(matches!(
@@ -410,6 +410,7 @@ async fn full_swarm_lifecycle_policy_tightening_and_outbox_replay() {
     let (msg_id, resumed_agg, resume_outbox) = store
         .submit_user_message(
             &problem_id,
+            Some("analyst".into()),
             "Please do a read-only audit instead.".into(),
             Some(finish_res.aggregate.revision),
         )

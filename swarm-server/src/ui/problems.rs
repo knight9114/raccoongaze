@@ -15,10 +15,13 @@ use swarm_core::config::primitives::{
 };
 use swarm_core::protocol::{NodeId, ProblemId, TaskId};
 use swarm_core::state::{PlannerStatus, ProblemEvent, ProblemStatus};
-use swarm_store::{NodeSummary, ProblemDetailView, ProblemSummary, SwarmStore};
+use swarm_store::{CollaboratorRecord, NodeSummary, ProblemDetailView, ProblemSummary, SwarmStore};
 
 use crate::state::AppState;
-use crate::tls::{AuthenticatedClient, ensure_node_owner, ensure_user_allowed};
+use crate::tls::{
+    AuthenticatedClient, ProblemAccessLevel, ensure_email_allowed_by_policy, ensure_node_owner,
+    ensure_problem_access, ensure_problem_manager, ensure_user_allowed,
+};
 use crate::ui::{Banner, UiError, format_tokens, is_admin_client, render_html};
 
 const INITIAL_MESSAGE_WINDOW: usize = 50;
@@ -47,6 +50,11 @@ pub struct ProblemLiveQuery {
 pub struct OlderMessagesQuery {
     pub before: String,
     pub limit: Option<usize>,
+}
+
+#[derive(Deserialize)]
+pub struct CollaboratorForm {
+    pub email: String,
 }
 
 // ---------------------------------------------------------------------------
@@ -114,10 +122,34 @@ struct TaskItemView {
 }
 
 struct MessageItemView {
-    sender: String,
+    sender_label: String,
     blocking: bool,
     created_at: String,
     body: String,
+}
+
+struct CollaboratorsData {
+    problem_id: String,
+    owner_email: String,
+    can_manage: bool,
+    collaborators: Vec<CollaboratorRecord>,
+    banner: Option<Banner>,
+}
+
+#[derive(Template)]
+#[template(path = "problem_detail.html")]
+struct ProblemDetailPageTemplate {
+    title: String,
+    actor: String,
+    is_admin: bool,
+    live: ProblemLiveData,
+    collab: CollaboratorsData,
+}
+
+#[derive(Template)]
+#[template(path = "partials/problem_collaborators.html")]
+struct ProblemCollaboratorsTemplate {
+    collab: CollaboratorsData,
 }
 
 struct AuditItemView {
@@ -147,15 +179,6 @@ struct ProblemLiveData {
     banner: Option<Banner>,
     hidden_messages: usize,
     oldest_shown_id: Option<String>,
-}
-
-#[derive(Template)]
-#[template(path = "problem_detail.html")]
-struct ProblemDetailPageTemplate {
-    title: String,
-    actor: String,
-    is_admin: bool,
-    live: ProblemLiveData,
 }
 
 #[derive(Template)]
@@ -379,16 +402,23 @@ pub async fn problem_detail_page<S: SwarmStore>(
     Path(problem_id): Path<ProblemId>,
 ) -> Result<Html<String>, UiError> {
     let actor = ensure_user_allowed(&state.store, &client).await?;
-    let target_node_id = state.store.problem_target_node(&problem_id).await?;
-    ensure_node_owner(&state.store, &client, &target_node_id).await?;
+    let (_, access_level) = ensure_problem_access(&state.store, &client, &problem_id).await?;
     let is_admin = is_admin_client(&state.store, &client).await;
     let view = state.store.get_problem_view(&problem_id).await?;
     let title = format!("Problem {}", problem_id.0);
+    let collab = CollaboratorsData {
+        problem_id: view.problem_id.0.clone(),
+        owner_email: view.created_by.clone(),
+        can_manage: access_level == ProblemAccessLevel::OwnerOrAdmin,
+        collaborators: view.collaborators.clone(),
+        banner: None,
+    };
     render_html(ProblemDetailPageTemplate {
         title,
         actor,
         is_admin,
         live: build_problem_live_data(&view, None),
+        collab,
     })
 }
 
@@ -399,8 +429,7 @@ pub async fn problem_detail_partial<S: SwarmStore>(
     Query(query): Query<ProblemLiveQuery>,
 ) -> Result<Response, UiError> {
     let _ = ensure_user_allowed(&state.store, &client).await?;
-    let target_node_id = state.store.problem_target_node(&problem_id).await?;
-    ensure_node_owner(&state.store, &client, &target_node_id).await?;
+    let _ = ensure_problem_access(&state.store, &client, &problem_id).await?;
     let view = state.store.get_problem_view(&problem_id).await?;
 
     if query.rev == Some(view.aggregate.revision) {
@@ -420,8 +449,7 @@ pub async fn problem_messages_partial<S: SwarmStore>(
     Query(query): Query<OlderMessagesQuery>,
 ) -> Result<Html<String>, UiError> {
     let _ = ensure_user_allowed(&state.store, &client).await?;
-    let target_node_id = state.store.problem_target_node(&problem_id).await?;
-    ensure_node_owner(&state.store, &client, &target_node_id).await?;
+    let _ = ensure_problem_access(&state.store, &client, &problem_id).await?;
     let view = state.store.get_problem_view(&problem_id).await?;
 
     let limit = query.limit.unwrap_or(50).clamp(1, 200);
@@ -437,7 +465,7 @@ pub async fn problem_messages_partial<S: SwarmStore>(
     let messages = slice
         .iter()
         .map(|m| MessageItemView {
-            sender: m.sender.clone(),
+            sender_label: format_message_sender(&m.sender, m.sender_email.as_deref()),
             blocking: m.blocking,
             created_at: m.created_at.clone(),
             body: m.body.clone(),
@@ -459,14 +487,13 @@ pub async fn submit_message_ui<S: SwarmStore>(
     Form(form): Form<MessageForm>,
 ) -> Result<Html<String>, UiError> {
     let _ = ensure_user_allowed(&state.store, &client).await?;
-    let target_node_id = state.store.problem_target_node(&problem_id).await?;
-    ensure_node_owner(&state.store, &client, &target_node_id).await?;
+    let (actor, _) = ensure_problem_access(&state.store, &client, &problem_id).await?;
     let banner = if form.body.trim().is_empty() {
         Some(Banner::error("Message body must not be empty."))
     } else {
         match state
             .store
-            .submit_user_message(&problem_id, form.body, None)
+            .submit_user_message(&problem_id, Some(actor), form.body, None)
             .await
         {
             Ok((_, _, outbox)) => {
@@ -489,8 +516,7 @@ pub async fn cancel_problem_ui<S: SwarmStore>(
     Path(problem_id): Path<ProblemId>,
 ) -> Result<Html<String>, UiError> {
     let _ = ensure_user_allowed(&state.store, &client).await?;
-    let target_node_id = state.store.problem_target_node(&problem_id).await?;
-    ensure_node_owner(&state.store, &client, &target_node_id).await?;
+    let _ = ensure_problem_access(&state.store, &client, &problem_id).await?;
     let banner = match state
         .store
         .apply_problem_event(&problem_id, None, ProblemEvent::UserCancelledProblem)
@@ -515,8 +541,7 @@ pub async fn cancel_task_ui<S: SwarmStore>(
     Path((problem_id, task_id)): Path<(ProblemId, TaskId)>,
 ) -> Result<Html<String>, UiError> {
     let _ = ensure_user_allowed(&state.store, &client).await?;
-    let target_node_id = state.store.problem_target_node(&problem_id).await?;
-    ensure_node_owner(&state.store, &client, &target_node_id).await?;
+    let _ = ensure_problem_access(&state.store, &client, &problem_id).await?;
     let banner = match state
         .store
         .apply_problem_event(
@@ -536,6 +561,93 @@ pub async fn cancel_task_ui<S: SwarmStore>(
     let view = state.store.get_problem_view(&problem_id).await?;
     render_html(ProblemLiveTemplate {
         live: build_problem_live_data(&view, banner),
+    })
+}
+
+pub async fn add_collaborator_ui<S: SwarmStore>(
+    State(state): State<AppState<S>>,
+    Extension(client): Extension<AuthenticatedClient>,
+    Path(problem_id): Path<ProblemId>,
+    Form(form): Form<CollaboratorForm>,
+) -> Result<Html<String>, UiError> {
+    let _ = ensure_user_allowed(&state.store, &client).await?;
+    let actor = ensure_problem_manager(&state.store, &client, &problem_id).await?;
+    let info = state.store.problem_access_info(&problem_id).await?;
+    let email = form.email.trim().to_ascii_lowercase();
+
+    let (collaborators, banner) = if email.is_empty()
+        || !email.contains('@')
+        || email.chars().any(char::is_whitespace)
+    {
+        (
+            state.store.list_collaborators(&problem_id).await?,
+            Some(Banner::error("Enter a valid email address.")),
+        )
+    } else if info.created_by.eq_ignore_ascii_case(&email)
+        || info.node_owner_email.eq_ignore_ascii_case(&email)
+    {
+        (
+            state.store.list_collaborators(&problem_id).await?,
+            Some(Banner::notice(format!("{email} already owns this problem."))),
+        )
+    } else if ensure_email_allowed_by_policy(&state.store, &email)
+        .await
+        .is_err()
+    {
+        (
+            state.store.list_collaborators(&problem_id).await?,
+            Some(Banner::error(format!(
+                "'{email}' is not in AdminPolicy allowed_users."
+            ))),
+        )
+    } else {
+        let updated = state
+            .store
+            .add_collaborator(&problem_id, &email, &actor)
+            .await?;
+        (
+            updated,
+            Some(Banner::notice(format!(
+                "Added collaborator {email} (can view, message, and cancel)."
+            ))),
+        )
+    };
+
+    render_html(ProblemCollaboratorsTemplate {
+        collab: CollaboratorsData {
+            problem_id: problem_id.0,
+            owner_email: info.created_by,
+            can_manage: true,
+            collaborators,
+            banner,
+        },
+    })
+}
+
+pub async fn remove_collaborator_ui<S: SwarmStore>(
+    State(state): State<AppState<S>>,
+    Extension(client): Extension<AuthenticatedClient>,
+    Path(problem_id): Path<ProblemId>,
+    Form(form): Form<CollaboratorForm>,
+) -> Result<Html<String>, UiError> {
+    let _ = ensure_user_allowed(&state.store, &client).await?;
+    let _ = ensure_problem_manager(&state.store, &client, &problem_id).await?;
+    let info = state.store.problem_access_info(&problem_id).await?;
+    let email = form.email.trim().to_ascii_lowercase();
+
+    let updated = state
+        .store
+        .remove_collaborator(&problem_id, &email)
+        .await?;
+
+    render_html(ProblemCollaboratorsTemplate {
+        collab: CollaboratorsData {
+            problem_id: problem_id.0,
+            owner_email: info.created_by,
+            can_manage: true,
+            collaborators: updated,
+            banner: Some(Banner::notice(format!("Removed collaborator {email}."))),
+        },
     })
 }
 
@@ -567,7 +679,7 @@ fn build_problem_live_data(view: &ProblemDetailView, banner: Option<Banner>) -> 
     let messages = visible_slice
         .iter()
         .map(|m| MessageItemView {
-            sender: m.sender.clone(),
+            sender_label: format_message_sender(&m.sender, m.sender_email.as_deref()),
             blocking: m.blocking,
             created_at: m.created_at.clone(),
             body: m.body.clone(),
@@ -776,4 +888,11 @@ fn inline_alert(status: StatusCode, msg: &str) -> Result<Response, UiError> {
     }
     .render()?;
     Ok((status, Html(html)).into_response())
+}
+
+fn format_message_sender(sender: &str, sender_email: Option<&str>) -> String {
+    match sender_email {
+        Some(email) if sender == "user" && !email.is_empty() => format!("user ({email})"),
+        _ => sender.to_string(),
+    }
 }

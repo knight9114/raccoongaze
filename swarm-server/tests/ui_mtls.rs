@@ -400,6 +400,146 @@ async fn ui_problems_flow_and_admin_allowlist_enforcement() {
     assert!(detail_html.contains("Summarize workspace"));
     assert!(detail_html.contains(analyst_email));
 
+    // 5. Collaborator workflow: approve a second user, grant access to analyst's problem,
+    //    verify view + message (attributed) + cancel + isolation from node/manager ops + revocation.
+    let collab_email = "collab@corp.example.com";
+    let add_collab_user = admin_http
+        .post(format!("{base_ui}/policy/allowed-users/add"))
+        .header("HX-Request", "true")
+        .header("Sec-Fetch-Site", "same-origin")
+        .form(&[("email", collab_email)])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(add_collab_user.status(), StatusCode::OK);
+
+    let collab_pem = cert_with_email(&pki.ca_cert, &pki.ca_key, collab_email);
+    let collab_http = mtls_client(&pki.ca_pem, &collab_pem);
+    let base_api = format!("https://127.0.0.1:{}/api/v1", addr.port());
+
+    // Before sharing: collaborator cannot view analyst's problem
+    assert_eq!(
+        collab_http
+            .get(format!("https://127.0.0.1:{}{hx_redir}", addr.port()))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+
+    // Owner adds collaborator via UI
+    let share_resp = analyst_http
+        .post(format!("{base_ui}/problems/{prob_id}/collaborators/add"))
+        .header("HX-Request", "true")
+        .header("Sec-Fetch-Site", "same-origin")
+        .form(&[("email", collab_email)])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(share_resp.status(), StatusCode::OK);
+    let share_html = share_resp.text().await.unwrap();
+    assert!(
+        share_html.contains(collab_email) && !share_html.contains("class=\"alert\""),
+        "add collaborator returned unexpected HTML: {share_html}"
+    );
+
+    // Collaborator sees shared problem in list and detail page (without Add Collaborator controls)
+    let collab_list_resp = collab_http
+        .get(format!("{base_ui}/problems"))
+        .send()
+        .await
+        .unwrap();
+    let collab_list_status = collab_list_resp.status();
+    let collab_list_html = collab_list_resp.text().await.unwrap();
+    assert_eq!(
+        collab_list_status,
+        StatusCode::OK,
+        "GET /ui/problems failed: {collab_list_html}"
+    );
+    assert!(
+        collab_list_html.contains(prob_id),
+        "collaborator problems list missing {prob_id}: {collab_list_html}"
+    );
+
+    let collab_detail_html = collab_http
+        .get(format!("https://127.0.0.1:{}{hx_redir}", addr.port()))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(collab_detail_html.contains("Summarize workspace"));
+    assert!(!collab_detail_html.contains("Add Collaborator"));
+
+    // Collaborator CANNOT manage collaborators or claim planner turns on owner's host
+    assert_eq!(
+        collab_http
+            .post(format!("{base_ui}/problems/{prob_id}/collaborators/add"))
+            .header("HX-Request", "true")
+            .header("Sec-Fetch-Site", "same-origin")
+            .form(&[("email", "admin@localhost")])
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        collab_http
+            .post(format!("{base_api}/problems/{prob_id}/planner/claim"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+
+    // Collaborator CAN send a message (attributed to collab_email) and cancel the problem
+    let msg_resp = collab_http
+        .post(format!("{base_ui}/problems/{prob_id}/messages"))
+        .header("HX-Request", "true")
+        .header("Sec-Fetch-Site", "same-origin")
+        .form(&[("body", "Checking in from on-call")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(msg_resp.status(), StatusCode::OK);
+    let msg_html = msg_resp.text().await.unwrap();
+    assert!(msg_html.contains("Checking in from on-call"));
+    assert!(msg_html.contains(&format!("user ({collab_email})")));
+
+    let cancel_resp = collab_http
+        .post(format!("{base_ui}/problems/{prob_id}/cancel"))
+        .header("HX-Request", "true")
+        .header("Sec-Fetch-Site", "same-origin")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cancel_resp.status(), StatusCode::OK);
+    assert!(cancel_resp.text().await.unwrap().contains("CancelledByUser"));
+
+    // Owner removes collaborator -> access is immediately revoked
+    let unshare_resp = analyst_http
+        .post(format!("{base_ui}/problems/{prob_id}/collaborators/remove"))
+        .header("HX-Request", "true")
+        .header("Sec-Fetch-Site", "same-origin")
+        .form(&[("email", collab_email)])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unshare_resp.status(), StatusCode::OK);
+    assert_eq!(
+        collab_http
+            .get(format!("https://127.0.0.1:{}{hx_redir}", addr.port()))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+
     let _ = shutdown_tx.send(true);
     let _ = tokio::time::timeout(Duration::from_secs(2), srv_handle).await;
 }

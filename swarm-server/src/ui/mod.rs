@@ -55,6 +55,14 @@ pub fn ui_router<S: SwarmStore + Clone + 'static>() -> Router<AppState<S>> {
             "/problems/{problem_id}/tasks/{task_id}/cancel",
             post(problems::cancel_task_ui::<S>),
         )
+        .route(
+            "/problems/{problem_id}/collaborators/add",
+            post(problems::add_collaborator_ui::<S>),
+        )
+        .route(
+            "/problems/{problem_id}/collaborators/remove",
+            post(problems::remove_collaborator_ui::<S>),
+        )
         // Admin Policy
         .route("/policy", get(policy::policy_page::<S>))
         .route("/partials/policy-live", get(policy::policy_live_partial::<S>))
