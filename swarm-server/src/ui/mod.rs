@@ -1,5 +1,6 @@
 pub mod policy;
 pub mod problems;
+pub mod usage;
 
 use askama::Template;
 use axum::Router;
@@ -81,6 +82,8 @@ pub fn ui_router<S: SwarmStore + Clone + 'static>() -> Router<AppState<S>> {
             "/policy/rollback/{version}",
             post(policy::rollback_policy_ui::<S>),
         )
+        .route("/usage", get(usage::usage_page::<S>))
+        .route("/partials/usage", get(usage::usage_partial::<S>))
         .layer(middleware::from_fn(csrf_guard_mw))
         .layer(middleware::from_fn(security_headers_mw))
 }
@@ -177,6 +180,18 @@ async fn csrf_guard_mw(
 
 pub(crate) fn render_html<T: Template>(tmpl: T) -> Result<Html<String>, UiError> {
     Ok(Html(tmpl.render()?))
+}
+
+pub(crate) fn format_tokens(n: u64) -> String {
+    let s = n.to_string();
+    let mut out = String::with_capacity(s.len() + s.len() / 3);
+    for (idx, ch) in s.chars().enumerate() {
+        if idx > 0 && (s.len() - idx).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
 }
 
 pub(crate) async fn is_admin_client<S: SwarmStore>(

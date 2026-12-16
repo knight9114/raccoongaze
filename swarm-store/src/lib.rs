@@ -9,6 +9,6 @@ pub use sqlite::SqliteStore;
 pub use store::{
     AuditEventRecord, AuditEventResult, AuditPhase, ClaimedPlannerTurn, NewAuditEvent, NodeSummary,
     OutboxEnvelope, PlannerTurnResult, PolicyVersionSummary, ProblemDetailView,
-    ProblemMessageRecord, ProblemSummary, SwarmStore, TaskView, WorkerClaimOutcome,
-    WorkerCompletion,
+    ProblemMessageRecord, ProblemSummary, SwarmStore, TaskView, UsageBreakdownRow, UsageQuery,
+    UsageReport, WorkerClaimOutcome, WorkerCompletion,
 };

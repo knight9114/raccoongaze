@@ -373,6 +373,13 @@ async fn rest_read_and_write_endpoints_round_trip() {
         .unwrap();
     assert_eq!(fetched_spec, task_spec);
 
+    let usage_resp = client
+        .get(format!("{}/usage?problem_id={}", server.base_url, problem_id.0))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(usage_resp.status(), StatusCode::OK);
+
     // 5. Unknown problem / task return 404
     let missing_prob = client
         .get(format!("{}/problems/does-not-exist", server.base_url))

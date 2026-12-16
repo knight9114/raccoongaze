@@ -1,13 +1,15 @@
-use sqlx::{Row, Sqlite, SqlitePool, Transaction};
+use std::collections::HashMap;
+
+use sqlx::{AssertSqlSafe, Row, Sqlite, SqlitePool, Transaction};
 use uuid::Uuid;
 
 use swarm_core::{
     config::{
-        effective::EffectivePlannerConfig,
+        effective::{EffectivePlannerConfig, EffectiveWorkerConfig},
         host::HostProfile,
         jobs::{ProblemSpec, TaskSpec},
         policy::AdminPolicy,
-        primitives::{HostProfileHash, PolicyVersion, ToolCategory},
+        primitives::{AgentRole, HostProfileHash, PolicyVersion, ToolCategory},
         resolver::{
             resolve_planner_config, resolve_scalar, resolve_worker_config, validate_admin_policy,
         },
@@ -15,7 +17,7 @@ use swarm_core::{
     hash::hash_host_profile,
     protocol::{
         AuditDecision, MessageId, NodeId, PlannerDecision, PlannerOutput, ProblemId, SseEvent,
-        TaskId,
+        TaskId, TokenUsage,
     },
     state::{
         Effect, PlannerStatus, PlannerTurnOutcome, ProblemAggregate, ProblemEvent, ProblemStatus,
@@ -25,7 +27,7 @@ use swarm_core::{
 
 use crate::{
     AuditEventRecord, NodeSummary, PolicyVersionSummary, ProblemDetailView, ProblemMessageRecord,
-    ProblemSummary, TaskView,
+    ProblemSummary, TaskView, UsageBreakdownRow, UsageQuery, UsageReport,
     errors::StoreError,
     store::{
         AuditEventResult, AuditPhase, ClaimedPlannerTurn, NewAuditEvent, OutboxEnvelope,
@@ -517,6 +519,7 @@ impl SwarmStore for SqliteStore {
         problem_id: &ProblemId,
         turn_number: u64,
         output: PlannerOutput,
+        usage: Option<TokenUsage>,
     ) -> Result<PlannerTurnResult, StoreError> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
 
@@ -539,7 +542,7 @@ impl SwarmStore for SqliteStore {
             }
         }
 
-        // Pull `audit_proposed_tasks` from this turn's frozen EffectivePlannerConfig.
+        // Pull `audit_proposed_tasks` and model from this turn's frozen EffectivePlannerConfig.
         let frozen_config_json: String = sqlx::query_scalar(
             "SELECT effective_config_json
              FROM planner_turns
@@ -576,6 +579,22 @@ impl SwarmStore for SqliteStore {
         .bind(turn_number as i64)
         .execute(&mut *tx)
         .await?;
+
+        if let Some(u) = usage {
+            let user_email = load_problem_creator(&mut tx, problem_id).await?;
+            insert_token_usage(
+                &mut tx,
+                problem_id,
+                None,
+                Some(turn_number as i64),
+                None,
+                &user_email,
+                AgentRole::Planner,
+                &frozen_config.model().0,
+                u,
+            )
+            .await?;
+        }
 
         // Persist non-blocking status messages.
         let mut non_blocking_messages = Vec::with_capacity(output.status_messages.len());
@@ -674,8 +693,8 @@ impl SwarmStore for SqliteStore {
             return Ok((agg, Vec::new()));
         }
 
-        match completion {
-            WorkerCompletion::Completed { output_text } => {
+        let usage = match completion {
+            WorkerCompletion::Completed { output_text, usage } => {
                 sqlx::query(
                     "UPDATE task_runs
                      SET output_text = ?,
@@ -688,11 +707,13 @@ impl SwarmStore for SqliteStore {
                 .bind(&problem_id.0)
                 .execute(&mut *tx)
                 .await?;
+                usage
             }
             WorkerCompletion::Failed {
                 reason,
                 output_text,
                 audit_trace,
+                usage,
             } => {
                 let audit_failed: i64 = if matches!(
                     reason,
@@ -723,8 +744,9 @@ impl SwarmStore for SqliteStore {
                 .bind(&problem_id.0)
                 .execute(&mut *tx)
                 .await?;
+                usage
             }
-            WorkerCompletion::Cancelled { output_text } => {
+            WorkerCompletion::Cancelled { output_text, usage } => {
                 sqlx::query(
                     "UPDATE task_runs
                      SET output_text = COALESCE(?, output_text),
@@ -736,7 +758,25 @@ impl SwarmStore for SqliteStore {
                 .bind(&problem_id.0)
                 .execute(&mut *tx)
                 .await?;
+                usage
             }
+        };
+
+        if let Some(u) = usage {
+            let user_email = load_problem_creator(&mut tx, problem_id).await?;
+            let model_name = load_worker_model_name(&mut tx, problem_id, task_id).await?;
+            insert_token_usage(
+                &mut tx,
+                problem_id,
+                Some(task_id),
+                None,
+                None,
+                &user_email,
+                AgentRole::Worker,
+                &model_name,
+                u,
+            )
+            .await?;
         }
 
         save_problem_aggregate(&mut tx, &agg, loaded_rev).await?;
@@ -845,6 +885,27 @@ impl SwarmStore for SqliteStore {
         .bind(trace_json.as_deref())
         .fetch_one(&mut *tx)
         .await?;
+
+        if let Some(u) = event.usage {
+            let user_email = load_problem_creator(&mut tx, &event.problem_id).await?;
+            let model_name = event
+                .model
+                .as_ref()
+                .map(|m| m.0.as_str())
+                .unwrap_or("unknown");
+            insert_token_usage(
+                &mut tx,
+                &event.problem_id,
+                Some(&event.task_id),
+                None,
+                Some(audit_event_id),
+                &user_email,
+                AgentRole::Auditor,
+                model_name,
+                u,
+            )
+            .await?;
+        }
 
         let (aggregate, outbox) = match event.phase {
             AuditPhase::PreTask => {
@@ -995,6 +1056,41 @@ impl SwarmStore for SqliteStore {
             });
         }
 
+        // Per-task token usage split into worker vs auditor
+        let task_usage_rows = sqlx::query(
+            r#"
+            SELECT task_id, role,
+                   COALESCE(SUM(input_tokens), 0) AS in_toks,
+                   COALESCE(SUM(output_tokens), 0) AS out_toks
+            FROM token_usage_events
+            WHERE problem_id = ?1 AND task_id IS NOT NULL
+            GROUP BY task_id, role
+            "#,
+        )
+        .bind(&problem_id.0)
+        .fetch_all(&mut *tx)
+        .await?;
+
+        let mut worker_usage_map: HashMap<String, TokenUsage> = HashMap::new();
+        let mut audit_usage_map: HashMap<String, TokenUsage> = HashMap::new();
+        for row in task_usage_rows {
+            let tid: String = row.try_get("task_id")?;
+            let role: String = row.try_get("role")?;
+            let u = TokenUsage {
+                input_tokens: row.try_get::<i64, _>("in_toks")? as u64,
+                output_tokens: row.try_get::<i64, _>("out_toks")? as u64,
+            };
+            match role.as_str() {
+                "worker" => {
+                    worker_usage_map.insert(tid, u);
+                }
+                "auditor" => {
+                    audit_usage_map.insert(tid, u);
+                }
+                _ => {}
+            }
+        }
+
         let task_rows = sqlx::query(
             r#"
             SELECT t.id, t.spec_json, tr.output_text, t.created_at,
@@ -1045,11 +1141,16 @@ impl SwarmStore for SqliteStore {
                 None => "unknown".to_string(),
             };
 
+            let worker_usage = worker_usage_map.get(&task_id.0).copied().unwrap_or_default();
+            let audit_usage = audit_usage_map.get(&task_id.0).copied().unwrap_or_default();
+
             tasks.push(TaskView {
                 task_id,
                 spec: task_spec,
                 state,
                 output: row.try_get("output_text")?,
+                worker_usage,
+                audit_usage,
                 created_at: row.try_get("created_at")?,
                 updated_at: row.try_get("updated_at")?,
             });
@@ -1101,6 +1202,49 @@ impl SwarmStore for SqliteStore {
             });
         }
 
+        // Problem-level usage rollups by role and model
+        let role_rows = sqlx::query(
+            r#"
+            SELECT role AS grp,
+                   COALESCE(SUM(input_tokens), 0) AS in_toks,
+                   COALESCE(SUM(output_tokens), 0) AS out_toks,
+                   COUNT(*) AS calls
+            FROM token_usage_events
+            WHERE problem_id = ?1
+            GROUP BY role
+            ORDER BY (SUM(input_tokens) + SUM(output_tokens)) DESC, role ASC
+            "#,
+        )
+        .bind(&problem_id.0)
+        .fetch_all(&mut *tx)
+        .await?;
+        let usage_by_role = map_breakdown_rows(role_rows)?;
+
+        let model_rows = sqlx::query(
+            r#"
+            SELECT model AS grp,
+                   COALESCE(SUM(input_tokens), 0) AS in_toks,
+                   COALESCE(SUM(output_tokens), 0) AS out_toks,
+                   COUNT(*) AS calls
+            FROM token_usage_events
+            WHERE problem_id = ?1
+            GROUP BY model
+            ORDER BY (SUM(input_tokens) + SUM(output_tokens)) DESC, model ASC
+            "#,
+        )
+        .bind(&problem_id.0)
+        .fetch_all(&mut *tx)
+        .await?;
+        let usage_by_model = map_breakdown_rows(model_rows)?;
+
+        let mut usage_total = TokenUsage::default();
+        for r in &usage_by_role {
+            usage_total.saturating_add_assign(TokenUsage {
+                input_tokens: r.input_tokens,
+                output_tokens: r.output_tokens,
+            });
+        }
+
         Ok(ProblemDetailView {
             problem_id: problem_id.clone(),
             target_node_id: NodeId(prob_row.try_get("target_node_id")?),
@@ -1110,6 +1254,9 @@ impl SwarmStore for SqliteStore {
             messages,
             tasks,
             audit_events,
+            usage_total,
+            usage_by_role,
+            usage_by_model,
             created_at: prob_row.try_get("created_at")?,
             updated_at: prob_row.try_get("updated_at")?,
         })
@@ -1137,6 +1284,7 @@ impl SwarmStore for SqliteStore {
         problem_id: &ProblemId,
         turn_number: u64,
         error: String,
+        usage: Option<TokenUsage>,
     ) -> Result<(ProblemAggregate, Vec<OutboxEnvelope>), StoreError> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
 
@@ -1157,7 +1305,6 @@ impl SwarmStore for SqliteStore {
             }
         }
 
-        // swarm-store/src/sqlite.rs (inside fail_planner_turn)
         sqlx::query(
             "UPDATE planner_turns
              SET error_text = ?,
@@ -1169,6 +1316,23 @@ impl SwarmStore for SqliteStore {
         .bind(turn_number as i64)
         .execute(&mut *tx)
         .await?;
+
+        if let Some(u) = usage {
+            let user_email = load_problem_creator(&mut tx, problem_id).await?;
+            let model_name = load_planner_turn_model_name(&mut tx, problem_id, turn_number).await?;
+            insert_token_usage(
+                &mut tx,
+                problem_id,
+                None,
+                Some(turn_number as i64),
+                None,
+                &user_email,
+                AgentRole::Planner,
+                &model_name,
+                u,
+            )
+            .await?;
+        }
 
         let effects = agg.apply(ProblemEvent::PlannerTurnFailed { error })?;
         save_problem_aggregate(&mut tx, &agg, loaded_rev).await?;
@@ -1417,6 +1581,90 @@ impl SwarmStore for SqliteStore {
 
         tx.commit().await?;
         Ok(all_outbox)
+    }
+
+    async fn query_usage(&self, query: &UsageQuery) -> Result<UsageReport, StoreError> {
+        let mut tx = self.pool.begin().await?;
+        let limit = query.limit.unwrap_or(50).clamp(1, 500);
+        let role_str = query.role.map(agent_role_as_str);
+        let since = query.since.as_deref().map(normalize_since_bound);
+        let until = query.until.as_deref().map(normalize_until_bound);
+
+        const WHERE_CLAUSE: &str = r#"
+            WHERE (?1 IS NULL OR LOWER(user_email) = LOWER(?1))
+              AND (?2 IS NULL OR model = ?2)
+              AND (?3 IS NULL OR role = ?3)
+              AND (?4 IS NULL OR problem_id = ?4)
+              AND (?5 IS NULL OR task_id = ?5)
+              AND (?6 IS NULL OR created_at >= ?6)
+              AND (?7 IS NULL OR created_at <= ?7)
+        "#;
+
+        let total_sql = format!(
+            "SELECT COALESCE(SUM(input_tokens), 0) AS in_toks,
+                    COALESCE(SUM(output_tokens), 0) AS out_toks,
+                    COUNT(*) AS calls
+             FROM token_usage_events
+             {WHERE_CLAUSE}"
+        );
+        let total_row = sqlx::query(AssertSqlSafe(total_sql))
+            .bind(query.user_email.as_deref())
+            .bind(query.model.as_deref())
+            .bind(role_str)
+            .bind(query.problem_id.as_ref().map(|p| p.0.as_str()))
+            .bind(query.task_id.as_ref().map(|t| t.0.as_str()))
+            .bind(since.as_deref())
+            .bind(until.as_deref())
+            .fetch_one(&mut *tx)
+            .await?;
+
+        let total = TokenUsage {
+            input_tokens: total_row.try_get::<i64, _>("in_toks")? as u64,
+            output_tokens: total_row.try_get::<i64, _>("out_toks")? as u64,
+        };
+        let total_calls = total_row.try_get::<i64, _>("calls")? as u64;
+
+        let mut run_group = async |group_col: &str, extra_cond: &str| {
+            let sql = format!(
+                "SELECT {group_col} AS grp,
+                        COALESCE(SUM(input_tokens), 0) AS in_toks,
+                        COALESCE(SUM(output_tokens), 0) AS out_toks,
+                        COUNT(*) AS calls
+                 FROM token_usage_events
+                 {WHERE_CLAUSE} {extra_cond}
+                 GROUP BY {group_col}
+                 ORDER BY (SUM(input_tokens) + SUM(output_tokens)) DESC, {group_col} ASC
+                 LIMIT ?8"
+            );
+            let rows = sqlx::query(AssertSqlSafe(sql))
+                .bind(query.user_email.as_deref())
+                .bind(query.model.as_deref())
+                .bind(role_str)
+                .bind(query.problem_id.as_ref().map(|p| p.0.as_str()))
+                .bind(query.task_id.as_ref().map(|t| t.0.as_str()))
+                .bind(since.as_deref())
+                .bind(until.as_deref())
+                .bind(limit)
+                .fetch_all(&mut *tx)
+                .await?;
+            map_breakdown_rows(rows)
+        };
+
+        let by_user = run_group("user_email", "").await?;
+        let by_model = run_group("model", "").await?;
+        let by_role = run_group("role", "").await?;
+        let by_problem = run_group("problem_id", "").await?;
+        let by_task = run_group("task_id", "AND task_id IS NOT NULL").await?;
+
+        Ok(UsageReport {
+            total,
+            total_calls,
+            by_user,
+            by_model,
+            by_role,
+            by_problem,
+            by_task,
+        })
     }
 }
 
@@ -1767,5 +2015,136 @@ fn parse_tool_category(s: &str) -> Option<ToolCategory> {
         "subagent" => Some(ToolCategory::Subagent),
         "mcp_tool" => Some(ToolCategory::McpTool),
         _ => None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn insert_token_usage(
+    tx: &mut Transaction<'_, Sqlite>,
+    problem_id: &ProblemId,
+    task_id: Option<&TaskId>,
+    planner_turn: Option<i64>,
+    audit_event_id: Option<i64>,
+    user_email: &str,
+    role: AgentRole,
+    model: &str,
+    usage: TokenUsage,
+) -> Result<(), StoreError> {
+    if usage.is_zero() {
+        return Ok(());
+    }
+    sqlx::query(
+        "INSERT INTO token_usage_events
+         (problem_id, task_id, planner_turn, audit_event_id, user_email, role, model, input_tokens, output_tokens)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(&problem_id.0)
+    .bind(task_id.map(|t| t.0.as_str()))
+    .bind(planner_turn)
+    .bind(audit_event_id)
+    .bind(user_email)
+    .bind(agent_role_as_str(role))
+    .bind(model)
+    .bind(usage.input_tokens.min(i64::MAX as u64) as i64)
+    .bind(usage.output_tokens.min(i64::MAX as u64) as i64)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+async fn load_problem_creator(
+    tx: &mut Transaction<'_, Sqlite>,
+    problem_id: &ProblemId,
+) -> Result<String, StoreError> {
+    let creator: Option<String> =
+        sqlx::query_scalar("SELECT created_by FROM problems WHERE id = ?")
+            .bind(&problem_id.0)
+            .fetch_optional(&mut **tx)
+            .await?;
+    creator.ok_or_else(|| StoreError::NotFound(format!("problem '{}'", problem_id.0)))
+}
+
+async fn load_planner_turn_model_name(
+    tx: &mut Transaction<'_, Sqlite>,
+    problem_id: &ProblemId,
+    turn_number: u64,
+) -> Result<String, StoreError> {
+    let cfg_json: Option<String> = sqlx::query_scalar(
+        "SELECT effective_config_json FROM planner_turns WHERE problem_id = ? AND turn_number = ?",
+    )
+    .bind(&problem_id.0)
+    .bind(turn_number as i64)
+    .fetch_optional(&mut **tx)
+    .await?;
+    if let Some(json) = cfg_json
+        && let Ok(cfg) = serde_json::from_str::<EffectivePlannerConfig>(&json)
+    {
+        return Ok(cfg.model().0.clone());
+    }
+    Ok("unknown".to_string())
+}
+
+async fn load_worker_model_name(
+    tx: &mut Transaction<'_, Sqlite>,
+    problem_id: &ProblemId,
+    task_id: &TaskId,
+) -> Result<String, StoreError> {
+    let run_cfg: Option<String> = sqlx::query_scalar(
+        "SELECT effective_config_json FROM task_runs WHERE task_id = ? AND problem_id = ?",
+    )
+    .bind(&task_id.0)
+    .bind(&problem_id.0)
+    .fetch_optional(&mut **tx)
+    .await?;
+    if let Some(json) = run_cfg
+        && let Ok(cfg) = serde_json::from_str::<EffectiveWorkerConfig>(&json)
+    {
+        return Ok(cfg.model().0.clone());
+    }
+    if let Ok(spec) = load_task_spec(tx, problem_id, task_id).await {
+        return Ok(spec.model.0);
+    }
+    Ok("unknown".to_string())
+}
+
+fn map_breakdown_rows(rows: Vec<sqlx::sqlite::SqliteRow>) -> Result<Vec<UsageBreakdownRow>, StoreError> {
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        let input_tokens = row.try_get::<i64, _>("in_toks")? as u64;
+        let output_tokens = row.try_get::<i64, _>("out_toks")? as u64;
+        out.push(UsageBreakdownRow {
+            key: row.try_get("grp")?,
+            input_tokens,
+            output_tokens,
+            total_tokens: input_tokens.saturating_add(output_tokens),
+            calls: row.try_get::<i64, _>("calls")? as u64,
+        });
+    }
+    Ok(out)
+}
+
+fn agent_role_as_str(role: AgentRole) -> &'static str {
+    match role {
+        AgentRole::Planner => "planner",
+        AgentRole::Worker => "worker",
+        AgentRole::Auditor => "auditor",
+    }
+}
+
+fn normalize_since_bound(raw: &str) -> String {
+    let s = raw.trim();
+    if s.len() == 10 && s.as_bytes().get(4) == Some(&b'-') && s.as_bytes().get(7) == Some(&b'-') {
+        format!("{s}T00:00:00.000Z")
+    } else {
+        s.to_string()
+    }
+}
+
+fn normalize_until_bound(raw: &str) -> String {
+    let s = raw.trim();
+    if s.len() == 10 && s.as_bytes().get(4) == Some(&b'-') && s.as_bytes().get(7) == Some(&b'-') {
+        format!("{s}T23:59:59.999Z")
+    } else {
+        s.to_string()
     }
 }

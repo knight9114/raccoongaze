@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use serde_json::{Value, json};
 
 use swarm_core::config::primitives::HarnessKind;
+use swarm_core::protocol::TokenUsage;
 
 use crate::errors::HarnessError;
 use crate::mcp::render_codex_mcp_toml;
@@ -262,7 +263,33 @@ impl HarnessAdapter for CodexAdapter {
                 }
                 vec![HarnessEvent::Ignored]
             }
-            Some("turn.completed") => vec![HarnessEvent::TurnComplete],
+            Some("turn.completed") => {
+                let mut events = Vec::new();
+                if let Some(u) = val.get("usage") {
+                    let input_tokens = u
+                        .get("input_tokens")
+                        .or_else(|| u.get("prompt_tokens"))
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    let output_tokens = u
+                        .get("output_tokens")
+                        .or_else(|| u.get("completion_tokens"))
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    let usage = TokenUsage {
+                        input_tokens,
+                        output_tokens,
+                    };
+                    if !usage.is_zero() {
+                        events.push(HarnessEvent::StepUsage {
+                            step_id: None,
+                            usage,
+                        });
+                    }
+                }
+                events.push(HarnessEvent::TurnComplete);
+                events
+            }
             Some("turn.failed") | Some("error") => {
                 let msg = val
                     .get("message")

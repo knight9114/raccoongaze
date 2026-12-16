@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use serde_json::{Value, json};
 
 use swarm_core::config::primitives::{FsAccessMode, HarnessKind};
+use swarm_core::protocol::TokenUsage;
 
 use crate::errors::HarnessError;
 use crate::mcp::render_mcp_servers_json;
@@ -175,38 +176,41 @@ impl HarnessAdapter for ClaudeAdapter {
         match val.get("type").and_then(Value::as_str) {
             Some("assistant") => {
                 let mut events = Vec::new();
-                if let Some(blocks) = val
-                    .get("message")
-                    .and_then(|m| m.get("content"))
-                    .and_then(Value::as_array)
-                {
-                    for block in blocks {
-                        match block.get("type").and_then(Value::as_str) {
-                            Some("tool_use") => {
-                                let name = block
-                                    .get("name")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or("unknown")
-                                    .to_string();
-                                let input = block.get("input").cloned().unwrap_or(Value::Null);
-                                let call_id =
-                                    block.get("id").and_then(Value::as_str).map(String::from);
-                                let classification = classify_tool_name(&name, &input);
-                                let summary = summarize_tool_input(&name, &input);
-                                events.push(HarnessEvent::ToolCall(NormalizedToolCall {
-                                    call_id,
-                                    raw_tool_name: name,
-                                    classification,
-                                    summary,
-                                    raw_input: input,
-                                }));
-                            }
-                            Some("text") => {
-                                if let Some(text) = block.get("text").and_then(Value::as_str) {
-                                    events.push(HarnessEvent::AssistantText(text.to_string()));
+                if let Some(msg) = val.get("message") {
+                    if let Some(usage) = msg.get("usage").and_then(extract_anthropic_usage) {
+                        let step_id = msg.get("id").and_then(Value::as_str).map(String::from);
+                        events.push(HarnessEvent::StepUsage { step_id, usage });
+                    }
+                    if let Some(blocks) = msg.get("content").and_then(Value::as_array) {
+                        for block in blocks {
+                            match block.get("type").and_then(Value::as_str) {
+                                Some("tool_use") => {
+                                    let name = block
+                                        .get("name")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("unknown")
+                                        .to_string();
+                                    let input =
+                                        block.get("input").cloned().unwrap_or(Value::Null);
+                                    let call_id =
+                                        block.get("id").and_then(Value::as_str).map(String::from);
+                                    let classification = classify_tool_name(&name, &input);
+                                    let summary = summarize_tool_input(&name, &input);
+                                    events.push(HarnessEvent::ToolCall(NormalizedToolCall {
+                                        call_id,
+                                        raw_tool_name: name,
+                                        classification,
+                                        summary,
+                                        raw_input: input,
+                                    }));
                                 }
+                                Some("text") => {
+                                    if let Some(text) = block.get("text").and_then(Value::as_str) {
+                                        events.push(HarnessEvent::AssistantText(text.to_string()));
+                                    }
+                                }
+                                _ => {}
                             }
-                            _ => {}
                         }
                     }
                 }
@@ -218,6 +222,10 @@ impl HarnessAdapter for ClaudeAdapter {
                 }
             }
             Some("result") => {
+                let mut events = Vec::new();
+                if let Some(usage) = extract_claude_result_usage(&val) {
+                    events.push(HarnessEvent::TotalUsage(usage));
+                }
                 let text = val
                     .get("result")
                     .and_then(Value::as_str)
@@ -231,13 +239,67 @@ impl HarnessAdapter for ClaudeAdapter {
                     .get("is_error")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
-                vec![HarnessEvent::FinalOutput {
+                events.push(HarnessEvent::FinalOutput {
                     text,
                     structured,
                     is_error,
-                }]
+                });
+                events
             }
             _ => vec![HarnessEvent::Ignored],
         }
     }
+}
+
+fn extract_anthropic_usage(u: &Value) -> Option<TokenUsage> {
+    let base_in = u.get("input_tokens").and_then(Value::as_u64).unwrap_or(0);
+    let cache_read = u
+        .get("cache_read_input_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let cache_write = u
+        .get("cache_creation_input_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let output_tokens = u.get("output_tokens").and_then(Value::as_u64).unwrap_or(0);
+    let usage = TokenUsage {
+        input_tokens: base_in
+            .saturating_add(cache_read)
+            .saturating_add(cache_write),
+        output_tokens,
+    };
+    (!usage.is_zero()).then_some(usage)
+}
+
+fn extract_claude_result_usage(val: &Value) -> Option<TokenUsage> {
+    if let Some(usage) = val.get("usage").and_then(extract_anthropic_usage) {
+        return Some(usage);
+    }
+    let model_map = val.get("modelUsage").and_then(Value::as_object)?;
+    let mut sum = TokenUsage::default();
+    for entry in model_map.values() {
+        let base_in = entry
+            .get("inputTokens")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let cache_read = entry
+            .get("cacheReadInputTokens")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let cache_write = entry
+            .get("cacheCreationInputTokens")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let output_tokens = entry
+            .get("outputTokens")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        sum.saturating_add_assign(TokenUsage {
+            input_tokens: base_in
+                .saturating_add(cache_read)
+                .saturating_add(cache_write),
+            output_tokens,
+        });
+    }
+    (!sum.is_zero()).then_some(sum)
 }

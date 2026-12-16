@@ -19,7 +19,7 @@ use swarm_store::{NodeSummary, ProblemDetailView, ProblemSummary, SwarmStore};
 
 use crate::state::AppState;
 use crate::tls::{AuthenticatedClient, ensure_node_owner, ensure_user_allowed};
-use crate::ui::{Banner, UiError, is_admin_client, render_html};
+use crate::ui::{Banner, UiError, format_tokens, is_admin_client, render_html};
 
 const INITIAL_MESSAGE_WINDOW: usize = 50;
 
@@ -109,6 +109,7 @@ struct TaskItemView {
     model: String,
     state: String,
     can_cancel: bool,
+    usage_label: String,
     body: String,
 }
 
@@ -138,6 +139,8 @@ struct ProblemLiveData {
     can_cancel: bool,
     statement: String,
     project_directory: String,
+    usage_summary: String,
+    usage_breakdown: String,
     messages: Vec<MessageItemView>,
     tasks: Vec<TaskItemView>,
     audit_events: Vec<AuditItemView>,
@@ -574,19 +577,41 @@ fn build_problem_live_data(view: &ProblemDetailView, banner: Option<Banner>) -> 
     let tasks = view
         .tasks
         .iter()
-        .map(|t| TaskItemView {
-            task_id: t.task_id.0.clone(),
-            role: t.spec.role.clone(),
-            model: t.spec.model.0.clone(),
-            can_cancel: matches!(
-                t.state.as_str(),
-                "auditing_proposal" | "queued" | "dispatched" | "running"
-            ),
-            state: t.state.clone(),
-            body: t
-                .output
-                .clone()
-                .unwrap_or_else(|| t.spec.instructions.clone()),
+        .map(|t| {
+            let worker_tot = t.worker_usage.total_tokens();
+            let audit_tot = t.audit_usage.total_tokens();
+            let usage_label = match (worker_tot > 0, audit_tot > 0) {
+                (true, true) => format!(
+                    "worker {} tok (in {} / out {}), audit {} tok",
+                    format_tokens(worker_tot),
+                    format_tokens(t.worker_usage.input_tokens),
+                    format_tokens(t.worker_usage.output_tokens),
+                    format_tokens(audit_tot),
+                ),
+                (true, false) => format!(
+                    "{} tok (in {} / out {})",
+                    format_tokens(worker_tot),
+                    format_tokens(t.worker_usage.input_tokens),
+                    format_tokens(t.worker_usage.output_tokens),
+                ),
+                (false, true) => format!("audit {} tok", format_tokens(audit_tot)),
+                (false, false) => String::new(),
+            };
+            TaskItemView {
+                task_id: t.task_id.0.clone(),
+                role: t.spec.role.clone(),
+                model: t.spec.model.0.clone(),
+                can_cancel: matches!(
+                    t.state.as_str(),
+                    "auditing_proposal" | "queued" | "dispatched" | "running"
+                ),
+                state: t.state.clone(),
+                usage_label,
+                body: t
+                    .output
+                    .clone()
+                    .unwrap_or_else(|| t.spec.instructions.clone()),
+            }
         })
         .collect();
 
@@ -600,6 +625,31 @@ fn build_problem_live_data(view: &ProblemDetailView, banner: Option<Banner>) -> 
             reason: a.reason.clone(),
         })
         .collect();
+
+    let usage_summary = format!(
+        "{} total (in {} / out {})",
+        format_tokens(view.usage_total.total_tokens()),
+        format_tokens(view.usage_total.input_tokens),
+        format_tokens(view.usage_total.output_tokens),
+    );
+    let role_parts: Vec<String> = view
+        .usage_by_role
+        .iter()
+        .map(|r| format!("{}: {}", r.key, format_tokens(r.total_tokens)))
+        .collect();
+    let model_parts: Vec<String> = view
+        .usage_by_model
+        .iter()
+        .map(|m| format!("{}: {}", m.key, format_tokens(m.total_tokens)))
+        .collect();
+    let usage_breakdown = match (role_parts.is_empty(), model_parts.is_empty()) {
+        (true, true) => String::new(),
+        _ => format!(
+            "Roles [{}] · Models [{}]",
+            role_parts.join(", "),
+            model_parts.join(", ")
+        ),
+    };
 
     ProblemLiveData {
         problem_id: view.problem_id.0.clone(),
@@ -619,6 +669,8 @@ fn build_problem_live_data(view: &ProblemDetailView, banner: Option<Banner>) -> 
         banner,
         oldest_shown_id,
         hidden_messages: total_msgs - start_idx,
+        usage_summary,
+        usage_breakdown,
     }
 }
 

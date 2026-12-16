@@ -1,0 +1,62 @@
+{% extends "base.html" %}
+{% block content %}
+<article class="card">
+  <div class="card-header">
+    <h2>Token Usage</h2>
+    <span class="muted">
+      {% if is_admin %}Showing organization-wide usage (filterable){% else %}Scoped to {{ actor }}{% endif %}
+    </span>
+  </div>
+  <form hx-get="/ui/partials/usage" hx-target="#usage-report" hx-swap="innerHTML">
+    <div class="row-3">
+      {% if is_admin %}
+      <label>
+        User Email
+        <input type="text" name="user_email" value="{{ filters.user_email }}" placeholder="all users" />
+      </label>
+      {% endif %}
+      <label>
+        Model
+        <input type="text" name="model" value="{{ filters.model }}" placeholder="all models" />
+      </label>
+      <label>
+        Role
+        <select name="role">
+          <option value="" {% if filters.role.is_empty() %}selected{% endif %}>All roles</option>
+          <option value="planner" {% if filters.role == "planner" %}selected{% endif %}>Planner</option>
+          <option value="worker" {% if filters.role == "worker" %}selected{% endif %}>Worker</option>
+          <option value="auditor" {% if filters.role == "auditor" %}selected{% endif %}>Auditor</option>
+        </select>
+      </label>
+    </div>
+    <div class="row-3">
+      <label>
+        Problem ID
+        <input type="text" name="problem_id" value="{{ filters.problem_id }}" placeholder="all problems" />
+      </label>
+      <label>
+        Task ID
+        <input type="text" name="task_id" value="{{ filters.task_id }}" placeholder="all tasks" />
+      </label>
+      <div class="row">
+        <label>
+          Since (UTC)
+          <input type="date" name="since" value="{{ filters.since }}" />
+        </label>
+        <label>
+          Until (UTC)
+          <input type="date" name="until" value="{{ filters.until }}" />
+        </label>
+      </div>
+    </div>
+    <div class="actions">
+      <button type="submit">Apply Filters</button>
+      <a href="/ui/usage" class="muted">Reset</a>
+    </div>
+  </form>
+</article>
+
+<div id="usage-report">
+  {% include "partials/usage_report.html" %}
+</div>
+{% endblock %}

@@ -473,7 +473,7 @@ impl NodeRuntime {
                             .complete_worker_task(
                                 &problem_id,
                                 &task_id,
-                                &swarm_store::WorkerCompletion::Cancelled { output_text: None },
+                                &swarm_store::WorkerCompletion::Cancelled { output_text: None, usage: None },
                             )
                             .await;
                     });
@@ -568,6 +568,8 @@ impl NodeRuntime {
                         "auditor config resolution failed (fail-closed): {err}"
                     )),
                     trace: Some(json!({ "config_error": err.to_string() })),
+                    model: None,
+                    usage: None,
                 };
                 self.client.record_audit_event(&event).await?;
                 return Ok(());

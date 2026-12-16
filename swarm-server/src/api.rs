@@ -7,12 +7,13 @@ use serde::{Deserialize, Serialize};
 use swarm_core::config::host::HostProfile;
 use swarm_core::config::jobs::{ProblemSpec, TaskSpec};
 use swarm_core::config::policy::AdminPolicy;
-use swarm_core::config::primitives::{HostProfileHash, PolicyVersion};
-use swarm_core::protocol::{MessageId, NodeId, PlannerOutput, ProblemId, TaskId};
 use swarm_core::state::{ProblemAggregate, ProblemEvent};
+use swarm_core::config::primitives::{AgentRole, HostProfileHash, PolicyVersion};
+use swarm_core::protocol::{MessageId, NodeId, PlannerOutput, ProblemId, TaskId, TokenUsage};
 use swarm_store::store::{AuditEventResult, ClaimedPlannerTurn, PendingNodeWork, PlannerTurnResult};
 use swarm_store::{
-    NewAuditEvent, NodeSummary, PolicyVersionSummary, ProblemDetailView, ProblemSummary, SwarmStore, WorkerClaimOutcome, WorkerCompletion,
+    NewAuditEvent, NodeSummary, PolicyVersionSummary, ProblemDetailView, ProblemSummary,
+    SwarmStore, UsageQuery, UsageReport, WorkerClaimOutcome, WorkerCompletion,
 };
 
 use crate::errors::ApiError;
@@ -74,6 +75,7 @@ pub fn api_router<S: SwarmStore + Clone + 'static>(state: AppState<S>) -> Router
             "/problems/{problem_id}/tasks/{task_id}/cancel",
             post(cancel_task::<S>),
         )
+        .route("/usage", get(get_usage_report::<S>))
         .route_layer(middleware::from_fn_with_state(
             state,
             require_allowed_user_mw::<S>,
@@ -125,9 +127,34 @@ pub struct CancelProblemRequest {
 }
 
 #[derive(Deserialize)]
+#[serde(untagged)]
+pub enum CompletePlannerTurnRequest {
+    WithUsage {
+        output: PlannerOutput,
+        #[serde(default)]
+        usage: Option<TokenUsage>,
+    },
+    Legacy(PlannerOutput),
+}
+
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FailPlannerTurnRequest {
     pub error: String,
+    #[serde(default)]
+    pub usage: Option<TokenUsage>,
+}
+
+#[derive(Default, Deserialize)]
+pub struct UsageQueryParams {
+    pub user_email: Option<String>,
+    pub model: Option<String>,
+    pub role: Option<String>,
+    pub problem_id: Option<String>,
+    pub task_id: Option<String>,
+    pub since: Option<String>,
+    pub until: Option<String>,
+    pub limit: Option<i64>,
 }
 
 async fn get_latest_policy<S: SwarmStore>(
@@ -276,13 +303,17 @@ async fn complete_planner_turn<S: SwarmStore>(
     State(state): State<AppState<S>>,
     Extension(client): Extension<AuthenticatedClient>,
     Path((problem_id, turn)): Path<(ProblemId, u64)>,
-    Json(output): Json<PlannerOutput>,
+    Json(req): Json<CompletePlannerTurnRequest>,
 ) -> Result<Json<PlannerTurnResult>, ApiError> {
     let target_node_id = state.store.problem_target_node(&problem_id).await?;
     ensure_node_owner(&state.store, &client, &target_node_id).await?;
+    let (output, usage) = match req {
+        CompletePlannerTurnRequest::WithUsage { output, usage } => (output, usage),
+        CompletePlannerTurnRequest::Legacy(output) => (output, None),
+    };
     let mut res = state
         .store
-        .complete_planner_turn(&problem_id, turn, output)
+        .complete_planner_turn(&problem_id, turn, output, usage)
         .await?;
     state.hub.publish_all(std::mem::take(&mut res.outbox));
     Ok(Json(res))
@@ -299,10 +330,61 @@ async fn fail_planner_turn<S: SwarmStore>(
     require_non_empty("error", &req.error)?;
     let (agg, outbox) = state
         .store
-        .fail_planner_turn(&problem_id, turn, req.error)
+        .fail_planner_turn(&problem_id, turn, req.error, req.usage)
         .await?;
     state.hub.publish_all(outbox);
     Ok(Json(agg))
+}
+
+async fn get_usage_report<S: SwarmStore>(
+    State(state): State<AppState<S>>,
+    Extension(client): Extension<AuthenticatedClient>,
+    Query(params): Query<UsageQueryParams>,
+) -> Result<Json<UsageReport>, ApiError> {
+    let caller = client.email.trim().to_ascii_lowercase();
+    let is_admin = ensure_admin_user(&state.store, &client).await.is_ok();
+
+    let requested_user = clean_opt(params.user_email);
+    let effective_user = if is_admin {
+        requested_user
+    } else if let Some(ref req_u) = requested_user
+        && !req_u.eq_ignore_ascii_case(&caller)
+    {
+        return Err(ApiError::Forbidden(
+            "non-admin users may only query their own token usage".into(),
+        ));
+    } else {
+        Some(caller)
+    };
+
+    let role = match clean_opt(params.role).as_deref() {
+        None => None,
+        Some("planner") => Some(AgentRole::Planner),
+        Some("worker") => Some(AgentRole::Worker),
+        Some("auditor") => Some(AgentRole::Auditor),
+        Some(other) => {
+            return Err(ApiError::BadRequest(format!(
+                "invalid role '{other}' (expected planner, worker, or auditor)"
+            )));
+        }
+    };
+
+    let query = UsageQuery {
+        user_email: effective_user,
+        model: clean_opt(params.model),
+        role,
+        problem_id: clean_opt(params.problem_id).map(ProblemId),
+        task_id: clean_opt(params.task_id).map(TaskId),
+        since: clean_opt(params.since),
+        until: clean_opt(params.until),
+        limit: params.limit,
+    };
+
+    Ok(Json(state.store.query_usage(&query).await?))
+}
+
+fn clean_opt(raw: Option<String>) -> Option<String> {
+    raw.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
 }
 
 async fn get_task_spec<S: SwarmStore>(

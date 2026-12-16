@@ -9,9 +9,11 @@ use swarm_core::{
         host::HostProfile,
         jobs::{ProblemSpec, TaskSpec},
         policy::AdminPolicy,
-        primitives::{HostProfileHash, PolicyVersion, ToolCategory},
+        primitives::{AgentRole, HostProfileHash, ModelId, PolicyVersion, ToolCategory},
     },
-    protocol::{AuditDecision, MessageId, NodeId, PlannerOutput, ProblemId, SseEvent, TaskId},
+    protocol::{
+        AuditDecision, MessageId, NodeId, PlannerOutput, ProblemId, SseEvent, TaskId, TokenUsage,
+    },
     state::{PlannerInboxItem, ProblemAggregate, ProblemEvent, TaskFailureReason},
 };
 
@@ -60,14 +62,20 @@ pub enum WorkerClaimOutcome {
 pub enum WorkerCompletion {
     Completed {
         output_text: String,
+        #[serde(default)]
+        usage: Option<TokenUsage>,
     },
     Failed {
         reason: TaskFailureReason,
         output_text: Option<String>,
         audit_trace: Option<Value>,
+        #[serde(default)]
+        usage: Option<TokenUsage>,
     },
     Cancelled {
         output_text: Option<String>,
+        #[serde(default)]
+        usage: Option<TokenUsage>,
     },
 }
 
@@ -87,6 +95,10 @@ pub struct NewAuditEvent {
     pub host_profile_hash: HostProfileHash,
     pub decision: AuditDecision,
     pub trace: Option<Value>,
+    #[serde(default)]
+    pub model: Option<ModelId>,
+    #[serde(default)]
+    pub usage: Option<TokenUsage>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -110,6 +122,38 @@ pub struct PolicyVersionSummary {
     pub version: PolicyVersion,
     pub created_by: String,
     pub created_at: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct UsageQuery {
+    pub user_email: Option<String>,
+    pub model: Option<String>,
+    pub role: Option<AgentRole>,
+    pub problem_id: Option<ProblemId>,
+    pub task_id: Option<TaskId>,
+    pub since: Option<String>,
+    pub until: Option<String>,
+    pub limit: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UsageBreakdownRow {
+    pub key: String,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub total_tokens: u64,
+    pub calls: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct UsageReport {
+    pub total: TokenUsage,
+    pub total_calls: u64,
+    pub by_user: Vec<UsageBreakdownRow>,
+    pub by_model: Vec<UsageBreakdownRow>,
+    pub by_role: Vec<UsageBreakdownRow>,
+    pub by_problem: Vec<UsageBreakdownRow>,
+    pub by_task: Vec<UsageBreakdownRow>,
 }
 
 pub trait SwarmStore: Send + Sync {
@@ -163,6 +207,7 @@ pub trait SwarmStore: Send + Sync {
         problem_id: &ProblemId,
         turn_number: u64,
         output: PlannerOutput,
+        usage: Option<TokenUsage>,
     ) -> impl Future<Output = Result<PlannerTurnResult, StoreError>> + Send;
 
     fn apply_problem_event(
@@ -227,6 +272,7 @@ pub trait SwarmStore: Send + Sync {
         problem_id: &ProblemId,
         turn_number: u64,
         error: String,
+        usage: Option<TokenUsage>,
     ) -> impl Future<Output = Result<(ProblemAggregate, Vec<OutboxEnvelope>), StoreError>> + Send;
 
     fn get_task_spec(
@@ -259,6 +305,11 @@ pub trait SwarmStore: Send + Sync {
         &self,
         node_id: &NodeId,
     ) -> impl Future<Output = Result<Vec<OutboxEnvelope>, StoreError>> + Send;
+
+    fn query_usage(
+        &self,
+        query: &UsageQuery,
+    ) -> impl Future<Output = Result<UsageReport, StoreError>> + Send;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -299,6 +350,10 @@ pub struct TaskView {
     pub spec: TaskSpec,
     pub state: String,
     pub output: Option<String>,
+    #[serde(default)]
+    pub worker_usage: TokenUsage,
+    #[serde(default)]
+    pub audit_usage: TokenUsage,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -324,6 +379,12 @@ pub struct ProblemDetailView {
     pub messages: Vec<ProblemMessageRecord>,
     pub tasks: Vec<TaskView>,
     pub audit_events: Vec<AuditEventRecord>,
+    #[serde(default)]
+    pub usage_total: TokenUsage,
+    #[serde(default)]
+    pub usage_by_role: Vec<UsageBreakdownRow>,
+    #[serde(default)]
+    pub usage_by_model: Vec<UsageBreakdownRow>,
     pub created_at: String,
     pub updated_at: String,
 }

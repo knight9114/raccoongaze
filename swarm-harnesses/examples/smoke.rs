@@ -153,6 +153,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     );
                 }
                 HarnessEvent::AssistantText(t) => println!("[EVENT Text] {t}"),
+                HarnessEvent::StepUsage { usage, .. } | HarnessEvent::TotalUsage(usage) => {
+                    println!(
+                        "[EVENT Usage] in={} out={}",
+                        usage.input_tokens, usage.output_tokens
+                    );
+                }
                 HarnessEvent::Ignored => {}
                 HarnessEvent::TurnComplete => println!("[EVENT TurnComplete]"),
             }

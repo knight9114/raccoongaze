@@ -23,6 +23,32 @@ string_id!(ProblemId);
 string_id!(TaskId);
 string_id!(MessageId);
 
+/// Normalized LLM token counts reported across Planner, Worker, and Auditor executions.
+/// `input_tokens` represents total prompt/input tokens (including any cached prompt tokens)
+/// so counts are comparable across Anthropic and OpenAI-compatible backends.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TokenUsage {
+    #[serde(default)]
+    pub input_tokens: u64,
+    #[serde(default)]
+    pub output_tokens: u64,
+}
+
+impl TokenUsage {
+    pub fn total_tokens(&self) -> u64 {
+        self.input_tokens.saturating_add(self.output_tokens)
+    }
+
+    pub fn is_zero(&self) -> bool {
+        self.input_tokens == 0 && self.output_tokens == 0
+    }
+
+    pub fn saturating_add_assign(&mut self, other: Self) {
+        self.input_tokens = self.input_tokens.saturating_add(other.input_tokens);
+        self.output_tokens = self.output_tokens.saturating_add(other.output_tokens);
+    }
+}
+
 /// Structured JSON payload emitted by the Planner harness at the end of a turn.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

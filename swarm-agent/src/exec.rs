@@ -17,6 +17,7 @@ use swarm_core::config::effective::{
 use swarm_core::config::host::HostSecrets;
 use swarm_core::config::primitives::ToolCategory;
 use swarm_core::config::primitives::{AgentRole, FsAccessMode, ModelId};
+use swarm_core::protocol::TokenUsage;
 use swarm_harnesses::ToolClassification;
 use swarm_harnesses::{
     FinalHarnessResult, HarnessRunRequest, NormalizedToolCall, OutputAccumulator, adapter_for,
@@ -79,20 +80,24 @@ pub enum ExecOutcome {
         exit_code: Option<i32>,
         result: Option<FinalHarnessResult>,
         stderr_tail: String,
+        usage: Option<TokenUsage>,
     },
     AbortedByToolHook {
         reason: String,
         partial_output: Option<String>,
         audit_trace: Option<Value>,
         is_auditor_error: bool,
+        usage: Option<TokenUsage>,
     },
     Cancelled {
         reason: String,
         partial_output: Option<String>,
+        usage: Option<TokenUsage>,
     },
     TimedOut {
         timeout_secs: u64,
         partial_output: Option<String>,
+        usage: Option<TokenUsage>,
     },
 }
 
@@ -265,31 +270,37 @@ pub async fn run_sandboxed_harness(
             sig_opt = recv_abort(&mut abort_rx) => {
                 if let Some(sig) = sig_opt {
                     running.terminate_gracefully().await;
+                    let usage = acc.usage();
                     let partial = acc.clone().finish().map(|r| r.text);
                     break Ok(Some(ExecOutcome::AbortedByToolHook {
                         reason: sig.reason,
                         partial_output: partial,
                         audit_trace: sig.audit_trace,
                         is_auditor_error: sig.is_auditor_error,
+                        usage,
                     }));
                 }
                 abort_rx = None;
             }
             _ = &mut deadline => {
                 running.terminate_gracefully().await;
+                let usage = acc.usage();
                 let partial = acc.clone().finish().map(|r| r.text);
                 break Ok(Some(ExecOutcome::TimedOut {
                     timeout_secs: params.timeout_secs,
                     partial_output: partial,
+                    usage,
                 }));
             }
             kill_res = recv_kill(&mut kill_rx) => {
                 if let Some(reason) = kill_res {
                     running.terminate_gracefully().await;
+                    let usage = acc.usage();
                     let partial = acc.clone().finish().map(|r| r.text);
                     break Ok(Some(ExecOutcome::Cancelled {
                         reason,
                         partial_output: partial,
+                        usage,
                     }));
                 }
                 kill_rx = None;
@@ -325,11 +336,13 @@ pub async fn run_sandboxed_harness(
 
     let status = running.wait().await?;
     let stderr_tail = stderr_task.join().await.unwrap_or_default();
+    let usage = acc.usage();
 
     Ok(ExecOutcome::Completed {
         exit_code: status.code(),
         result: acc.finish(),
         stderr_tail,
+        usage,
     })
 }
 

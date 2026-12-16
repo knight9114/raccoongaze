@@ -1,0 +1,127 @@
+<div class="card">
+  <div class="card-header">
+    <h3>Summary</h3>
+    <div class="actions">
+      <span class="badge">Total: {{ report.total_tokens }} tokens</span>
+      <span class="badge">Input: {{ report.input_tokens }}</span>
+      <span class="badge">Output: {{ report.output_tokens }}</span>
+      <span class="badge">Recorded Calls: {{ report.total_calls }}</span>
+    </div>
+  </div>
+</div>
+
+<section class="grid">
+  {% if report.is_admin %}
+  <article class="card">
+    <h3>By User</h3>
+    <table>
+      <thead><tr><th>User</th><th>Input</th><th>Output</th><th>Total</th><th>Calls</th></tr></thead>
+      <tbody>
+        {% if report.by_user.is_empty() %}
+        <tr><td colspan="5" class="muted">No usage recorded.</td></tr>
+        {% else %}
+        {% for r in report.by_user %}
+        <tr>
+          <td><code>{{ r.key }}</code></td>
+          <td>{{ r.input_tokens }}</td>
+          <td>{{ r.output_tokens }}</td>
+          <td><strong>{{ r.total_tokens }}</strong></td>
+          <td class="muted">{{ r.calls }}</td>
+        </tr>
+        {% endfor %}
+        {% endif %}
+      </tbody>
+    </table>
+  </article>
+  {% endif %}
+
+  <article class="card">
+    <h3>By Model</h3>
+    <table>
+      <thead><tr><th>Model</th><th>Input</th><th>Output</th><th>Total</th><th>Calls</th></tr></thead>
+      <tbody>
+        {% if report.by_model.is_empty() %}
+        <tr><td colspan="5" class="muted">No usage recorded.</td></tr>
+        {% else %}
+        {% for r in report.by_model %}
+        <tr>
+          <td><code>{{ r.key }}</code></td>
+          <td>{{ r.input_tokens }}</td>
+          <td>{{ r.output_tokens }}</td>
+          <td><strong>{{ r.total_tokens }}</strong></td>
+          <td class="muted">{{ r.calls }}</td>
+        </tr>
+        {% endfor %}
+        {% endif %}
+      </tbody>
+    </table>
+  </article>
+
+  <article class="card">
+    <h3>By Role</h3>
+    <table>
+      <thead><tr><th>Role</th><th>Input</th><th>Output</th><th>Total</th><th>Calls</th></tr></thead>
+      <tbody>
+        {% if report.by_role.is_empty() %}
+        <tr><td colspan="5" class="muted">No usage recorded.</td></tr>
+        {% else %}
+        {% for r in report.by_role %}
+        <tr>
+          <td><code>{{ r.key }}</code></td>
+          <td>{{ r.input_tokens }}</td>
+          <td>{{ r.output_tokens }}</td>
+          <td><strong>{{ r.total_tokens }}</strong></td>
+          <td class="muted">{{ r.calls }}</td>
+        </tr>
+        {% endfor %}
+        {% endif %}
+      </tbody>
+    </table>
+  </article>
+</section>
+
+<section class="grid">
+  <article class="card">
+    <h3>By Problem</h3>
+    <table>
+      <thead><tr><th>Problem</th><th>Input</th><th>Output</th><th>Total</th><th>Calls</th></tr></thead>
+      <tbody>
+        {% if report.by_problem.is_empty() %}
+        <tr><td colspan="5" class="muted">No usage recorded.</td></tr>
+        {% else %}
+        {% for r in report.by_problem %}
+        <tr>
+          <td><a href="/ui/problems/{{ r.key }}"><code>{{ r.key }}</code></a></td>
+          <td>{{ r.input_tokens }}</td>
+          <td>{{ r.output_tokens }}</td>
+          <td><strong>{{ r.total_tokens }}</strong></td>
+          <td class="muted">{{ r.calls }}</td>
+        </tr>
+        {% endfor %}
+        {% endif %}
+      </tbody>
+    </table>
+  </article>
+
+  <article class="card">
+    <h3>By Task</h3>
+    <table>
+      <thead><tr><th>Task</th><th>Input</th><th>Output</th><th>Total</th><th>Calls</th></tr></thead>
+      <tbody>
+        {% if report.by_task.is_empty() %}
+        <tr><td colspan="5" class="muted">No task usage recorded.</td></tr>
+        {% else %}
+        {% for r in report.by_task %}
+        <tr>
+          <td><code>{{ r.key }}</code></td>
+          <td>{{ r.input_tokens }}</td>
+          <td>{{ r.output_tokens }}</td>
+          <td><strong>{{ r.total_tokens }}</strong></td>
+          <td class="muted">{{ r.calls }}</td>
+        </tr>
+        {% endfor %}
+        {% endif %}
+      </tbody>
+    </table>
+  </article>
+</section>

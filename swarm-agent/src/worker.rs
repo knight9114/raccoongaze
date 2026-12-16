@@ -106,6 +106,7 @@ pub async fn run_worker_task(
                         },
                         output_text: None,
                         audit_trace: None,
+                        usage: None,
                     },
                 )
                 .await;
@@ -248,14 +249,17 @@ pub async fn run_worker_task(
         Ok(ExecOutcome::Completed {
             exit_code: Some(0),
             result: Some(res),
+            usage,
             ..
         }) if !res.is_error => WorkerCompletion::Completed {
             output_text: res.text,
+            usage,
         },
         Ok(ExecOutcome::Completed {
             exit_code,
             result,
             stderr_tail,
+            usage,
         }) => {
             let output_text = result.as_ref().map(|r| r.text.clone());
             let mut parts = Vec::new();
@@ -279,6 +283,7 @@ pub async fn run_worker_task(
                 reason: TaskFailureReason::ExecutionFailed { error },
                 output_text,
                 audit_trace: None,
+                usage,
             }
         }
         Ok(ExecOutcome::AbortedByToolHook {
@@ -286,6 +291,7 @@ pub async fn run_worker_task(
             partial_output,
             audit_trace,
             is_auditor_error,
+            usage,
         }) => {
             let failure_reason = if is_auditor_error {
                 TaskFailureReason::AuditorErrorFailClosed { error: reason }
@@ -296,18 +302,26 @@ pub async fn run_worker_task(
                 reason: failure_reason,
                 output_text: partial_output,
                 audit_trace,
+                usage,
             }
         }
-        Ok(ExecOutcome::Cancelled { partial_output, .. }) => WorkerCompletion::Cancelled {
+        Ok(ExecOutcome::Cancelled {
+            partial_output,
+            usage,
+            ..
+        }) => WorkerCompletion::Cancelled {
             output_text: partial_output,
+            usage,
         },
         Ok(ExecOutcome::TimedOut {
             timeout_secs: _,
             partial_output,
+            usage,
         }) => WorkerCompletion::Failed {
             reason: TaskFailureReason::TimedOut,
             output_text: partial_output,
             audit_trace: None,
+            usage,
         },
         Err(err) => WorkerCompletion::Failed {
             reason: TaskFailureReason::ExecutionFailed {
@@ -315,6 +329,7 @@ pub async fn run_worker_task(
             },
             output_text: None,
             audit_trace: None,
+            usage: None,
         },
     };
 
@@ -335,7 +350,10 @@ async fn report_cancelled_best_effort(
         .complete_worker_task(
             problem_id,
             task_id,
-            &WorkerCompletion::Cancelled { output_text },
+            &WorkerCompletion::Cancelled {
+                output_text,
+                usage: None,
+            },
         )
         .await
     {

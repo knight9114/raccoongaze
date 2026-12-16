@@ -14,7 +14,7 @@ use swarm_core::config::effective::{ApiKeySource, EffectiveAuditorConfig, Resolv
 use swarm_core::config::host::HostSecrets;
 use swarm_core::config::jobs::{ProblemSpec, TaskSpec};
 use swarm_core::config::primitives::{ModelId, SecretString};
-use swarm_core::protocol::{AuditDecision, ProblemId, TaskId};
+use swarm_core::protocol::{AuditDecision, ProblemId, TaskId, TokenUsage};
 use swarm_harnesses::{FinalHarnessResult, NormalizedToolCall, ToolClassification};
 use swarm_sandbox::ensure_rustls_provider;
 use swarm_sandbox::tls::build_upstream_client_tls;
@@ -42,6 +42,7 @@ const ATTEMPT_TIMEOUT_SECS: u64 = 60;
 pub struct AuditOutcome {
     pub decision: AuditDecision,
     pub trace: Value,
+    pub usage: Option<TokenUsage>,
 }
 
 pub struct PreTaskAuditParams<'a> {
@@ -70,7 +71,7 @@ pub async fn handle_pre_task_audit(
     );
 
     let prompt = pre_task_audit_prompt(params.problem_spec, params.task_id, params.task_spec);
-    let (decision, trace) = match invoke_auditor(
+    let (decision, trace, usage) = match invoke_auditor(
         params.auditor_cfg,
         params.secrets,
         params.http_cache,
@@ -79,7 +80,7 @@ pub async fn handle_pre_task_audit(
     )
     .await
     {
-        Ok(out) => (out.decision, out.trace),
+        Ok(out) => (out.decision, out.trace, out.usage),
         Err(AgentError::Cancelled(reason)) => {
             // Leave task in AuditingProposal so a restarted node can re-audit cleanly.
             tracing::info!(
@@ -100,6 +101,7 @@ pub async fn handle_pre_task_audit(
             (
                 fail_closed_denial(format!("auditor execution failed (fail-closed): {err}")),
                 json!({ "auditor_error": err.to_string() }),
+                None,
             )
         }
     };
@@ -111,6 +113,8 @@ pub async fn handle_pre_task_audit(
         task = %params.task_id.0,
         approved,
         retries,
+        input_tokens = usage.map(|u| u.input_tokens).unwrap_or(0),
+        output_tokens = usage.map(|u| u.output_tokens).unwrap_or(0),
         elapsed_ms = started.elapsed().as_millis() as u64,
         "pre-task audit finished"
     );
@@ -124,6 +128,8 @@ pub async fn handle_pre_task_audit(
         host_profile_hash: params.auditor_cfg.provenance().host_profile_hash.clone(),
         decision,
         trace: Some(trace),
+        model: Some(params.auditor_cfg.model().clone()),
+        usage,
     };
 
     if let Err(err) = params.client.record_audit_event(&event).await {
@@ -220,6 +226,8 @@ pub async fn audit_runtime_tool_call(
                         "classification": format!("{:?}", params.tool_call.classification),
                         "auditor_error": err.to_string(),
                     })),
+                    model: Some(params.auditor_cfg.model().clone()),
+                    usage: None,
                 };
                 if let Err(log_err) = params.client.record_audit_event(&err_event).await {
                     tracing::warn!(
@@ -243,6 +251,8 @@ pub async fn audit_runtime_tool_call(
         host_profile_hash: params.auditor_cfg.provenance().host_profile_hash.clone(),
         decision: outcome.decision.clone(),
         trace: Some(outcome.trace.clone()),
+        model: Some(params.auditor_cfg.model().clone()),
+        usage: outcome.usage,
     };
 
     // Best-effort log to server; never let a transient logging error allow a denied tool through.
@@ -261,6 +271,16 @@ pub async fn audit_runtime_tool_call(
 #[derive(Deserialize)]
 struct ChatCompletionResponse {
     choices: Vec<ChatChoice>,
+    #[serde(default)]
+    usage: Option<ChatCompletionUsage>,
+}
+
+#[derive(Deserialize)]
+struct ChatCompletionUsage {
+    #[serde(default, alias = "input_tokens")]
+    prompt_tokens: u64,
+    #[serde(default, alias = "output_tokens")]
+    completion_tokens: u64,
 }
 
 #[derive(Deserialize)]
@@ -406,6 +426,13 @@ async fn run_direct_http_audit(
                 "invalid chat completions response JSON ({e}): {raw_body}"
             ))
         })?;
+        let usage = completion.usage.and_then(|u| {
+            let parsed = TokenUsage {
+                input_tokens: u.prompt_tokens,
+                output_tokens: u.completion_tokens,
+            };
+            (!parsed.is_zero()).then_some(parsed)
+        });
 
         let content_val = completion
             .choices
@@ -435,6 +462,7 @@ async fn run_direct_http_audit(
                 "retries": retries_used,
                 "raw_text": text,
             }),
+            usage,
         });
     }
 }
@@ -787,7 +815,7 @@ mod tests {
         let escaped = verdict_json.replace('"', "\\\"");
         Box::leak(
             format!(
-                r#"{{"choices":[{{"message":{{"role":"assistant","content":"{escaped}"}}}}]}}"#
+                r#"{{"choices":[{{"message":{{"role":"assistant","content":"{escaped}"}}}}],"usage":{{"prompt_tokens":120,"completion_tokens":18}}}}"#
             )
             .into_boxed_str(),
         )
@@ -831,6 +859,13 @@ mod tests {
         .unwrap();
         assert_eq!(approved.decision, AuditDecision::Approved);
         assert_eq!(approved.trace["retries"], json!(0));
+        assert_eq!(
+            approved.usage,
+            Some(TokenUsage {
+                input_tokens: 120,
+                output_tokens: 18,
+            })
+        );
 
         let denied = run_direct_http_audit(
             &AuditorClientCache::default(),

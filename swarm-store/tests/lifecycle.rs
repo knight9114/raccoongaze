@@ -20,14 +20,14 @@ use swarm_core::{
         },
         resolver::ConfigError,
     },
-    protocol::{AuditDecision, NodeId, PlannerDecision, PlannerOutput, SseEvent},
+    protocol::{AuditDecision, NodeId, PlannerDecision, PlannerOutput, SseEvent, TokenUsage},
     state::{
         PlannerInboxItem, PlannerStatus, ProblemFailureReason, ProblemStatus, TaskDenialReason,
         TaskFailureReason, TaskState,
     },
 };
 use swarm_store::{
-    AuditPhase, NewAuditEvent, SqliteStore, StoreError, SwarmStore, WorkerClaimOutcome,
+    AuditPhase, NewAuditEvent, SqliteStore, StoreError, SwarmStore, UsageQuery, WorkerClaimOutcome,
     WorkerCompletion, open_in_memory_pool,
 };
 
@@ -209,6 +209,10 @@ async fn full_swarm_lifecycle_policy_tightening_and_outbox_replay() {
                     ],
                 },
             },
+            Some(TokenUsage {
+                input_tokens: 1000,
+                output_tokens: 250,
+            }),
         )
         .await
         .unwrap();
@@ -228,6 +232,11 @@ async fn full_swarm_lifecycle_policy_tightening_and_outbox_replay() {
                 host_profile_hash: host_hash.clone(),
                 decision: AuditDecision::Approved,
                 trace: None,
+                model: Some(ModelId("claude-opus".into())),
+                usage: Some(TokenUsage {
+                    input_tokens: 150,
+                    output_tokens: 30,
+                }),
             })
             .await
             .unwrap();
@@ -303,6 +312,11 @@ async fn full_swarm_lifecycle_policy_tightening_and_outbox_replay() {
                 violated_rules: vec!["no-rm-rf".into()],
             },
             trace: Some(json!({ "cmd": "rm -rf /tmp/x" })),
+            model: Some(ModelId("claude-opus".into())),
+            usage: Some(TokenUsage {
+                input_tokens: 200,
+                output_tokens: 40,
+            }),
         })
         .await
         .unwrap();
@@ -318,6 +332,10 @@ async fn full_swarm_lifecycle_policy_tightening_and_outbox_replay() {
                 },
                 output_text: None,
                 audit_trace: Some(json!({ "audit_event_id": rt_audit.audit_event_id })),
+                usage: Some(TokenUsage {
+                    input_tokens: 3000,
+                    output_tokens: 600,
+                }),
             },
         )
         .await
@@ -375,6 +393,10 @@ async fn full_swarm_lifecycle_policy_tightening_and_outbox_replay() {
                     summary: "Blocked on ReadOnly policy; awaiting instructions.".into(),
                 },
             },
+            Some(TokenUsage {
+                input_tokens: 500,
+                output_tokens: 120,
+            }),
         )
         .await
         .unwrap();
@@ -418,6 +440,43 @@ async fn full_swarm_lifecycle_policy_tightening_and_outbox_replay() {
             version: PolicyVersion(1)
         }
     ));
+
+    // 14. Verify token usage ledger across planner, worker, and auditor + problem/task views
+    let report = store.query_usage(&UsageQuery::default()).await.unwrap();
+    // Planner: (1000+500 in, 250+120 out) = 1500/370
+    // Auditor: 2x(150/30) + 1x(200/40) = 500/100
+    // Worker:  3000/600
+    // Total:   5000 in, 1070 out, 6 calls
+    assert_eq!(
+        report.total,
+        TokenUsage {
+            input_tokens: 5000,
+            output_tokens: 1070,
+        }
+    );
+    assert_eq!(report.total_calls, 6);
+    assert_eq!(report.by_user.len(), 1);
+    assert_eq!(report.by_user[0].key, "analyst");
+    assert_eq!(report.by_model[0].key, "claude-opus");
+    assert_eq!(report.by_role.len(), 3);
+
+    let detail = store.get_problem_view(&problem_id).await.unwrap();
+    assert_eq!(detail.usage_total, report.total);
+    let t1_view = detail.tasks.iter().find(|t| t.task_id == t1).unwrap();
+    assert_eq!(
+        t1_view.worker_usage,
+        TokenUsage {
+            input_tokens: 3000,
+            output_tokens: 600
+        }
+    );
+    assert_eq!(
+        t1_view.audit_usage,
+        TokenUsage {
+            input_tokens: 350,
+            output_tokens: 70
+        }
+    );
 }
 
 #[tokio::test]
@@ -473,6 +532,7 @@ async fn reconcile_node_on_startup_recovers_orphaned_running_and_post_finish_can
                     }],
                 },
             },
+            None,
         )
         .await
         .unwrap();
@@ -488,6 +548,8 @@ async fn reconcile_node_on_startup_recovers_orphaned_running_and_post_finish_can
             host_profile_hash: host_hash.clone(),
             decision: AuditDecision::Approved,
             trace: None,
+            model: None,
+            usage: None,
         })
         .await
         .unwrap();
@@ -536,6 +598,7 @@ async fn reconcile_node_on_startup_recovers_orphaned_running_and_post_finish_can
                     ],
                 },
             },
+            None,
         )
         .await
         .unwrap();
@@ -553,6 +616,8 @@ async fn reconcile_node_on_startup_recovers_orphaned_running_and_post_finish_can
                 host_profile_hash: host_hash.clone(),
                 decision: AuditDecision::Approved,
                 trace: None,
+                model: None,
+                usage: None,
             })
             .await
             .unwrap();
@@ -570,6 +635,7 @@ async fn reconcile_node_on_startup_recovers_orphaned_running_and_post_finish_can
             &task_c_done,
             WorkerCompletion::Completed {
                 output_text: "found answer".into(),
+                usage: None,
             },
         )
         .await
@@ -586,6 +652,7 @@ async fn reconcile_node_on_startup_recovers_orphaned_running_and_post_finish_can
                     summary: "Finished early.".into(),
                 },
             },
+            None,
         )
         .await
         .unwrap();

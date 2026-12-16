@@ -7,6 +7,7 @@ use swarm_core::config::effective::{PlannerCapabilities, ResolvedMcpServer};
 use swarm_core::config::primitives::{
     AgentRole, ExtraMount, FsAccessMode, HarnessKind, ModelId, ToolCategory,
 };
+use swarm_core::protocol::TokenUsage;
 use swarm_sandbox::SandboxProxyBinding;
 
 use crate::errors::HarnessError;
@@ -53,6 +54,13 @@ pub enum HarnessEvent {
         structured: Option<Value>,
         is_error: bool,
     },
+    /// Per-turn or per-message usage reported mid-run (deduplicated by `step_id` when present).
+    StepUsage {
+        step_id: Option<String>,
+        usage: TokenUsage,
+    },
+    /// Authoritative cumulative usage for the whole harness invocation (e.g. Claude `result`).
+    TotalUsage(TokenUsage),
     /// Signals end-of-turn when a harness separates text chunks from completion (Codex / Pi).
     TurnComplete,
     Ignored,
@@ -65,11 +73,15 @@ pub struct FinalHarnessResult {
     pub is_error: bool,
 }
 
-/// Collects streaming `HarnessEvent`s into a single terminal outcome across Claude, Codex, and Pi.
+/// Collects streaming `HarnessEvent`s into a single terminal outcome and token usage total
+/// across Claude, Codex, and Pi.
 #[derive(Debug, Default, Clone)]
 pub struct OutputAccumulator {
     last_assistant_text: Option<String>,
     final_output: Option<FinalHarnessResult>,
+    step_usages: BTreeMap<String, TokenUsage>,
+    anon_step_seq: u64,
+    total_usage: Option<TokenUsage>,
 }
 
 impl OutputAccumulator {
@@ -89,8 +101,43 @@ impl OutputAccumulator {
                     is_error: *is_error,
                 });
             }
+            HarnessEvent::StepUsage { step_id, usage } => {
+                if usage.is_zero() {
+                    return;
+                }
+                match step_id {
+                    Some(id) => {
+                        let entry = self.step_usages.entry(id.clone()).or_default();
+                        entry.input_tokens = entry.input_tokens.max(usage.input_tokens);
+                        entry.output_tokens = entry.output_tokens.max(usage.output_tokens);
+                    }
+                    None => {
+                        let key = format!("__anon_{}", self.anon_step_seq);
+                        self.anon_step_seq += 1;
+                        self.step_usages.insert(key, *usage);
+                    }
+                }
+            }
+            HarnessEvent::TotalUsage(usage) => {
+                if !usage.is_zero() {
+                    self.total_usage = Some(*usage);
+                }
+            }
             HarnessEvent::ToolCall(_) | HarnessEvent::TurnComplete | HarnessEvent::Ignored => {}
         }
+    }
+
+    /// Returns accumulated token usage observed so far (prefers authoritative `TotalUsage`,
+    /// otherwise sums `StepUsage` entries—which preserves counts on killed/timed-out runs).
+    pub fn usage(&self) -> Option<TokenUsage> {
+        if let Some(total) = self.total_usage {
+            return (!total.is_zero()).then_some(total);
+        }
+        let mut sum = TokenUsage::default();
+        for u in self.step_usages.values() {
+            sum.saturating_add_assign(*u);
+        }
+        (!sum.is_zero()).then_some(sum)
     }
 
     /// Call after stdout reaches EOF (or on `TurnComplete`).

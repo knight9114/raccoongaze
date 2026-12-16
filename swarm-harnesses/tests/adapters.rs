@@ -829,3 +829,136 @@ fn tool_classification_and_runtime_audit_fail_closed_on_unknown_tools() {
         &shell_only
     ));
 }
+
+#[test]
+fn token_usage_extraction_works_across_claude_codex_and_pi() {
+    use swarm_core::protocol::TokenUsage;
+
+    // 1. Claude: deduplicates repeated assistant message IDs & prefers result.usage
+    let claude = adapter_for(HarnessKind::Claude);
+    let mut c_partial = OutputAccumulator::default();
+    let step1 = json!({
+        "type": "assistant",
+        "message": {
+            "id": "msg_1",
+            "usage": {
+                "input_tokens": 100,
+                "cache_read_input_tokens": 400,
+                "cache_creation_input_tokens": 50,
+                "output_tokens": 20
+            },
+            "content": [{ "type": "text", "text": "step 1" }]
+        }
+    })
+    .to_string();
+    // Duplicate frame for same message ID (e.g., second content block)
+    let step1_dup = json!({
+        "type": "assistant",
+        "message": {
+            "id": "msg_1",
+            "usage": {
+                "input_tokens": 100,
+                "cache_read_input_tokens": 400,
+                "cache_creation_input_tokens": 50,
+                "output_tokens": 35
+            },
+            "content": [{ "type": "text", "text": "step 1b" }]
+        }
+    })
+    .to_string();
+    for line in [&step1, &step1_dup] {
+        for ev in claude.parse_stdout_line(line) {
+            c_partial.push(&ev);
+        }
+    }
+    // Partial/killed run retains deduplicated step usage
+    assert_eq!(
+        c_partial.usage(),
+        Some(TokenUsage {
+            input_tokens: 550,
+            output_tokens: 35,
+        })
+    );
+    // Final result overrides with authoritative cumulative total
+    let result_line = json!({
+        "type": "result",
+        "result": "done",
+        "is_error": false,
+        "usage": {
+            "input_tokens": 200,
+            "cache_read_input_tokens": 800,
+            "cache_creation_input_tokens": 100,
+            "output_tokens": 90
+        }
+    })
+    .to_string();
+    for ev in claude.parse_stdout_line(&result_line) {
+        c_partial.push(&ev);
+    }
+    assert_eq!(
+        c_partial.usage(),
+        Some(TokenUsage {
+            input_tokens: 1100,
+            output_tokens: 90,
+        })
+    );
+
+    // 2. Codex: turn.completed usage (input_tokens already includes cached_input_tokens)
+    let codex = adapter_for(HarnessKind::Codex);
+    let mut x_acc = OutputAccumulator::default();
+    let codex_done = json!({
+        "type": "turn.completed",
+        "usage": {
+            "input_tokens": 1500,
+            "cached_input_tokens": 1000,
+            "output_tokens": 220
+        }
+    })
+    .to_string();
+    for ev in codex.parse_stdout_line(&codex_done) {
+        x_acc.push(&ev);
+    }
+    assert_eq!(
+        x_acc.usage(),
+        Some(TokenUsage {
+            input_tokens: 1500,
+            output_tokens: 220,
+        })
+    );
+
+    // 3. Pi: sums assistant message_end usage across tool-use turns
+    let pi = adapter_for(HarnessKind::Pi);
+    let mut p_acc = OutputAccumulator::default();
+    let pi_turn1 = json!({
+        "type": "message_end",
+        "message": {
+            "role": "assistant",
+            "stopReason": "toolUse",
+            "usage": { "input": 300, "cacheRead": 200, "cacheWrite": 50, "output": 40, "totalTokens": 590 },
+            "content": [{ "type": "text", "text": "reading..." }]
+        }
+    })
+    .to_string();
+    let pi_turn2 = json!({
+        "type": "message_end",
+        "message": {
+            "role": "assistant",
+            "stopReason": "stop",
+            "usage": { "input": 400, "cacheRead": 500, "cacheWrite": 0, "output": 60, "totalTokens": 960 },
+            "content": [{ "type": "text", "text": "final answer" }]
+        }
+    })
+    .to_string();
+    for line in [&pi_turn1, &pi_turn2] {
+        for ev in pi.parse_stdout_line(line) {
+            p_acc.push(&ev);
+        }
+    }
+    assert_eq!(
+        p_acc.usage(),
+        Some(TokenUsage {
+            input_tokens: 1450,
+            output_tokens: 100,
+        })
+    );
+}

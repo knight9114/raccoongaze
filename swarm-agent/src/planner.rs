@@ -5,7 +5,7 @@ use uuid::Uuid;
 
 use swarm_core::config::host::HostSecrets;
 use swarm_core::config::primitives::{AgentRole, FsAccessMode, HarnessKind};
-use swarm_core::protocol::{PlannerOutput, ProblemId};
+use swarm_core::protocol::{PlannerOutput, ProblemId, TokenUsage};
 
 use crate::client::ControlPlaneClient;
 use crate::errors::AgentError;
@@ -54,6 +54,7 @@ pub async fn run_planner_turn(
                 problem_id,
                 turn,
                 format!("failed to fetch problem view: {err}"),
+                None,
             )
             .await;
             return Err(err);
@@ -102,32 +103,44 @@ pub async fn run_planner_turn(
     )
     .await;
 
-    let planner_output: Result<PlannerOutput, String> = match exec_result {
-        Ok(ExecOutcome::Completed {
-            exit_code: Some(0),
-            result: Some(res),
-            stderr_tail,
-        }) => parse_planner_output(&res).map_err(|e| format!("{e}; stderr: {stderr_tail}")),
-        Ok(ExecOutcome::Completed {
-            exit_code,
-            stderr_tail,
-            ..
-        }) => Err(format!(
-            "planner exited ({exit_code:?}) unsuccessfully or with no output; stderr: {stderr_tail}"
-        )),
-        Ok(ExecOutcome::TimedOut { timeout_secs, .. }) => {
-            Err(format!("planner timed out after {timeout_secs}s"))
-        }
-        Ok(
-            ExecOutcome::Cancelled { reason, .. } | ExecOutcome::AbortedByToolHook { reason, .. },
-        ) => Err(format!("planner aborted: {reason}")),
-        Err(err) => Err(format!("planner sandbox spawn failed: {err}")),
-    };
+    let (planner_output, usage): (Result<PlannerOutput, String>, Option<TokenUsage>) =
+        match exec_result {
+            Ok(ExecOutcome::Completed {
+                exit_code: Some(0),
+                result: Some(res),
+                stderr_tail,
+                usage,
+            }) => (
+                parse_planner_output(&res).map_err(|e| format!("{e}; stderr: {stderr_tail}")),
+                usage,
+            ),
+            Ok(ExecOutcome::Completed {
+                exit_code,
+                stderr_tail,
+                usage,
+                ..
+            }) => (
+                Err(format!(
+                    "planner exited ({exit_code:?}) unsuccessfully or with no output; stderr: {stderr_tail}"
+                )),
+                usage,
+            ),
+            Ok(ExecOutcome::TimedOut {
+                timeout_secs,
+                usage,
+                ..
+            }) => (Err(format!("planner timed out after {timeout_secs}s")), usage),
+            Ok(
+                ExecOutcome::Cancelled { reason, usage, .. }
+                | ExecOutcome::AbortedByToolHook { reason, usage, .. },
+            ) => (Err(format!("planner aborted: {reason}")), usage),
+            Err(err) => (Err(format!("planner sandbox spawn failed: {err}")), None),
+        };
 
     match planner_output {
         Ok(output) => {
             if let Err(err) = client
-                .complete_planner_turn(problem_id, turn, &output)
+                .complete_planner_turn(problem_id, turn, &output, usage)
                 .await
             {
                 match &err {
@@ -156,6 +169,7 @@ pub async fn run_planner_turn(
                             problem_id,
                             turn,
                             format!("invalid planner output: {err}"),
+                            usage,
                         )
                         .await?;
                         return Ok(());
@@ -166,11 +180,24 @@ pub async fn run_planner_turn(
             if !resuming_session {
                 let _ = tokio::fs::write(&session_marker, b"1").await;
             }
-            tracing::info!(problem = %problem_id.0, turn, elapsed_ms = turn_started.elapsed().as_millis() as u64, "completed planner turn");
+            tracing::info!(
+                problem = %problem_id.0,
+                turn,
+                input_tokens = usage.map(|u| u.input_tokens).unwrap_or(0),
+                output_tokens = usage.map(|u| u.output_tokens).unwrap_or(0),
+                elapsed_ms = turn_started.elapsed().as_millis() as u64,
+                "completed planner turn"
+            );
         }
         Err(err_msg) => {
-            tracing::warn!(problem = %problem_id.0, turn, elapsed_ms = turn_started.elapsed().as_millis() as u64, error = %err_msg, "planner turn failed");
-            report_planner_failure(client, problem_id, turn, err_msg).await?;
+            tracing::warn!(
+                problem = %problem_id.0,
+                turn,
+                elapsed_ms = turn_started.elapsed().as_millis() as u64,
+                error = %err_msg,
+                "planner turn failed"
+            );
+            report_planner_failure(client, problem_id, turn, err_msg, usage).await?;
         }
     }
 
@@ -182,8 +209,9 @@ async fn report_planner_failure(
     problem_id: &ProblemId,
     turn: u64,
     error: String,
+    usage: Option<TokenUsage>,
 ) -> Result<(), AgentError> {
-    match client.fail_planner_turn(problem_id, turn, error).await {
+    match client.fail_planner_turn(problem_id, turn, error, usage).await {
         Ok(_) => Ok(()),
         Err(AgentError::ServerStatus { status, .. }) if status == reqwest::StatusCode::CONFLICT => {
             tracing::info!(

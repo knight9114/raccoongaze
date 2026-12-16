@@ -12,7 +12,7 @@ use swarm_core::config::host::{HostProfile, HostSecrets, IdentityProfile};
 use swarm_core::config::jobs::TaskSpec;
 use swarm_core::config::policy::AdminPolicy;
 use swarm_core::config::primitives::HostProfileHash;
-use swarm_core::protocol::{NodeId, PlannerOutput, ProblemId, SseEvent, TaskId};
+use swarm_core::protocol::{NodeId, PlannerOutput, ProblemId, SseEvent, TaskId, TokenUsage};
 use swarm_core::state::ProblemAggregate;
 use swarm_sandbox::tls::build_upstream_client_tls;
 use swarm_store::store::{
@@ -144,12 +144,18 @@ impl ControlPlaneClient {
         problem_id: &ProblemId,
         turn: u64,
         output: &PlannerOutput,
+        usage: Option<TokenUsage>,
     ) -> Result<PlannerTurnResult, AgentError> {
         let url = format!(
             "{}/problems/{}/planner/turns/{turn}/complete",
             self.base_url, problem_id.0
         );
-        let resp = self.http.post(&url).json(output).send().await?;
+        let resp = self
+            .http
+            .post(&url)
+            .json(&json!({ "output": output, "usage": usage }))
+            .send()
+            .await?;
         parse_json_response(&url, resp).await
     }
 
@@ -158,6 +164,7 @@ impl ControlPlaneClient {
         problem_id: &ProblemId,
         turn: u64,
         error: impl Into<String>,
+        usage: Option<TokenUsage>,
     ) -> Result<ProblemAggregate, AgentError> {
         let url = format!(
             "{}/problems/{}/planner/turns/{turn}/fail",
@@ -166,7 +173,7 @@ impl ControlPlaneClient {
         let resp = self
             .http
             .post(&url)
-            .json(&json!({ "error": error.into() }))
+            .json(&json!({ "error": error.into(), "usage": usage }))
             .send()
             .await?;
         parse_json_response(&url, resp).await

@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use serde_json::{Value, json};
 
 use swarm_core::config::primitives::{AgentRole, FsAccessMode, HarnessKind};
+use swarm_core::protocol::TokenUsage;
 
 use crate::errors::HarnessError;
 use crate::mcp::render_mcp_servers_json;
@@ -221,6 +222,14 @@ impl HarnessAdapter for PiAdapter {
             Some("message_end") => {
                 let msg = val.get("message").unwrap_or(&Value::Null);
                 if msg.get("role").and_then(Value::as_str) == Some("assistant") {
+                    let mut events = Vec::new();
+                    if let Some(usage) = extract_pi_usage(msg) {
+                        events.push(HarnessEvent::StepUsage {
+                            step_id: None,
+                            usage,
+                        });
+                    }
+
                     let stop_reason = msg.get("stopReason").and_then(Value::as_str);
                     if matches!(stop_reason, Some("error" | "aborted")) {
                         let err_text = extract_pi_assistant_text(msg)
@@ -232,23 +241,28 @@ impl HarnessAdapter for PiAdapter {
                             .unwrap_or_else(|| {
                                 format!("pi assistant stopped ({})", stop_reason.unwrap_or("error"))
                             });
-                        return vec![HarnessEvent::FinalOutput {
+                        events.push(HarnessEvent::FinalOutput {
                             text: err_text,
                             structured: None,
                             is_error: true,
-                        }];
+                        });
+                        return events;
                     }
                     if let Some(text) = extract_pi_assistant_text(msg) {
                         if stop_reason == Some("toolUse") {
-                            return vec![HarnessEvent::AssistantText(text)];
+                            events.push(HarnessEvent::AssistantText(text));
+                        } else {
+                            events.push(HarnessEvent::FinalOutput {
+                                structured: serde_json::from_str::<Value>(&text)
+                                    .ok()
+                                    .filter(Value::is_object),
+                                text,
+                                is_error: false,
+                            });
                         }
-                        return vec![HarnessEvent::FinalOutput {
-                            structured: serde_json::from_str::<Value>(&text)
-                                .ok()
-                                .filter(Value::is_object),
-                            text,
-                            is_error: false,
-                        }];
+                    }
+                    if !events.is_empty() {
+                        return events;
                     }
                 }
                 vec![HarnessEvent::Ignored]
@@ -274,4 +288,48 @@ fn extract_pi_assistant_text(msg: &Value) -> Option<String> {
         .collect::<Vec<_>>()
         .join("\n");
     (!joined.is_empty()).then_some(joined)
+}
+
+fn extract_pi_usage(msg: &Value) -> Option<TokenUsage> {
+    let u = msg.get("usage")?;
+    let base_in = u
+        .get("input")
+        .or_else(|| u.get("input_tokens"))
+        .or_else(|| u.get("prompt_tokens"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let cache_read = u
+        .get("cacheRead")
+        .or_else(|| u.get("cache_read_input_tokens"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let cache_write = u
+        .get("cacheWrite")
+        .or_else(|| u.get("cache_creation_input_tokens"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let output_tokens = u
+        .get("output")
+        .or_else(|| u.get("output_tokens"))
+        .or_else(|| u.get("completion_tokens"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+
+    let total_hint = u
+        .get("totalTokens")
+        .or_else(|| u.get("total_tokens"))
+        .and_then(Value::as_u64);
+    let input_tokens = if total_hint == Some(base_in.saturating_add(output_tokens)) {
+        base_in
+    } else {
+        base_in
+            .saturating_add(cache_read)
+            .saturating_add(cache_write)
+    };
+
+    let usage = TokenUsage {
+        input_tokens,
+        output_tokens,
+    };
+    (!usage.is_zero()).then_some(usage)
 }
