@@ -128,7 +128,8 @@ pub async fn run_worker_task(
     let secrets_arc = Arc::new(secrets.clone());
     let sys_prompt = worker_system_prompt(&task_spec);
     let task_prompt = worker_task_prompt(&view.spec, &task_spec);
-    let run_id = format!("work-{}-{}", task_id.0, Uuid::now_v7());
+    let run_uuid = Uuid::now_v7().to_string();
+    let run_id = format!("work-{}-{run_uuid}", task_id.0);
 
     let tool_audit_hook: Option<ToolAuditHook> = auditor_cfg.map(|auditor| {
         let client = client.clone();
@@ -237,7 +238,7 @@ pub async fn run_worker_task(
             prompt: &task_prompt,
             timeout_secs: cfg.timeout_secs(),
             preserved_home_rel: Some(&home_rel),
-            session_id: Some(&run_id),
+            session_id: Some(&run_uuid),
             resume_session: false,
         },
         Some(kill_rx),
