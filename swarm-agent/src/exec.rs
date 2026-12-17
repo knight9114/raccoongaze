@@ -3,8 +3,8 @@ use std::ffi::OsStr;
 use std::future::Future;
 use std::path::Path;
 use std::pin::Pin;
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -121,6 +121,81 @@ impl<T> Drop for AbortOnDrop<T> {
     }
 }
 
+struct AuditPauseState {
+    active_hooks: usize,
+    total_budget: Duration,
+    elapsed_active: Duration,
+    /// `Some(t)` while the agent is executing outside any audit hook;
+    /// `None` while at least one audit hook is in flight.
+    active_since: Option<Instant>,
+}
+
+struct AuditPauseTracker {
+    state: StdMutex<AuditPauseState>,
+}
+
+impl AuditPauseTracker {
+    fn new(total_budget: Duration) -> Self {
+        Self {
+            state: StdMutex::new(AuditPauseState {
+                active_hooks: 0,
+                total_budget,
+                elapsed_active: Duration::ZERO,
+                active_since: Some(Instant::now()),
+            }),
+        }
+    }
+
+    fn enter_hook(self: &Arc<Self>) -> AuditPauseGuard {
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if s.active_hooks == 0
+            && let Some(since) = s.active_since.take()
+        {
+            s.elapsed_active = s.elapsed_active.saturating_add(since.elapsed());
+        }
+        s.active_hooks += 1;
+        drop(s);
+        AuditPauseGuard {
+            tracker: Arc::clone(self),
+        }
+    }
+
+    /// Returns `Some(wait)` if the deadline should be extended (because an audit
+    /// hook is currently running or paused time remains in the budget), or `None`
+    /// once active non-audit execution reaches `total_budget`.
+    fn next_deadline_wait(&self) -> Option<Duration> {
+        let s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if s.active_hooks > 0 {
+            return Some(Duration::from_secs(1));
+        }
+        let active_now = s.active_since.map(|t| t.elapsed()).unwrap_or_default();
+        let elapsed = s.elapsed_active.saturating_add(active_now);
+        if elapsed >= s.total_budget {
+            None
+        } else {
+            Some(s.total_budget.saturating_sub(elapsed))
+        }
+    }
+}
+
+struct AuditPauseGuard {
+    tracker: Arc<AuditPauseTracker>,
+}
+
+impl Drop for AuditPauseGuard {
+    fn drop(&mut self) {
+        let mut s = self
+            .tracker
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        s.active_hooks = s.active_hooks.saturating_sub(1);
+        if s.active_hooks == 0 && s.active_since.is_none() {
+            s.active_since = Some(Instant::now());
+        }
+    }
+}
+
 pub async fn run_sandboxed_harness(
     params: SandboxRunParams<'_>,
     mut kill_rx: Option<oneshot::Receiver<String>>,
@@ -128,16 +203,23 @@ pub async fn run_sandboxed_harness(
 ) -> Result<ExecOutcome, AgentError> {
     let adapter = adapter_for(params.harness.kind);
 
+    let pause_tracker = Arc::new(AuditPauseTracker::new(Duration::from_secs(
+        params.timeout_secs,
+    )));
+
     let (mut abort_rx, audit_handler): (
         Option<mpsc::Receiver<HookAbortSignal>>,
         Option<AuditHookHandler>,
     ) = match tool_audit_hook {
         Some(hook) => {
             let (abort_tx, rx) = mpsc::channel::<HookAbortSignal>(1);
+            let pause_tracker = pause_tracker.clone();
             let handler: AuditHookHandler = Arc::new(move |req: AuditHookRequest| {
                 let hook = hook.clone();
                 let abort_tx = abort_tx.clone();
+                let pause_tracker = pause_tracker.clone();
                 Box::pin(async move {
+                    let _pause_guard = pause_tracker.enter_hook();
                     let classification = classify_tool_name(&req.tool_name, &req.tool_input);
                     let summary = summarize_tool_input(&req.tool_name, &req.tool_input);
                     let tc = NormalizedToolCall {
@@ -283,6 +365,12 @@ pub async fn run_sandboxed_harness(
                 abort_rx = None;
             }
             _ = &mut deadline => {
+                if let Some(wait) = pause_tracker.next_deadline_wait() {
+                    deadline
+                        .as_mut()
+                        .reset(tokio::time::Instant::now() + wait);
+                    continue;
+                }
                 running.terminate_gracefully().await;
                 let usage = acc.usage();
                 let partial = acc.clone().finish().map(|r| r.text);
@@ -523,5 +611,32 @@ mod tests {
             ToolHookAction::Abort { reason, .. } if reason == "denied by inner auditor"
         ));
         assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn audit_pause_tracker_excludes_hook_time_from_budget() {
+        let tracker = Arc::new(AuditPauseTracker::new(Duration::from_millis(200)));
+
+        // Enter hook immediately; sleep longer than the entire budget while paused.
+        let guard = tracker.enter_hook();
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        assert!(tracker.next_deadline_wait().is_some());
+
+        // Overlapping hook keeps timer paused until both finish.
+        let guard2 = tracker.enter_hook();
+        drop(guard);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(tracker.next_deadline_wait().is_some());
+        drop(guard2);
+
+        // Once both finish, nearly the full 200ms budget remains.
+        let rem = tracker
+            .next_deadline_wait()
+            .expect("budget should remain after hook finishes");
+        assert!(rem > Duration::from_millis(100), "remaining was {rem:?}");
+
+        // After the remaining budget elapses with no hook active, it expires.
+        tokio::time::sleep(Duration::from_millis(220)).await;
+        assert!(tracker.next_deadline_wait().is_none());
     }
 }

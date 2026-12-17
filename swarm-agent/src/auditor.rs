@@ -784,6 +784,24 @@ mod tests {
         FsAccessMode, HarnessKind, HostProfileHash, PolicyVersion,
     };
 
+    async fn run_direct_http_audit(
+        http_cache: &AuditorClientCache,
+        model: &ModelId,
+        upstream: &ResolvedUpstream,
+        secrets: &HostSecrets,
+        prompt: &str,
+    ) -> Result<AuditOutcome, AgentError> {
+        run_direct_http_audit_with_budget(
+            http_cache,
+            model,
+            upstream,
+            secrets,
+            prompt,
+            Duration::from_secs(PRE_TASK_AUDITOR_TIMEOUT_SECS),
+        )
+        .await
+    }
+
     fn test_auditor_cfg(
         base_url: String,
         require_mtls: bool,

@@ -20,14 +20,14 @@ pub const DEFAULT_MAX_MEMORY_BYTES: u64 = 64 * GIB;
 pub const MIN_MAX_MEMORY_BYTES: u64 = 512 * 1024 * 1024; // 512 MiB
 pub const MAX_MAX_MEMORY_BYTES: u64 = 128 * GIB;
 
-// Multi-hour timeout bounds for large models and deep tasks.
-pub const DEFAULT_TASK_TIMEOUT_SECS: u64 = 30 * 60; // 30 minutes
+// Multi-hour timeout bounds for large models, slow auditors, and deep tasks.
+pub const DEFAULT_TASK_TIMEOUT_SECS: u64 = 2 * 60 * 60; // 2 hours
 pub const MIN_TASK_TIMEOUT_SECS: u64 = 60; // 1 minute
-pub const MAX_TASK_TIMEOUT_SECS: u64 = 6 * 60 * 60; // 6 hours
+pub const MAX_TASK_TIMEOUT_SECS: u64 = 12 * 60 * 60; // 12 hours
 
-pub const DEFAULT_PLANNER_TIMEOUT_SECS: u64 = 15 * 60; // 15 minutes
+pub const DEFAULT_PLANNER_TIMEOUT_SECS: u64 = 2 * 60 * 60; // 2 hours
 pub const MIN_PLANNER_TIMEOUT_SECS: u64 = 60; // 1 minute
-pub const MAX_PLANNER_TIMEOUT_SECS: u64 = 2 * 60 * 60; // 2 hours
+pub const MAX_PLANNER_TIMEOUT_SECS: u64 = 12 * 60 * 60; // 12 hours
 
 /// Generates a fail-closed seed `AdminPolicy` v1 for bootstrapping an empty database.
 /// Admins should add their organization's models and corporate upstream host via the UI/CLI.
