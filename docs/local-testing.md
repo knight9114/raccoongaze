@@ -44,6 +44,8 @@ printf 'hello from swarm\n' > "$BASE/projdir/README.md"
 
 ```bash
 export BASE="/path/to/project/dir"
+export CLIENT_EMAIL="$(printf '%s' "${CLIENT_EMAIL:-${USER}@$(hostname)}" | tr '[:upper:]' '[:lower:]')"
+export UPSTREAM_CLIENT_EMAIL="$(printf '%s' "${UPSTREAM_CLIENT_EMAIL:-${USER}-upstream@localhost}" | tr '[:upper:]' '[:lower:]')"
 cd "$BASE/mtls"
 
 # 1. Dev CA
@@ -64,11 +66,12 @@ openssl x509 -req -in server.csr -CA ca.pem -CAkey ca.key -CAcreateserial \
 
 # 3. Control-plane / agent client cert + PKCS#12 bundle
 openssl req -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
-  -keyout client.key -out client.csr -subj "/CN=$USER@$HOSTNAME"
-cat > client.ext <<'EOF'
+  -keyout client.key -out client.csr -subj "/CN=${CLIENT_EMAIL}"
+cat > client.ext <<EOF
 basicConstraints=CA:FALSE
 keyUsage=critical,digitalSignature
 extendedKeyUsage=clientAuth
+subjectAltName=email:${CLIENT_EMAIL}
 EOF
 openssl x509 -req -in client.csr -CA ca.pem -CAkey ca.key -CAcreateserial \
   -out client.pem -days 30 -extfile client.ext
@@ -91,11 +94,12 @@ openssl x509 -req -in up-server.csr -CA ca.pem -CAkey ca.key -CAcreateserial \
 
 # 5. Optional upstream client cert + PKCS#12 bundle for standalone curl checks
 openssl req -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
-  -keyout up-client.key -out up-client.csr -subj "/CN=imdahls-upstream@localhost"
-cat > up-client.ext <<'EOF'
+  -keyout up-client.key -out up-client.csr -subj "/CN=${UPSTREAM_CLIENT_EMAIL}"
+cat > up-client.ext <<EOF
 basicConstraints=CA:FALSE
 keyUsage=critical,digitalSignature
 extendedKeyUsage=clientAuth
+subjectAltName=email:${UPSTREAM_CLIENT_EMAIL}
 EOF
 openssl x509 -req -in up-client.csr -CA ca.pem -CAkey ca.key -CAcreateserial \
   -out up-client.pem -days 30 -extfile up-client.ext
@@ -106,7 +110,8 @@ openssl pkcs12 -export \
 
 chmod 600 ca.key server.key client.key client.pfx up-server.key up-client.key up-client.pfx
 openssl verify -CAfile ca.pem server.pem client.pem up-server.pem up-client.pem
-
+openssl x509 -in client.pem -noout -ext subjectAltName
+openssl x509 -in up-client.pem -noout -ext subjectAltName
 ```
 
 ---
@@ -228,7 +233,7 @@ class MTLSProxy(BaseHTTPRequestHandler):
         print(f"[9932] -> POST {self.path} bytes={len(body)}", file=sys.stderr, flush=True)
         conn = None
         try:
-            conn = http.client.HTTPConnection(upstream_host, upstream_port, timeout=300)
+            conn = http.client.HTTPConnection(upstream_host, upstream_port, timeout=630)
             hdrs = {
                 k: v
                 for k, v in self.headers.items()

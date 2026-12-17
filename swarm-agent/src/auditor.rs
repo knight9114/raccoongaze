@@ -27,16 +27,17 @@ use crate::prompts::{
     runtime_tool_audit_prompt,
 };
 
-/// Upper bound on total wall-clock time for a single audit call (including retries).
-/// Kept safely below typical 300s HTTP client header timeouts so transient errors
-/// fail closed cleanly with a recorded audit error rather than hanging.
-const AUDITOR_TIMEOUT_SECS: u64 = 270;
+/// Upper bound on total wall-clock time for a pre-task audit (including retries).
+const PRE_TASK_AUDITOR_TIMEOUT_SECS: u64 = 600;
+/// Upper bound on total wall-clock time for a live runtime tool audit (including retries).
+/// Kept safely below the 300s harness PreToolUse hook timeouts in claude/codex/pi.
+const RUNTIME_AUDITOR_TIMEOUT_SECS: u64 = 270;
 
 const MAX_RETRIES: usize = 4;
 const BASE_BACKOFF_MS: u64 = 500;
 const MAX_BACKOFF_MS: u64 = 15_000;
 const CONNECT_TIMEOUT_SECS: u64 = 15;
-const ATTEMPT_TIMEOUT_SECS: u64 = 60;
+const ERROR_BODY_SNIPPET_BYTES: usize = 256;
 
 #[derive(Debug)]
 pub struct AuditOutcome {
@@ -77,6 +78,7 @@ pub async fn handle_pre_task_audit(
         params.http_cache,
         &prompt,
         kill_rx,
+        PRE_TASK_AUDITOR_TIMEOUT_SECS,
     )
     .await
     {
@@ -190,6 +192,7 @@ pub async fn audit_runtime_tool_call(
         params.http_cache,
         &prompt,
         None,
+        RUNTIME_AUDITOR_TIMEOUT_SECS,
     )
     .await
     {
@@ -299,11 +302,19 @@ async fn invoke_auditor(
     http_cache: &AuditorClientCache,
     prompt: &str,
     kill_rx: Option<oneshot::Receiver<String>>,
+    max_timeout_secs: u64,
 ) -> Result<AuditOutcome, AgentError> {
-    let budget_secs = cfg.timeout_secs().clamp(1, AUDITOR_TIMEOUT_SECS);
+    let budget_secs = cfg.timeout_secs().clamp(1, max_timeout_secs);
     let total_budget = Duration::from_secs(budget_secs);
 
-    let fut = run_direct_http_audit(http_cache, cfg.model(), cfg.upstream(), secrets, prompt);
+    let fut = run_direct_http_audit_with_budget(
+        http_cache,
+        cfg.model(),
+        cfg.upstream(),
+        secrets,
+        prompt,
+        total_budget,
+    );
     tokio::pin!(fut);
 
     let result = match kill_rx {
@@ -331,16 +342,18 @@ async fn invoke_auditor(
     Ok(result)
 }
 
-async fn run_direct_http_audit(
+async fn run_direct_http_audit_with_budget(
     http_cache: &AuditorClientCache,
     model: &ModelId,
     upstream: &ResolvedUpstream,
     secrets: &HostSecrets,
     prompt: &str,
+    total_budget: Duration,
 ) -> Result<AuditOutcome, AgentError> {
     let endpoint = chat_completions_url(&upstream.base_url);
     let api_key = resolve_audit_api_key(model, &upstream.api_key_source, secrets)?;
     let client = http_cache.get_or_build(upstream, secrets)?;
+    let deadline = Instant::now() + total_budget;
 
     let payload = json!({
         "model": model.0,
@@ -363,7 +376,16 @@ async fn run_direct_http_audit(
     let mut retries_used: usize = 0;
 
     loop {
-        let mut req = client.post(&endpoint).json(&payload);
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(AgentError::InvalidHarnessOutput(format!(
+                "auditor budget exhausted ({}s) before attempt {}",
+                total_budget.as_secs(),
+                attempt + 1
+            )));
+        }
+
+        let mut req = client.post(&endpoint).timeout(remaining).json(&payload);
         if let Some(ref key) = api_key {
             req = req.bearer_auth(key.expose());
         }
@@ -371,21 +393,34 @@ async fn run_direct_http_audit(
         let resp = match req.send().await {
             Ok(r) => r,
             Err(err) => {
-                if attempt < MAX_RETRIES && is_retryable_transport_error(&err) {
-                    let delay = compute_backoff(attempt, None);
+                let detail = format_reqwest_error(&err);
+                let remaining_after = deadline.saturating_duration_since(Instant::now());
+                if attempt < MAX_RETRIES
+                    && is_retryable_transport_error(&err)
+                    && remaining_after > Duration::from_secs(1)
+                {
+                    let delay = compute_backoff(attempt, None).min(remaining_after);
                     retries_used += 1;
                     tracing::warn!(
                         model = %model.0,
+                        endpoint = %endpoint,
                         attempt = attempt + 1,
                         max_retries = MAX_RETRIES,
                         delay_ms = delay.as_millis() as u64,
-                        error = %err,
+                        error = %detail,
                         "retrying direct HTTP auditor after transient transport error"
                     );
                     tokio::time::sleep(delay).await;
                     attempt += 1;
                     continue;
                 }
+                tracing::error!(
+                    model = %model.0,
+                    endpoint = %endpoint,
+                    attempt = attempt + 1,
+                    error = %detail,
+                    "direct HTTP auditor transport error (not retrying)"
+                );
                 return Err(AgentError::Http(err));
             }
         };
@@ -394,21 +429,30 @@ async fn run_direct_http_audit(
         if is_retryable_status(status) && attempt < MAX_RETRIES {
             let retry_after = parse_retry_after(resp.headers());
             let body_snippet = resp.text().await.unwrap_or_default();
-            let delay = compute_backoff(attempt, retry_after);
-            retries_used += 1;
-            tracing::warn!(
-                model = %model.0,
-                %status,
-                attempt = attempt + 1,
-                max_retries = MAX_RETRIES,
-                delay_ms = delay.as_millis() as u64,
-                retry_after_ms = retry_after.map(|d| d.as_millis() as u64),
-                body_len = body_snippet.len(),
-                "retrying direct HTTP auditor after retryable HTTP status"
-            );
-            tokio::time::sleep(delay).await;
-            attempt += 1;
-            continue;
+            let remaining_after = deadline.saturating_duration_since(Instant::now());
+            if remaining_after > Duration::from_secs(1) {
+                let delay = compute_backoff(attempt, retry_after).min(remaining_after);
+                retries_used += 1;
+                tracing::warn!(
+                    model = %model.0,
+                    %status,
+                    attempt = attempt + 1,
+                    max_retries = MAX_RETRIES,
+                    delay_ms = delay.as_millis() as u64,
+                    retry_after_ms = retry_after.map(|d| d.as_millis() as u64),
+                    body_len = body_snippet.len(),
+                    body_preview = %truncate_utf8_snippet(&body_snippet, ERROR_BODY_SNIPPET_BYTES),
+                    "retrying direct HTTP auditor after retryable HTTP status"
+                );
+                tokio::time::sleep(delay).await;
+                attempt += 1;
+                continue;
+            }
+            return Err(AgentError::ServerStatus {
+                endpoint,
+                status,
+                body: body_snippet,
+            });
         }
 
         if !status.is_success() {
@@ -426,6 +470,7 @@ async fn run_direct_http_audit(
                 "invalid chat completions response JSON ({e}): {raw_body}"
             ))
         })?;
+
         let usage = completion.usage.and_then(|u| {
             let parsed = TokenUsage {
                 input_tokens: u.prompt_tokens,
@@ -467,15 +512,6 @@ async fn run_direct_http_audit(
     }
 }
 
-fn chat_completions_url(base_url: &str) -> String {
-    let trimmed = base_url.trim_end_matches('/');
-    if trimmed.ends_with("/chat/completions") {
-        trimmed.to_string()
-    } else {
-        format!("{trimmed}/chat/completions")
-    }
-}
-
 fn build_auditor_http_client(
     upstream: &ResolvedUpstream,
     secrets: &HostSecrets,
@@ -489,9 +525,10 @@ fn build_auditor_http_client(
     )
     .map_err(|e| AgentError::ConfigValidation(format!("auditor TLS setup failed: {e}")))?;
 
+    // Per-attempt timeout is applied via `RequestBuilder::timeout` so pre-task
+    // (up to 600s) and runtime (up to 270s) calls share the cached TLS client.
     let mut builder = Client::builder()
         .connect_timeout(Duration::from_secs(CONNECT_TIMEOUT_SECS))
-        .timeout(Duration::from_secs(ATTEMPT_TIMEOUT_SECS))
         .redirect(reqwest::redirect::Policy::none());
 
     if let Some(cfg) = tls_cfg {
@@ -503,6 +540,15 @@ fn build_auditor_http_client(
     }
 
     Ok(builder.build()?)
+}
+
+fn chat_completions_url(base_url: &str) -> String {
+    let trimmed = base_url.trim_end_matches('/');
+    if trimmed.ends_with("/chat/completions") {
+        trimmed.to_string()
+    } else {
+        format!("{trimmed}/chat/completions")
+    }
 }
 
 /// Exponential backoff with equal jitter, honoring `Retry-After` as a floor
@@ -600,7 +646,37 @@ fn is_retryable_status(status: StatusCode) -> bool {
 }
 
 fn is_retryable_transport_error(err: &reqwest::Error) -> bool {
-    err.is_timeout() || err.is_connect() || err.is_request()
+    // Do not retry on timeouts: non-cancelling proxies/local LLM backends keep
+    // processing the aborted request, so retrying piles up duplicate work.
+    !err.is_timeout() && err.is_connect()
+}
+
+fn format_reqwest_error(err: &reqwest::Error) -> String {
+    let mut msg = err.to_string();
+    let mut source = std::error::Error::source(err);
+    while let Some(s) = source {
+        msg.push_str(": ");
+        msg.push_str(&s.to_string());
+        source = s.source();
+    }
+    format!(
+        "{msg} [timeout={}, connect={}, request={}, body={}]",
+        err.is_timeout(),
+        err.is_connect(),
+        err.is_request(),
+        err.is_body()
+    )
+}
+
+fn truncate_utf8_snippet(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
 }
 
 /// Parses `Retry-After` as either integer seconds or an HTTP-date (RFC 7231).
@@ -991,6 +1067,7 @@ mod tests {
             &AuditorClientCache::default(),
             "prompt",
             Some(rx),
+            RUNTIME_AUDITOR_TIMEOUT_SECS,
         )
         .await
         .unwrap_err();
