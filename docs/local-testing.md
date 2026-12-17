@@ -295,9 +295,9 @@ SWARM_DEFAULT_UPSTREAM_URL="https://127.0.0.1:9932/v1" \
 SWARM_TLS_CERT="$BASE/mtls/server.pem" \
 SWARM_TLS_KEY="$BASE/mtls/server.key" \
 SWARM_TLS_CLIENT_CA="$BASE/mtls/ca.pem" \
+SWARM_BOOTSTRAP_ADMIN_USERS="alice@corp.example.com,bob@corp.example.com" \
 RUST_LOG="swarm_server=info,tower_http=info" \
 cargo run -p swarm-server
-
 ```
 
 ### C. Agent (`swarm-agent`)
