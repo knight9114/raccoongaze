@@ -348,33 +348,21 @@ pub async fn run_sandboxed_harness(
 
 /// In-process PreToolUse guard for ReadOnly runs without an LLM Auditor
 /// (e.g., Codex Planner or ReadOnly Worker with `on_worker_tool = false`).
-pub fn read_only_guard_hook(allow_mcp: bool) -> ToolAuditHook {
-    Arc::new(move |tc: NormalizedToolCall| {
-        Box::pin(async move {
-            match tc.classification {
-                ToolClassification::ReadOnlySafe => ToolHookAction::Continue,
-                ToolClassification::Category(ToolCategory::McpTool) if allow_mcp => {
-                    // Planner/ReadOnly MCP servers are already filtered to McpAccessTier::ReadOnly.
-                    ToolHookAction::Continue
-                }
-                _ => ToolHookAction::Abort {
-                    reason: format!(
-                        "tool '{}' ({:?}) is blocked in ReadOnly mode",
-                        tc.raw_tool_name, tc.classification
-                    ),
-                    audit_trace: None,
-                    is_auditor_error: false,
-                },
-            }
-        })
-    })
+///
+/// When `allow_shell` is `true` (used for Codex, which generally inspects files
+/// via `Bash` rather than separate Read/Grep/Glob tools), `ToolCategory::ShellExec`
+/// is permitted and relies on `bwrap --ro-bind` + `pasta -4` for read-only/offline isolation.
+pub fn read_only_guard_hook(allow_mcp: bool, allow_shell: bool) -> ToolAuditHook {
+    wrap_with_read_only_guard(allow_mcp, allow_shell, None)
 }
 
 /// Wraps an optional LLM runtime auditor with a deterministic ReadOnly pre-check.
 /// `ReadOnlySafe` tools pass immediately; `McpTool` delegates to `inner` when allowed;
-/// all mutating, shell, network, subagent, and unknown tools abort deterministically.
+/// `ShellExec` delegates to `inner` (or continues when `inner` is `None`) when `allow_shell`
+/// is `true`; all mutating, network, subagent, and unknown tools abort deterministically.
 pub fn wrap_with_read_only_guard(
     allow_mcp: bool,
+    allow_shell: bool,
     inner: Option<ToolAuditHook>,
 ) -> ToolAuditHook {
     Arc::new(move |tc: NormalizedToolCall| {
@@ -382,7 +370,10 @@ pub fn wrap_with_read_only_guard(
         Box::pin(async move {
             match tc.classification {
                 ToolClassification::ReadOnlySafe => ToolHookAction::Continue,
-                ToolClassification::Category(ToolCategory::McpTool) if allow_mcp => {
+                ToolClassification::Category(cat)
+                    if (cat == ToolCategory::McpTool && allow_mcp)
+                        || (cat == ToolCategory::ShellExec && allow_shell) =>
+                {
                     match inner {
                         Some(hook) => hook(tc).await,
                         None => ToolHookAction::Continue,
@@ -459,4 +450,78 @@ async fn next_lossy_line<R: tokio::io::AsyncBufRead + Unpin>(
         }
     }
     Ok(Some(String::from_utf8_lossy(buf).into_owned()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn sample_call(raw_tool_name: &str) -> NormalizedToolCall {
+        let raw_input = Value::Null;
+        let classification = classify_tool_name(raw_tool_name, &raw_input);
+        NormalizedToolCall {
+            call_id: None,
+            raw_tool_name: raw_tool_name.to_string(),
+            classification,
+            summary: raw_tool_name.to_string(),
+            raw_input,
+        }
+    }
+
+    #[tokio::test]
+    async fn read_only_guard_supports_codex_shell_while_blocking_mutating_and_unknown_tools() {
+        let strict = read_only_guard_hook(false, false);
+        assert!(matches!(
+            strict(sample_call("Bash")).await,
+            ToolHookAction::Abort { .. }
+        ));
+
+        let codex_guard = read_only_guard_hook(false, true);
+        assert!(matches!(
+            codex_guard(sample_call("Read")).await,
+            ToolHookAction::Continue
+        ));
+        assert!(matches!(
+            codex_guard(sample_call("Bash")).await,
+            ToolHookAction::Continue
+        ));
+        for blocked in [
+            "Write",
+            "Edit",
+            "delete_file",
+            "WebFetch",
+            "Task",
+            "UnknownTool",
+        ] {
+            assert!(
+                matches!(
+                    codex_guard(sample_call(blocked)).await,
+                    ToolHookAction::Abort { .. }
+                ),
+                "expected '{blocked}' to remain blocked in ReadOnly mode"
+            );
+        }
+
+        // With an inner auditor hook, ShellExec must delegate to inner rather than bypassing it.
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_ref = calls.clone();
+        let inner: ToolAuditHook = Arc::new(move |_| {
+            let calls_ref = calls_ref.clone();
+            Box::pin(async move {
+                calls_ref.fetch_add(1, Ordering::SeqCst);
+                ToolHookAction::Abort {
+                    reason: "denied by inner auditor".into(),
+                    audit_trace: None,
+                    is_auditor_error: false,
+                }
+            })
+        });
+        let wrapped = wrap_with_read_only_guard(false, true, Some(inner));
+        assert!(matches!(
+            wrapped(sample_call("Bash")).await,
+            ToolHookAction::Abort { reason, .. } if reason == "denied by inner auditor"
+        ));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
 }

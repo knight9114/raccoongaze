@@ -244,17 +244,12 @@ fn codex_prepare_stages_config_toml_approval_policy_and_output_schema() {
             .windows(2)
             .any(|w| w == ["--add-dir", "/mnt/nfs/reference"])
     );
-    assert!(
-        prepared
-            .args
-            .windows(2)
-            .any(|w| w == ["--output-schema", "/run/swarm/output-schema.json"])
-    );
-    assert_eq!(prepared.args.last().map(String::as_str), Some("-"),);
-    assert_eq!(
-        prepared.stdin_payload.as_deref(),
-        Some("Follow policy.\n\nPatch parser.")
-    );
+    assert!(!prepared.args.iter().any(|a| a == "--output-schema"));
+    assert_eq!(prepared.args.last().map(String::as_str), Some("-"));
+    let stdin_prompt = prepared.stdin_payload.as_deref().unwrap();
+    assert!(stdin_prompt.contains("Follow policy.\n\nPatch parser."));
+    assert!(stdin_prompt.contains("Respond ONLY with a single valid JSON object"));
+    assert!(stdin_prompt.contains(&schema.to_string()));
 
     assert_eq!(
         prepared.env.get("CODEX_HOME").map(String::as_str),
@@ -335,15 +330,12 @@ fn codex_prepare_stages_config_toml_approval_policy_and_output_schema() {
         Some("/opt/mcp/sqlite-mcp")
     );
 
-    // Output schema staged to .swarm/output-schema.json
-    let staged_schema: Value = serde_json::from_str(
-        prepared
+    // Output schema is embedded in stdin_payload instead of staged for --output-schema
+    assert!(
+        !prepared
             .staged_ro_files
-            .get(Path::new("/run/swarm/output-schema.json"))
-            .unwrap(),
-    )
-    .unwrap();
-    assert_eq!(staged_schema, schema);
+            .contains_key(Path::new("/run/swarm/output-schema.json"))
+    );
 }
 
 #[test]
@@ -992,4 +984,46 @@ fn token_usage_extraction_works_across_claude_codex_and_pi() {
             output_tokens: 100,
         })
     );
+}
+
+#[test]
+fn codex_read_only_uses_read_only_sandbox_mode() {
+    let adapter = adapter_for(HarnessKind::Codex);
+    let model = ModelId("local-model".into());
+    let mut proxy = sample_proxy();
+    proxy.audit_endpoint = Some(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 18445));
+    proxy.audit_token = Some(SecretString::new("audit-tmp-tok"));
+
+    let ro = adapter
+        .prepare(&HarnessRunRequest {
+            role: AgentRole::Planner,
+            model: &model,
+            fs_access: FsAccessMode::ReadOnly,
+            output_schema: None,
+            planner_capabilities: None,
+            additional_mounts: &[],
+            mcp_servers: &[],
+            proxy: &proxy,
+            system_prompt: None,
+            prompt: "Inspect repo.",
+            extra_path_dirs: &[],
+            sandbox_home: Path::new(SANDBOX_HOME_PATH),
+            session_id: Some("sess-ro"),
+            resume_session: false,
+        })
+        .unwrap();
+
+    assert!(
+        ro.args
+            .windows(2)
+            .any(|w| w == ["--sandbox", "read-only"]),
+        "expected --sandbox read-only in args: {:?}",
+        ro.args
+    );
+    let raw_toml = ro
+        .staged_ro_files
+        .get(Path::new("/home/swarm/.codex/config.toml"))
+        .expect("Codex must stage .codex/config.toml");
+    let cfg: toml::Value = toml::from_str(raw_toml).unwrap();
+    assert_eq!(cfg["sandbox_mode"].as_str(), Some("read-only"));
 }

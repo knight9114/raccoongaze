@@ -210,6 +210,7 @@ pub async fn run_worker_task(
     {
         Some(wrap_with_read_only_guard(
             !cfg.sandbox().mcp_servers.is_empty(),
+            true,
             tool_audit_hook,
         ))
     } else {

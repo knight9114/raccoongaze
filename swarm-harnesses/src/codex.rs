@@ -73,6 +73,15 @@ impl HarnessAdapter for CodexAdapter {
             toml::Value::String("never".into()),
         );
 
+        let sandbox_mode = match req.fs_access {
+            swarm_core::config::primitives::FsAccessMode::ReadOnly => "read-only",
+            swarm_core::config::primitives::FsAccessMode::ReadWrite => "danger-full-access",
+        };
+        root.insert(
+            "sandbox_mode".into(),
+            toml::Value::String(sandbox_mode.into()),
+        );
+
         let mut features = toml::map::Map::new();
         features.insert(
             "codex_hooks".into(),
@@ -166,7 +175,7 @@ impl HarnessAdapter for CodexAdapter {
                 req.model.0.clone(),
                 "--skip-git-repo-check".into(),
                 "--sandbox".into(),
-                "danger-full-access".into(),
+                sandbox_mode.into(),
             ]);
             for mount in req.additional_mounts {
                 v.push("--add-dir".into());
@@ -175,21 +184,20 @@ impl HarnessAdapter for CodexAdapter {
             v
         };
 
-        if let Some(schema) = req.output_schema {
-            let schema_str = serde_json::to_string_pretty(schema).map_err(|e| {
-                HarnessError::ConfigSerialize {
-                    file: "/run/swarm/output-schema.json",
-                    reason: e.to_string(),
-                }
-            })?;
-            staged_ro_files.insert(PathBuf::from("/run/swarm/output-schema.json"), schema_str);
-            args.push("--output-schema".into());
-            args.push("/run/swarm/output-schema.json".into());
-        }
-
-        let combined_prompt = match req.system_prompt {
+        let base_prompt = match req.system_prompt {
             Some(sys) => format!("{sys}\n\n{prompt}", prompt = req.prompt),
             None => req.prompt.to_string(),
+        };
+        // Embed the output schema in the prompt rather than passing `--output-schema`,
+        // matching `PiAdapter`. Some OpenAI-compatible backends reject requests that
+        // combine `response_format`/`json_schema` with `tools` (which Codex always sends).
+        let combined_prompt = match req.output_schema {
+            Some(schema) => format!(
+                "{base_prompt}\n\nRespond ONLY with a single valid JSON object matching this schema \
+                 (no prose, no markdown fences, and do NOT include JSON Schema keywords such as \
+                 \"type\", \"properties\", \"required\", or \"additionalProperties\"):\n{schema}"
+            ),
+            None => base_prompt,
         };
         args.push("-".into());
 

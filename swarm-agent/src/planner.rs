@@ -75,7 +75,7 @@ pub async fn run_planner_turn(
     let schema = planner_output_schema();
     let run_id = format!("plan-{}-t{turn}-{}", problem_id.0, Uuid::now_v7());
     let tool_audit_hook = (cfg.harness().kind == HarnessKind::Codex)
-        .then(|| read_only_guard_hook(!cfg.sandbox().mcp_servers.is_empty()));
+        .then(|| read_only_guard_hook(!cfg.sandbox().mcp_servers.is_empty(), true));
 
     let exec_result = run_sandboxed_harness(
         SandboxRunParams {
