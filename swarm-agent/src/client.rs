@@ -49,20 +49,28 @@ pub struct SseStream {
 }
 
 impl ControlPlaneClient {
-    /// Creates a client for `swarm-server`. When `mtls_identity` is `Some`, loads the
-    /// corporate CA bundle + PKCS#12 client identity for mutual TLS auth.
+    /// Creates a client for `swarm-server`. When `identity` is `Some`, loads the
+    /// corporate CA bundle, optional `tls_server_name` SAN override (for SSH tunnels),
+    /// and (when `require_mtls` is `true`) the PKCS#12 client identity.
     pub fn new(
         server_url: impl Into<String>,
-        mtls_identity: Option<(&IdentityProfile, &HostSecrets)>,
+        require_mtls: bool,
+        identity: Option<(&IdentityProfile, &HostSecrets)>,
+        tls_server_name: Option<&str>,
     ) -> Result<Self, AgentError> {
         swarm_sandbox::ensure_rustls_provider();
         let base_url = format!("{}/api/v1", server_url.into().trim_end_matches('/'));
 
-        let tls_cfg = match mtls_identity {
-            Some((identity, secrets)) => {
-                build_upstream_client_tls(true, Some(identity), secrets, None)?
+        let tls_cfg = match identity {
+            Some((id, secrets)) => {
+                build_upstream_client_tls(require_mtls, Some(id), secrets, tls_server_name)?
             }
-            None => None,
+            None => build_upstream_client_tls(
+                require_mtls,
+                None,
+                &HostSecrets::default(),
+                tls_server_name,
+            )?,
         };
 
         let mut http_builder = Client::builder()
@@ -360,4 +368,159 @@ async fn parse_json_response<T: DeserializeOwned>(
         });
     }
     Ok(resp.json::<T>().await?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+    use std::sync::Arc;
+
+    use rcgen::{
+        BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, KeyPair,
+        KeyUsagePurpose,
+    };
+    use rustls::RootCertStore;
+    use rustls::server::WebPkiClientVerifier;
+    use swarm_core::config::primitives::SecretString;
+    use swarm_sandbox::ensure_rustls_provider;
+    use tempfile::TempDir;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use tokio_rustls::TlsAcceptor;
+
+    #[tokio::test]
+    async fn control_plane_client_verifies_tls_server_name_override_over_loopback() {
+        ensure_rustls_provider();
+        let dir = TempDir::new().unwrap();
+
+        let mut ca_params = CertificateParams::default();
+        ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        ca_params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+        ca_params
+            .distinguished_name
+            .push(DnType::CommonName, "Corp CA");
+        let ca_key = KeyPair::generate().unwrap();
+        let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+
+        // Server cert only has DNS:swarm.official.corp (no 127.0.0.1 SAN)
+        let mut srv_params = CertificateParams::new(vec!["swarm.official.corp".into()]).unwrap();
+        srv_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+        let srv_key = KeyPair::generate().unwrap();
+        let srv_cert = srv_params.signed_by(&srv_key, &ca_cert, &ca_key).unwrap();
+
+        let mut cli_params = CertificateParams::default();
+        cli_params
+            .distinguished_name
+            .push(DnType::CommonName, "agent-client");
+        cli_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
+        let cli_key = KeyPair::generate().unwrap();
+        let cli_cert = cli_params.signed_by(&cli_key, &ca_cert, &ca_key).unwrap();
+
+        let ca_path = dir.path().join("ca.pem");
+        std::fs::write(&ca_path, ca_cert.pem()).unwrap();
+
+        let pfx_path = dir.path().join("client.pfx");
+        let mut ks = p12_keystore::KeyStore::new();
+        let pkey = p12_keystore::PrivateKey::from_der(&cli_key.serialize_der()).unwrap();
+        let entry = p12_keystore::PrivateKeyChain::new(
+            "client-key",
+            pkey,
+            vec![p12_keystore::Certificate::from_der(cli_cert.der().as_ref()).unwrap()],
+        );
+        ks.add_entry(
+            "client",
+            p12_keystore::KeyStoreEntry::PrivateKeyChain(entry),
+        );
+        std::fs::write(&pfx_path, ks.writer("secret-pass").write().unwrap()).unwrap();
+
+        let mut roots = RootCertStore::empty();
+        roots.add(ca_cert.der().clone()).unwrap();
+        let verifier = WebPkiClientVerifier::builder(Arc::new(roots))
+            .build()
+            .unwrap();
+        let srv_cfg = rustls::ServerConfig::builder()
+            .with_client_cert_verifier(verifier)
+            .with_single_cert(
+                vec![srv_cert.der().clone(), ca_cert.der().clone()],
+                rustls_pki_types::PrivateKeyDer::Pkcs8(rustls_pki_types::PrivatePkcs8KeyDer::from(
+                    srv_key.serialize_der(),
+                )),
+            )
+            .unwrap();
+        let acceptor = TlsAcceptor::from(Arc::new(srv_cfg));
+
+        let listener = TcpListener::bind(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            loop {
+                let Ok((tcp, _)) = listener.accept().await else {
+                    break;
+                };
+                let acceptor = acceptor.clone();
+                tokio::spawn(async move {
+                    if let Ok(mut tls) = acceptor.accept(tcp).await {
+                        let mut buf = [0u8; 2048];
+                        let _ = tls.read(&mut buf).await;
+                        let resp = "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                        let _ = tls.write_all(resp.as_bytes()).await;
+                        let _ = tls.shutdown().await;
+                    }
+                });
+            }
+        });
+
+        let server_url = format!("https://127.0.0.1:{}", addr.port());
+        let identity = IdentityProfile {
+            ca_bundle_path: ca_path,
+            pfx_path,
+        };
+        let secrets = HostSecrets {
+            pfx_password: Some(SecretString::new("secret-pass")),
+            ..Default::default()
+        };
+        let node = NodeId("node-1".into());
+
+        // 1. Without override -> fails SAN check against 127.0.0.1
+        assert!(
+            ControlPlaneClient::new(&server_url, true, Some((&identity, &secrets)), None)
+                .unwrap()
+                .reconcile_node(&node)
+                .await
+                .is_err()
+        );
+
+        // 2. With wrong override -> fails SAN check
+        assert!(
+            ControlPlaneClient::new(
+                &server_url,
+                true,
+                Some((&identity, &secrets)),
+                Some("wrong.official.corp"),
+            )
+            .unwrap()
+            .reconcile_node(&node)
+            .await
+            .is_err()
+        );
+
+        // 3. With matching override -> verifies CA chain + SAN + mTLS client cert and succeeds
+        assert!(
+            ControlPlaneClient::new(
+                &server_url,
+                true,
+                Some((&identity, &secrets)),
+                Some("swarm.official.corp"),
+            )
+            .unwrap()
+            .reconcile_node(&node)
+            .await
+            .is_ok()
+        );
+
+        server_task.abort();
+    }
 }

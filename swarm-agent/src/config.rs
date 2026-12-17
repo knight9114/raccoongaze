@@ -25,6 +25,10 @@ pub struct HostConfigFile {
     /// Defaults to `true` when `server_url` uses `https://`, `false` for `http://`.
     #[serde(default)]
     pub server_mtls: Option<bool>,
+    /// Optional expected TLS certificate hostname/IP when `server_url` connects through
+    /// an SSH tunnel or loopback forwarder whose URL host does not match the cert SAN.
+    #[serde(default)]
+    pub server_tls_server_name: Option<String>,
     /// Optional explicit node identifier; defaults to `"{username}@{hostname}"`.
     #[serde(default)]
     pub node_id: Option<String>,
@@ -111,6 +115,7 @@ pub enum HostMcpServerFile {
 pub struct LoadedHostConfig {
     pub server_url: String,
     pub server_mtls: bool,
+    pub server_tls_server_name: Option<String>,
     pub node_id: NodeId,
     pub profile: HostProfile,
     pub secrets: HostSecrets,
@@ -148,6 +153,19 @@ impl HostConfigFile {
         if server_mtls && parsed_url.scheme() != "https" {
             return Err(AgentError::ConfigValidation(
                 "server_mtls = true requires an https:// server_url".into(),
+            ));
+        }
+
+        let server_tls_server_name = self
+            .server_tls_server_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(validate_server_tls_server_name)
+            .transpose()?;
+        if server_tls_server_name.is_some() && parsed_url.scheme() != "https" {
+            return Err(AgentError::ConfigValidation(
+                "server_tls_server_name requires an https:// server_url".into(),
             ));
         }
 
@@ -262,6 +280,7 @@ impl HostConfigFile {
         Ok(LoadedHostConfig {
             server_url,
             server_mtls,
+            server_tls_server_name,
             node_id,
             profile,
             secrets,
@@ -280,6 +299,29 @@ fn validate_identifier(field: &str, val: &str) -> Result<(), AgentError> {
         )));
     }
     Ok(())
+}
+
+fn validate_server_tls_server_name(raw: &str) -> Result<String, AgentError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.contains('/')
+        || trimmed.contains(':')
+        || trimmed.chars().any(char::is_whitespace)
+    {
+        return Err(AgentError::ConfigValidation(format!(
+            "server_tls_server_name ('{raw}') must be a bare hostname or IPv4 address"
+        )));
+    }
+    match url::Host::parse(trimmed) {
+        Ok(url::Host::Domain(d)) => Ok(d.to_ascii_lowercase()),
+        Ok(url::Host::Ipv4(ip)) => Ok(ip.to_string()),
+        Ok(url::Host::Ipv6(_)) => Err(AgentError::ConfigValidation(format!(
+            "server_tls_server_name ('{raw}'): IPv6 is disallowed (IPv4-only policy)"
+        ))),
+        Err(_) => Err(AgentError::ConfigValidation(format!(
+            "invalid server_tls_server_name '{raw}'"
+        ))),
+    }
 }
 
 fn validate_abs_normalized(field: &str, path: &Path) -> Result<(), AgentError> {
@@ -432,5 +474,67 @@ mod tests {
             loaded.secrets.mcp_auth_tokens[&McpServerId("jira-ro".into())].expose(),
             "jira-secret-tok"
         );
+    }
+
+    #[test]
+    fn server_tls_server_name_is_normalized_and_requires_https() {
+        let probed = SandboxProfile {
+            bwrap_bin: PathBuf::from("/usr/bin/bwrap"),
+            bwrap_version_raw: "bubblewrap 0.6.2".into(),
+            pasta_bin: PathBuf::from("/usr/bin/pasta"),
+            pasta_version_raw: "pasta 0^20251210".into(),
+            capabilities: SandboxCapabilities::default(),
+            default_scratch_dir: PathBuf::from("/var/tmp/swarm"),
+        };
+
+        let make_toml = |server_url: &str, sni: &str| {
+            format!(
+                r#"
+                server_url = "{server_url}"
+                server_tls_server_name = "{sni}"
+                username = "ian"
+                hostname = "workstation-1"
+
+                [identity]
+                ca_bundle_path = "/etc/ssl/corp-ca.pem"
+                pfx_path = "/home/ian/.swarm/client.pfx"
+
+                [sandbox]
+                default_scratch_dir = "/var/tmp/swarm"
+
+                [harnesses.claude]
+                bin = "/usr/local/bin/claude"
+
+                [planner]
+                model = "claude-opus"
+                harness = "claude"
+
+                [worker]
+                models = ["claude-opus"]
+                harness = "claude"
+
+                [auditor]
+                model = "claude-opus"
+                harness = "claude"
+                "#
+            )
+        };
+
+        let ok: HostConfigFile =
+            toml::from_str(&make_toml("https://127.0.0.1:8090", " Swarm.Official.Corp ")).unwrap();
+        let loaded = ok.into_parts(probed.clone()).unwrap();
+        assert_eq!(
+            loaded.server_tls_server_name.as_deref(),
+            Some("swarm.official.corp")
+        );
+
+        let http_err: HostConfigFile =
+            toml::from_str(&make_toml("http://127.0.0.1:8090", "swarm.official.corp")).unwrap();
+        assert!(http_err.into_parts(probed.clone()).is_err());
+
+        let with_port: HostConfigFile =
+            toml::from_str(&make_toml("https://127.0.0.1:8090", "swarm.official.corp:8090"))
+                .unwrap();
+        assert!(with_port.into_parts(probed).is_err());
     }
 }

@@ -86,12 +86,19 @@ impl NodeRuntime {
     pub async fn bootstrap(
         server_url: String,
         server_mtls: bool,
+        server_tls_server_name: Option<String>,
         node_id: NodeId,
         profile: HostProfile,
         secrets: HostSecrets,
     ) -> Result<Self, AgentError> {
-        let mtls_identity = server_mtls.then_some((&profile.identity, &secrets));
-        let client = ControlPlaneClient::new(server_url, mtls_identity)?;
+        let identity = (server_mtls || server_tls_server_name.is_some())
+            .then_some((&profile.identity, &secrets));
+        let client = ControlPlaneClient::new(
+            server_url,
+            server_mtls,
+            identity,
+            server_tls_server_name.as_deref(),
+        )?;
         let reg = client.register_node(&node_id, &profile).await?;
         let policy = client.latest_policy().await?;
 
@@ -100,6 +107,7 @@ impl NodeRuntime {
             profile_hash = %reg.profile_hash.0,
             policy_version = policy.version.0,
             server_mtls,
+            server_tls_server_name = server_tls_server_name.as_deref().unwrap_or("default"),
             "registered swarm node with control plane"
         );
 

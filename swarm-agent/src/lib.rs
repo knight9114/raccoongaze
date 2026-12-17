@@ -36,6 +36,7 @@ pub async fn run_node_from_config(
     let runtime = NodeRuntime::bootstrap(
         loaded.server_url,
         loaded.server_mtls,
+        loaded.server_tls_server_name,
         loaded.node_id,
         loaded.profile,
         loaded.secrets,
