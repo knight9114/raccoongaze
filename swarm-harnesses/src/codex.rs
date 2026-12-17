@@ -11,7 +11,7 @@ use crate::mcp::render_codex_mcp_toml;
 use crate::normalize::{classify_tool_name, summarize_tool_input};
 use crate::types::{
     HarnessAdapter, HarnessEvent, HarnessRunRequest, NormalizedToolCall, PreparedHarnessRun,
-    extend_path_env,
+    extend_path_env, render_prompt_schema_instructions,
 };
 
 pub struct CodexAdapter;
@@ -188,14 +188,13 @@ impl HarnessAdapter for CodexAdapter {
             Some(sys) => format!("{sys}\n\n{prompt}", prompt = req.prompt),
             None => req.prompt.to_string(),
         };
-        // Embed the output schema in the prompt rather than passing `--output-schema`,
-        // matching `PiAdapter`. Some OpenAI-compatible backends reject requests that
-        // combine `response_format`/`json_schema` with `tools` (which Codex always sends).
+        // Render the output schema as a concrete example (not raw JSON Schema) so local
+        // models don't echo keywords like `additionalProperties`. Some backends also reject
+        // wire-level `--output-schema` combined with Codex's built-in `tools`.
         let combined_prompt = match req.output_schema {
             Some(schema) => format!(
-                "{base_prompt}\n\nRespond ONLY with a single valid JSON object matching this schema \
-                 (no prose, no markdown fences, and do NOT include JSON Schema keywords such as \
-                 \"type\", \"properties\", \"required\", or \"additionalProperties\"):\n{schema}"
+                "{base_prompt}\n\n{}",
+                render_prompt_schema_instructions(schema)
             ),
             None => base_prompt,
         };

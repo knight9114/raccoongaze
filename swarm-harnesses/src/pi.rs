@@ -11,7 +11,7 @@ use crate::mcp::render_mcp_servers_json;
 use crate::normalize::{classify_tool_name, summarize_tool_input};
 use crate::types::{
     HarnessAdapter, HarnessEvent, HarnessRunRequest, NormalizedToolCall, PreparedHarnessRun,
-    extend_path_env,
+    extend_path_env, render_prompt_schema_instructions,
 };
 
 pub struct PiAdapter;
@@ -158,9 +158,8 @@ impl HarnessAdapter for PiAdapter {
 
         let final_prompt = match req.output_schema {
             Some(schema) => format!(
-                "{prompt}\n\nRespond ONLY with a single valid JSON object matching this schema \
-                 (no prose, no markdown fences, and do NOT include JSON Schema keywords such as \
-                 \"type\", \"properties\", \"required\", or \"additionalProperties\"):\n{schema}",
+                "{prompt}\n\n{}",
+                render_prompt_schema_instructions(schema),
                 prompt = req.prompt
             ),
             None => req.prompt.to_string(),

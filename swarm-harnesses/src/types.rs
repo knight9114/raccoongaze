@@ -203,3 +203,94 @@ pub(crate) fn extend_path_env(env: &mut BTreeMap<String, String>, extra_dirs: &[
     parts.push("/usr/local/bin:/usr/bin:/bin".into());
     env.insert("PATH".into(), parts.join(":"));
 }
+
+/// Renders a flat JSON Schema as a concrete JSON example plus plain field notes
+/// for prompt-based structured output (`Codex` and `Pi`). Avoiding raw schema
+/// keywords (`type`, `properties`, `required`, `additionalProperties`) in the prompt
+/// keeps local models from echoing schema metadata back in their JSON response.
+pub fn render_prompt_schema_instructions(schema: &Value) -> String {
+    let mut notes = Vec::new();
+    let example = schema_to_example_value(schema, "", &mut notes);
+    let example_str = serde_json::to_string_pretty(&example).unwrap_or_else(|_| "{}".into());
+
+    let mut out = format!(
+        "Respond ONLY with a single valid JSON object (no prose, no markdown fences) \
+         using this exact shape:\n{example_str}"
+    );
+    if !notes.is_empty() {
+        out.push_str("\n\nField notes:");
+        for note in notes {
+            out.push_str("\n- ");
+            out.push_str(&note);
+        }
+    }
+    out
+}
+
+fn schema_to_example_value(schema: &Value, path: &str, notes: &mut Vec<String>) -> Value {
+    let Some(obj) = schema.as_object() else {
+        return Value::Null;
+    };
+
+    let desc = obj
+        .get("description")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let enum_vals = obj
+        .get("enum")
+        .and_then(Value::as_array)
+        .filter(|arr| !arr.is_empty());
+
+    if !path.is_empty() {
+        let enum_note = enum_vals.and_then(|vals| {
+            (vals.len() > 1).then(|| {
+                let opts: Vec<String> = vals.iter().map(Value::to_string).collect();
+                format!("one of {}", opts.join(", "))
+            })
+        });
+        match (enum_note, desc) {
+            (Some(e), Some(d)) => notes.push(format!("`{path}`: {e}. {d}")),
+            (Some(e), None) => notes.push(format!("`{path}`: {e}")),
+            (None, Some(d)) => notes.push(format!("`{path}`: {d}")),
+            (None, None) => {}
+        }
+    }
+
+    if let Some(vals) = enum_vals {
+        return vals[0].clone();
+    }
+    if let Some(c) = obj.get("const") {
+        return c.clone();
+    }
+
+    match obj.get("type").and_then(Value::as_str) {
+        Some("object") => {
+            let mut map = serde_json::Map::new();
+            if let Some(props) = obj.get("properties").and_then(Value::as_object) {
+                for (k, v) in props {
+                    let child_path = if path.is_empty() {
+                        k.clone()
+                    } else {
+                        format!("{path}.{k}")
+                    };
+                    map.insert(k.clone(), schema_to_example_value(v, &child_path, notes));
+                }
+            }
+            Value::Object(map)
+        }
+        Some("array") => {
+            let item_path = format!("{path}[]");
+            match obj.get("items") {
+                Some(items) => Value::Array(vec![schema_to_example_value(items, &item_path, notes)]),
+                None => Value::Array(Vec::new()),
+            }
+        }
+        Some("string") => Value::String("string".into()),
+        Some("integer") => Value::Number(0.into()),
+        Some("number") => serde_json::json!(0.0),
+        Some("boolean") => Value::Bool(false),
+        _ => Value::Null,
+    }
+}

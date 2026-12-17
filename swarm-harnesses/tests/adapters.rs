@@ -249,7 +249,8 @@ fn codex_prepare_stages_config_toml_approval_policy_and_output_schema() {
     let stdin_prompt = prepared.stdin_payload.as_deref().unwrap();
     assert!(stdin_prompt.contains("Follow policy.\n\nPatch parser."));
     assert!(stdin_prompt.contains("Respond ONLY with a single valid JSON object"));
-    assert!(stdin_prompt.contains(&schema.to_string()));
+    assert!(stdin_prompt.contains("\"verdict\": \"string\""));
+    assert!(!stdin_prompt.contains("additionalProperties"));
 
     assert_eq!(
         prepared.env.get("CODEX_HOME").map(String::as_str),
@@ -383,6 +384,7 @@ fn pi_prepare_stages_models_json_optional_mcp_and_readonly_tools() {
     let prompt_arg = ro.stdin_payload.as_deref().unwrap();
     assert!(prompt_arg.contains("Review command."));
     assert!(prompt_arg.contains("Respond ONLY with a single valid JSON object"));
+    assert!(!prompt_arg.contains("additionalProperties"));
 
     assert_eq!(
         ro.env.get("PI_CODING_AGENT_DIR").map(String::as_str),

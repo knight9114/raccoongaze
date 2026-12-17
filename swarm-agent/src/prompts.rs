@@ -337,10 +337,28 @@ struct RawTaskSpec {
     timeout_secs: Option<i64>,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawAuditDecision {
+    verdict: String,
+    #[serde(default)]
+    reason: Option<String>,
+    #[serde(default)]
+    violated_rules: Vec<String>,
+}
+
 /// Parses a `FinalHarnessResult` conforming to the flat `planner_output_schema()`
-/// (and also accepts legacy compact payloads where unused decision fields are omitted).
+/// (and also accepts legacy compact payloads where unused decision fields are omitted,
+/// while stripping echoed boolean `additionalProperties` schema keywords).
 pub fn parse_planner_output(res: &FinalHarnessResult) -> Result<PlannerOutput, AgentError> {
-    let raw: RawPlannerOutput = parse_structured_output(res)?;
+    let mut val: Value = parse_structured_output(res)?;
+    strip_leaked_planner_schema_keywords(&mut val);
+    let raw: RawPlannerOutput = serde_json::from_value(val).map_err(|e| {
+        AgentError::InvalidHarnessOutput(format!(
+            "failed to parse PlannerOutput JSON ({e}): {}",
+            res.text.trim()
+        ))
+    })?;
     let decision = match raw.decision.action.as_str() {
         "continue" => {
             let new_tasks = raw
@@ -403,16 +421,6 @@ pub fn parse_planner_output(res: &FinalHarnessResult) -> Result<PlannerOutput, A
         cancel_tasks: raw.cancel_tasks,
         decision,
     })
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RawAuditDecision {
-    verdict: String,
-    #[serde(default)]
-    reason: Option<String>,
-    #[serde(default)]
-    violated_rules: Vec<String>,
 }
 
 /// Strictly parses a `FinalHarnessResult` conforming to the flat `audit_decision_schema()`
@@ -555,6 +563,37 @@ fn truncate_utf8(s: &str, max_bytes: usize) -> String {
         end -= 1;
     }
     format!("{}\n...[truncated {} bytes]", &s[..end], s.len() - end)
+}
+
+fn strip_leaked_planner_schema_keywords(val: &mut Value) {
+    let Some(root) = val.as_object_mut() else {
+        return;
+    };
+    if root
+        .get("additionalProperties")
+        .is_some_and(Value::is_boolean)
+    {
+        root.remove("additionalProperties");
+    }
+    if let Some(decision) = root.get_mut("decision").and_then(Value::as_object_mut) {
+        if decision
+            .get("additionalProperties")
+            .is_some_and(Value::is_boolean)
+        {
+            decision.remove("additionalProperties");
+        }
+        if let Some(tasks) = decision.get_mut("new_tasks").and_then(Value::as_array_mut) {
+            for task in tasks {
+                if let Some(task_obj) = task.as_object_mut()
+                    && task_obj
+                        .get("additionalProperties")
+                        .is_some_and(Value::is_boolean)
+                {
+                    task_obj.remove("additionalProperties");
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -768,5 +807,39 @@ mod tests {
             is_error: false,
         };
         parse_strict_json_output::<AuditDecision>(&res).expect("invalid json");
+    }
+
+    #[test]
+    fn parse_planner_output_strips_leaked_additional_properties_and_rejects_typos() {
+        let leaked = FinalHarnessResult {
+            text: concat!(
+                "The workspace is empty, so I'll spawn ideation tasks.",
+                r#"{"additionalProperties":false,"decision":{"additionalProperties":false,"action":"continue","message":"","new_tasks":[{"additionalProperties":false,"instructions":"Brainstorm","mcp_servers":[],"model":"local-model","requested_fs_access_mode":"read_only","role":"idea-generator","timeout_secs":600}]},"status_messages":["Starting."],"cancel_tasks":[]}"#
+            )
+            .into(),
+            structured: None,
+            is_error: false,
+        };
+        let parsed = parse_planner_output(&leaked).unwrap();
+        assert!(matches!(
+            parsed.decision,
+            PlannerDecision::Continue { ref new_tasks } if new_tasks.len() == 1
+        ));
+
+        // Real field typos are still rejected by deny_unknown_fields.
+        let typo = FinalHarnessResult {
+            text: r#"{"status_messages":[],"cancel_tasks":[],"decision":{"action":"continue","new_task":[]}}"#.into(),
+            structured: None,
+            is_error: false,
+        };
+        assert!(parse_planner_output(&typo).is_err());
+
+        // Non-boolean additionalProperties is still rejected.
+        let non_bool = FinalHarnessResult {
+            text: r#"{"additionalProperties":"bad","status_messages":[],"cancel_tasks":[],"decision":{"action":"finish","summary":"done"}}"#.into(),
+            structured: None,
+            is_error: false,
+        };
+        assert!(parse_planner_output(&non_bool).is_err());
     }
 }
