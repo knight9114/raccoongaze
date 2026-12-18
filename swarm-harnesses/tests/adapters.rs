@@ -989,7 +989,7 @@ fn token_usage_extraction_works_across_claude_codex_and_pi() {
 }
 
 #[test]
-fn codex_read_only_uses_read_only_sandbox_mode() {
+fn codex_read_only_uses_danger_full_access_inside_bwrap() {
     let adapter = adapter_for(HarnessKind::Codex);
     let model = ModelId("local-model".into());
     let mut proxy = sample_proxy();
@@ -1018,8 +1018,8 @@ fn codex_read_only_uses_read_only_sandbox_mode() {
     assert!(
         ro.args
             .windows(2)
-            .any(|w| w == ["--sandbox", "read-only"]),
-        "expected --sandbox read-only in args: {:?}",
+            .any(|w| w == ["--sandbox", "danger-full-access"]),
+        "expected --sandbox danger-full-access in args: {:?}",
         ro.args
     );
     let raw_toml = ro
@@ -1027,5 +1027,5 @@ fn codex_read_only_uses_read_only_sandbox_mode() {
         .get(Path::new("/home/swarm/.codex/config.toml"))
         .expect("Codex must stage .codex/config.toml");
     let cfg: toml::Value = toml::from_str(raw_toml).unwrap();
-    assert_eq!(cfg["sandbox_mode"].as_str(), Some("read-only"));
+    assert_eq!(cfg["sandbox_mode"].as_str(), Some("danger-full-access"));
 }

@@ -56,6 +56,11 @@ pub struct SandboxRunParams<'a> {
 /// Signal returned by the synchronous pre-tool-use audit hook.
 pub enum ToolHookAction {
     Continue,
+    /// Denies only this single tool call so the harness can self-correct
+    /// without terminating the turn.
+    DenyTool {
+        reason: String,
+    },
     Abort {
         reason: String,
         audit_trace: Option<Value>,
@@ -232,6 +237,9 @@ pub async fn run_sandboxed_harness(
 
                     match hook(tc).await {
                         ToolHookAction::Continue => AuditHookDecision::Allow,
+                        ToolHookAction::DenyTool { reason } => {
+                            AuditHookDecision::DenyTool { reason }
+                        }
                         ToolHookAction::Abort {
                             reason,
                             audit_trace,
@@ -434,23 +442,42 @@ pub async fn run_sandboxed_harness(
     })
 }
 
+/// Controls how the ReadOnly Codex 3-tier shell filter handles Tier 3
+/// (ambiguous, piped, compound, or unrecognized) commands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShellFilterAmbiguousPolicy {
+    /// Delegate ambiguous commands to the inner LLM auditor when present;
+    /// otherwise allow them under `bwrap --ro-bind` + `pasta -4`.
+    AuditOrAllow,
+    /// Soft-deny ambiguous commands with guidance to run simple read-only
+    /// commands (avoids slow local Auditor calls).
+    SoftDeny,
+}
+
 /// In-process PreToolUse guard for ReadOnly runs without an LLM Auditor
 /// (e.g., Codex Planner or ReadOnly Worker with `on_worker_tool = false`).
 ///
-/// When `allow_shell` is `true` (used for Codex, which generally inspects files
-/// via `Bash` rather than separate Read/Grep/Glob tools), `ToolCategory::ShellExec`
-/// is permitted and relies on `bwrap --ro-bind` + `pasta -4` for read-only/offline isolation.
-pub fn read_only_guard_hook(allow_mcp: bool, allow_shell: bool) -> ToolAuditHook {
-    wrap_with_read_only_guard(allow_mcp, allow_shell, None)
+/// When `allow_shell` is `true`, `ToolCategory::ShellExec` runs through a
+/// 3-tier filter (Tier 1 fast-allow, Tier 2 non-fatal `DenyTool`, Tier 3
+/// governed by `ambiguous_shell_policy`), relying on `bwrap --ro-bind` +
+/// `pasta -4` for kernel-level read-only/offline isolation.
+pub fn read_only_guard_hook(
+    allow_mcp: bool,
+    allow_shell: bool,
+    ambiguous_shell_policy: ShellFilterAmbiguousPolicy,
+) -> ToolAuditHook {
+    wrap_with_read_only_guard(allow_mcp, allow_shell, ambiguous_shell_policy, None)
 }
 
 /// Wraps an optional LLM runtime auditor with a deterministic ReadOnly pre-check.
-/// `ReadOnlySafe` tools pass immediately; `McpTool` delegates to `inner` when allowed;
-/// `ShellExec` delegates to `inner` (or continues when `inner` is `None`) when `allow_shell`
-/// is `true`; all mutating, network, subagent, and unknown tools abort deterministically.
+/// - `ReadOnlySafe`: passes immediately.
+/// - `McpTool`: delegates to `inner` (or continues when `None`) when `allow_mcp` is `true`.
+/// - `ShellExec`: runs the 3-tier shell filter when `allow_shell` is `true`.
+/// - All mutating, network, subagent, and unknown tools abort fail-closed.
 pub fn wrap_with_read_only_guard(
     allow_mcp: bool,
     allow_shell: bool,
+    ambiguous_shell_policy: ShellFilterAmbiguousPolicy,
     inner: Option<ToolAuditHook>,
 ) -> ToolAuditHook {
     Arc::new(move |tc: NormalizedToolCall| {
@@ -458,13 +485,32 @@ pub fn wrap_with_read_only_guard(
         Box::pin(async move {
             match tc.classification {
                 ToolClassification::ReadOnlySafe => ToolHookAction::Continue,
-                ToolClassification::Category(cat)
-                    if (cat == ToolCategory::McpTool && allow_mcp)
-                        || (cat == ToolCategory::ShellExec && allow_shell) =>
-                {
-                    match inner {
-                        Some(hook) => hook(tc).await,
-                        None => ToolHookAction::Continue,
+                ToolClassification::Category(ToolCategory::McpTool) if allow_mcp => match inner {
+                    Some(hook) => hook(tc).await,
+                    None => ToolHookAction::Continue,
+                },
+                ToolClassification::Category(ToolCategory::ShellExec) if allow_shell => {
+                    match classify_shell_command(&tc.raw_input) {
+                        ShellFilterOutcome::FastAllow => ToolHookAction::Continue,
+                        ShellFilterOutcome::SoftDeny(reason) => {
+                            tracing::info!(
+                                tool = %tc.raw_tool_name,
+                                summary = %tc.summary,
+                                %reason,
+                                "soft-denied shell command in ReadOnly mode"
+                            );
+                            ToolHookAction::DenyTool { reason }
+                        }
+                        ShellFilterOutcome::Ambiguous => match ambiguous_shell_policy {
+                            ShellFilterAmbiguousPolicy::AuditOrAllow => match inner {
+                                Some(hook) => hook(tc).await,
+                                None => ToolHookAction::Continue,
+                            },
+                            ShellFilterAmbiguousPolicy::SoftDeny => ToolHookAction::DenyTool {
+                                reason: "compound or complex shell command rejected in ReadOnly mode; run simple single read-only commands (e.g., ls, cat, head, tail, rg, grep, find, sed -n, git status/diff/log/show)"
+                                    .into(),
+                            },
+                        },
                     }
                 }
                 _ => ToolHookAction::Abort {
@@ -478,6 +524,829 @@ pub fn wrap_with_read_only_guard(
             }
         })
     })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ShellFilterOutcome {
+    FastAllow,
+    SoftDeny(String),
+    Ambiguous,
+}
+
+enum ExtractedCommand {
+    Shell(String),
+    Argv(Vec<String>),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum QuoteState {
+    None,
+    Single,
+    Double,
+}
+
+struct ParsedShell {
+    segments: Vec<Vec<String>>,
+    has_expansion_or_meta: bool,
+    has_file_redirect: bool,
+    references_sensitive_env: bool,
+    has_nul: bool,
+}
+
+fn classify_shell_command(raw_input: &Value) -> ShellFilterOutcome {
+    let Some(extracted) = extract_shell_command(raw_input) else {
+        return ShellFilterOutcome::Ambiguous;
+    };
+    match extracted {
+        ExtractedCommand::Argv(argv) => {
+            if let Some(reason) = check_soft_deny_segment(&argv) {
+                return ShellFilterOutcome::SoftDeny(reason);
+            }
+            if is_fast_allow_segment(&argv) {
+                ShellFilterOutcome::FastAllow
+            } else {
+                ShellFilterOutcome::Ambiguous
+            }
+        }
+        ExtractedCommand::Shell(cmd) => {
+            let parsed = parse_shell(&cmd);
+            if parsed.has_nul {
+                return ShellFilterOutcome::SoftDeny("shell command contains a NUL byte".into());
+            }
+            if parsed.references_sensitive_env {
+                return ShellFilterOutcome::SoftDeny(
+                    "referencing sandbox credential/token environment variables is blocked in ReadOnly mode"
+                        .into(),
+                );
+            }
+            if parsed.has_file_redirect {
+                return ShellFilterOutcome::SoftDeny(
+                    "output redirection to files is not allowed in ReadOnly mode".into(),
+                );
+            }
+            for seg in &parsed.segments {
+                if let Some(reason) = check_soft_deny_segment(seg) {
+                    return ShellFilterOutcome::SoftDeny(reason);
+                }
+            }
+            if !parsed.has_expansion_or_meta
+                && parsed.segments.len() == 1
+                && is_fast_allow_segment(&parsed.segments[0])
+            {
+                return ShellFilterOutcome::FastAllow;
+            }
+            ShellFilterOutcome::Ambiguous
+        }
+    }
+}
+
+fn extract_shell_command(raw_input: &Value) -> Option<ExtractedCommand> {
+    if let Some(s) = raw_input.as_str() {
+        return Some(ExtractedCommand::Shell(s.to_string()));
+    }
+    let obj = raw_input.as_object()?;
+    if let Some(cmd_val) = obj.get("command") {
+        match cmd_val {
+            Value::String(s) => return Some(ExtractedCommand::Shell(s.clone())),
+            Value::Array(items) => {
+                let argv: Option<Vec<String>> = items
+                    .iter()
+                    .map(|v| v.as_str().map(String::from))
+                    .collect();
+                let argv = argv?;
+                if argv.is_empty() {
+                    return None;
+                }
+                if argv.len() == 3
+                    && is_shell_wrapper(&argv[0])
+                    && matches!(argv[1].as_str(), "-c" | "-lc" | "-ic" | "-cl" | "-ci")
+                {
+                    return Some(ExtractedCommand::Shell(argv[2].clone()));
+                }
+                return Some(ExtractedCommand::Argv(argv));
+            }
+            _ => {}
+        }
+    }
+    if let Some(s) = obj.get("cmd").and_then(Value::as_str) {
+        return Some(ExtractedCommand::Shell(s.to_string()));
+    }
+    None
+}
+
+fn is_shell_wrapper(prog: &str) -> bool {
+    matches!(
+        trusted_prog_basename(prog),
+        Some("sh" | "bash" | "dash" | "zsh")
+    )
+}
+
+fn trusted_prog_basename(prog: &str) -> Option<&str> {
+    if !prog.contains('/') {
+        return Some(prog);
+    }
+    for prefix in ["/bin/", "/usr/bin/", "/usr/local/bin/"] {
+        if let Some(rest) = prog.strip_prefix(prefix)
+            && !rest.is_empty()
+            && !rest.contains('/')
+        {
+            return Some(rest);
+        }
+    }
+    None
+}
+
+fn parse_shell(cmd: &str) -> ParsedShell {
+    let mut parsed = ParsedShell {
+        segments: Vec::new(),
+        has_expansion_or_meta: false,
+        has_file_redirect: false,
+        references_sensitive_env: false,
+        has_nul: false,
+    };
+    let mut cur_seg: Vec<String> = Vec::new();
+    let mut cur_tok = String::new();
+    let mut tok_started = false;
+    let mut tok_had_quote = false;
+    let mut quote = QuoteState::None;
+    let mut chars = cmd.char_indices().peekable();
+
+    let flush_tok = |cur_seg: &mut Vec<String>,
+                     cur_tok: &mut String,
+                     tok_started: &mut bool,
+                     tok_had_quote: &mut bool| {
+        if *tok_started {
+            cur_seg.push(std::mem::take(cur_tok));
+            *tok_started = false;
+            *tok_had_quote = false;
+        }
+    };
+    let flush_seg = |segments: &mut Vec<Vec<String>>, cur_seg: &mut Vec<String>| {
+        if !cur_seg.is_empty() {
+            segments.push(std::mem::take(cur_seg));
+        }
+    };
+
+    while let Some((idx, ch)) = chars.next() {
+        if ch == '\0' {
+            parsed.has_nul = true;
+            parsed.has_expansion_or_meta = true;
+            break;
+        }
+
+        match quote {
+            QuoteState::Single => match ch {
+                '\'' => quote = QuoteState::None,
+                '\n' | '\r' => {
+                    parsed.has_expansion_or_meta = true;
+                    cur_tok.push(ch);
+                }
+                _ => cur_tok.push(ch),
+            },
+            QuoteState::Double => match ch {
+                '"' => quote = QuoteState::None,
+                '\\' => {
+                    parsed.has_expansion_or_meta = true;
+                    if let Some((_, next)) = chars.next() {
+                        cur_tok.push(next);
+                    }
+                }
+                '$' => {
+                    parsed.has_expansion_or_meta = true;
+                    if is_sensitive_env_expansion(&cmd[idx + ch.len_utf8()..]) {
+                        parsed.references_sensitive_env = true;
+                    }
+                    cur_tok.push(ch);
+                }
+                '`' | '\n' | '\r' => {
+                    parsed.has_expansion_or_meta = true;
+                    cur_tok.push(ch);
+                }
+                _ => cur_tok.push(ch),
+            },
+            QuoteState::None => match ch {
+                '\'' => {
+                    quote = QuoteState::Single;
+                    tok_started = true;
+                    tok_had_quote = true;
+                }
+                '"' => {
+                    quote = QuoteState::Double;
+                    tok_started = true;
+                    tok_had_quote = true;
+                }
+                '\\' => {
+                    parsed.has_expansion_or_meta = true;
+                    if let Some((_, next)) = chars.next()
+                        && !matches!(next, '\n' | '\r')
+                    {
+                        tok_started = true;
+                        cur_tok.push(next);
+                    }
+                }
+                ' ' | '\t' => {
+                    flush_tok(
+                        &mut cur_seg,
+                        &mut cur_tok,
+                        &mut tok_started,
+                        &mut tok_had_quote,
+                    );
+                }
+                '\n' | '\r' | ';' => {
+                    parsed.has_expansion_or_meta = true;
+                    flush_tok(
+                        &mut cur_seg,
+                        &mut cur_tok,
+                        &mut tok_started,
+                        &mut tok_had_quote,
+                    );
+                    flush_seg(&mut parsed.segments, &mut cur_seg);
+                }
+                '|' => {
+                    parsed.has_expansion_or_meta = true;
+                    if chars.peek().is_some_and(|&(_, c)| c == '|') {
+                        chars.next();
+                    }
+                    flush_tok(
+                        &mut cur_seg,
+                        &mut cur_tok,
+                        &mut tok_started,
+                        &mut tok_had_quote,
+                    );
+                    flush_seg(&mut parsed.segments, &mut cur_seg);
+                }
+                '&' => {
+                    parsed.has_expansion_or_meta = true;
+                    if chars.peek().is_some_and(|&(_, c)| c == '>') {
+                        chars.next();
+                        flush_tok(
+                            &mut cur_seg,
+                            &mut cur_tok,
+                            &mut tok_started,
+                            &mut tok_had_quote,
+                        );
+                        if !consume_harmless_redirect_target(&mut chars) {
+                            parsed.has_file_redirect = true;
+                        }
+                    } else {
+                        if chars.peek().is_some_and(|&(_, c)| c == '&') {
+                            chars.next();
+                        }
+                        flush_tok(
+                            &mut cur_seg,
+                            &mut cur_tok,
+                            &mut tok_started,
+                            &mut tok_had_quote,
+                        );
+                        flush_seg(&mut parsed.segments, &mut cur_seg);
+                    }
+                }
+                '>' => {
+                    parsed.has_expansion_or_meta = true;
+                    // Drop an immediately adjacent fd prefix (e.g., `2>/dev/null`).
+                    if tok_started && !tok_had_quote && matches!(cur_tok.as_str(), "1" | "2") {
+                        cur_tok.clear();
+                        tok_started = false;
+                        tok_had_quote = false;
+                    } else {
+                        flush_tok(
+                            &mut cur_seg,
+                            &mut cur_tok,
+                            &mut tok_started,
+                            &mut tok_had_quote,
+                        );
+                    }
+                    if chars.peek().is_some_and(|&(_, c)| matches!(c, '>' | '|')) {
+                        chars.next();
+                    }
+                    if !consume_harmless_redirect_target(&mut chars) {
+                        parsed.has_file_redirect = true;
+                    }
+                }
+                '<' | '(' | ')' | '`' | '!' | '{' | '}' => {
+                    parsed.has_expansion_or_meta = true;
+                    tok_started = true;
+                    cur_tok.push(ch);
+                }
+                '$' => {
+                    parsed.has_expansion_or_meta = true;
+                    if is_sensitive_env_expansion(&cmd[idx + ch.len_utf8()..]) {
+                        parsed.references_sensitive_env = true;
+                    }
+                    tok_started = true;
+                    cur_tok.push(ch);
+                }
+                _ => {
+                    tok_started = true;
+                    cur_tok.push(ch);
+                }
+            },
+        }
+    }
+
+    if quote != QuoteState::None {
+        parsed.has_expansion_or_meta = true;
+    }
+    flush_tok(
+        &mut cur_seg,
+        &mut cur_tok,
+        &mut tok_started,
+        &mut tok_had_quote,
+    );
+    flush_seg(&mut parsed.segments, &mut cur_seg);
+    parsed
+}
+
+fn consume_harmless_redirect_target(
+    chars: &mut std::iter::Peekable<std::str::CharIndices<'_>>,
+) -> bool {
+    if chars.peek().is_some_and(|&(_, c)| c == '&') {
+        chars.next();
+        let mut fd = String::new();
+        while let Some(&(_, c)) = chars.peek() {
+            if c.is_ascii_alphanumeric() || c == '-' {
+                fd.push(c);
+                chars.next();
+            } else {
+                break;
+            }
+        }
+        return matches!(fd.as_str(), "1" | "2");
+    }
+
+    while let Some(&(_, c)) = chars.peek() {
+        if c == ' ' || c == '\t' {
+            chars.next();
+        } else {
+            break;
+        }
+    }
+
+    let mut target = String::new();
+    let mut q = QuoteState::None;
+    while let Some(&(_, c)) = chars.peek() {
+        match q {
+            QuoteState::Single => {
+                chars.next();
+                if c == '\'' {
+                    q = QuoteState::None;
+                } else {
+                    target.push(c);
+                }
+            }
+            QuoteState::Double => {
+                chars.next();
+                if c == '"' {
+                    q = QuoteState::None;
+                } else {
+                    target.push(c);
+                }
+            }
+            QuoteState::None => {
+                if matches!(c, ' ' | '\t' | '\n' | '\r' | ';' | '|' | '&' | '>' | '<') {
+                    break;
+                }
+                chars.next();
+                match c {
+                    '\'' => q = QuoteState::Single,
+                    '"' => q = QuoteState::Double,
+                    _ => target.push(c),
+                }
+            }
+        }
+    }
+
+    target == "/dev/null"
+}
+
+fn is_sensitive_env_expansion(after_dollar: &str) -> bool {
+    let rest = after_dollar.strip_prefix('{').unwrap_or(after_dollar);
+    const SENSITIVE_EXACT: &[&str] = &[
+        "SWARM_OPENAI_API_KEY",
+        "SWARM_AUDIT_TOKEN",
+        "SWARM_PI_API_KEY",
+        "ANTHROPIC_API_KEY",
+        "ANTHROPIC_AUTH_TOKEN",
+        "OPENAI_API_KEY",
+        "CODEX_API_KEY",
+    ];
+    if rest.starts_with("SWARM_MCP_TOKEN_") {
+        return true;
+    }
+    for name in SENSITIVE_EXACT {
+        if let Some(tail) = rest.strip_prefix(name)
+            && !tail
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_sensitive_read_path(arg: &str) -> bool {
+    if arg == "/run/swarm" || arg.starts_with("/run/swarm/") {
+        return true;
+    }
+    if let Some(rest) = arg.strip_prefix("/proc/") {
+        return rest.ends_with("/environ") || rest.contains("/environ/");
+    }
+    false
+}
+
+fn check_soft_deny_segment(seg: &[String]) -> Option<String> {
+    let prog = seg.first()?;
+    let base = trusted_prog_basename(prog).unwrap_or(prog.as_str());
+    let args = &seg[1..];
+
+    if matches!(
+        base,
+        "rm" | "rmdir"
+            | "mv"
+            | "cp"
+            | "ln"
+            | "mkdir"
+            | "touch"
+            | "truncate"
+            | "shred"
+            | "dd"
+            | "install"
+            | "chmod"
+            | "chown"
+            | "chgrp"
+            | "tee"
+            | "patch"
+            | "curl"
+            | "wget"
+            | "nc"
+            | "netcat"
+            | "ncat"
+            | "socat"
+            | "ssh"
+            | "scp"
+            | "sftp"
+            | "rsync"
+            | "sudo"
+            | "su"
+            | "doas"
+    ) {
+        return Some(format!(
+            "command '{base}' is not allowed in ReadOnly mode; use read-only inspection commands (e.g., ls, cat, head, tail, rg, grep, find, sed -n, git status/diff/log/show)"
+        ));
+    }
+
+    if matches!(base, "env" | "printenv" | "export" | "unset") {
+        return Some(format!(
+            "command '{base}' is blocked in ReadOnly mode; inspect repository files instead of environment variables"
+        ));
+    }
+
+    if base == "git"
+        && let Some(sub_idx) = git_subcommand_index(args)
+        && let Some(sub) = args.get(sub_idx).map(String::as_str)
+        && matches!(
+            sub,
+            "add"
+                | "commit"
+                | "push"
+                | "pull"
+                | "fetch"
+                | "clone"
+                | "checkout"
+                | "switch"
+                | "restore"
+                | "reset"
+                | "clean"
+                | "rebase"
+                | "merge"
+                | "cherry-pick"
+                | "revert"
+                | "apply"
+                | "am"
+                | "stash"
+                | "rm"
+                | "mv"
+                | "init"
+                | "config"
+                | "submodule"
+                | "worktree"
+        )
+    {
+        return Some(format!(
+            "git subcommand '{sub}' is not allowed in ReadOnly mode; use read-only git commands (status, log, diff, show, ls-files, grep, blame)"
+        ));
+    }
+
+    if base == "sed" && sed_has_in_place_flag(args) {
+        return Some(
+            "sed in-place editing (-i/--in-place) is not allowed in ReadOnly mode; use 'sed -n \"START,ENDp\" <file>' to read"
+                .into(),
+        );
+    }
+
+    if base == "find" && args.iter().any(|a| a == "-delete") {
+        return Some("find -delete is not allowed in ReadOnly mode".into());
+    }
+
+    let is_search_tool = matches!(base, "rg" | "grep" | "egrep" | "fgrep")
+        || (base == "git"
+            && git_subcommand_index(args)
+                .and_then(|i| args.get(i))
+                .is_some_and(|s| s == "grep"));
+    if !is_search_tool && args.iter().any(|a| is_sensitive_read_path(a)) {
+        return Some("access to /run/swarm or /proc/*/environ is blocked in ReadOnly mode".into());
+    }
+
+    None
+}
+
+fn is_fast_allow_segment(seg: &[String]) -> bool {
+    let Some(prog) = seg.first() else {
+        return false;
+    };
+    let Some(base) = trusted_prog_basename(prog) else {
+        return false;
+    };
+    let args = &seg[1..];
+
+    let is_search = matches!(base, "rg" | "grep" | "egrep" | "fgrep")
+        || (base == "git"
+            && git_subcommand_index(args)
+                .and_then(|i| args.get(i))
+                .is_some_and(|s| s == "grep"));
+    if !is_search && args.iter().any(|a| is_sensitive_read_path(a)) {
+        return false;
+    }
+
+    match base {
+        "ls" | "cat" | "head" | "tail" | "wc" | "stat" | "file" | "pwd" | "basename"
+        | "dirname" | "realpath" | "readlink" | "du" | "df" | "uname" | "whoami" | "id" | "nl"
+        | "tr" | "cut" | "diff" | "comm" | "tree" | "echo" | "printf" | "which" => true,
+        "rg" | "grep" | "egrep" | "fgrep" => is_safe_search_args(base, args),
+        "find" => is_safe_find_args(args),
+        "sed" => is_safe_sed_args(args),
+        "sort" => is_safe_sort_args(args),
+        "git" => is_safe_git_args(args),
+        _ => false,
+    }
+}
+
+fn is_safe_search_args(base: &str, args: &[String]) -> bool {
+    for arg in args {
+        if arg == "--" {
+            break;
+        }
+        if matches!(
+            arg.as_str(),
+            "--pre" | "--pre-glob" | "--hostname-bin" | "--file" | "-f" | "--search-zip"
+        ) || arg.starts_with("--pre=")
+            || arg.starts_with("--pre-glob=")
+            || arg.starts_with("--hostname-bin=")
+            || arg.starts_with("--file=")
+        {
+            return false;
+        }
+        if arg.starts_with('-') && !arg.starts_with("--") && arg.len() > 1 {
+            let flags = &arg[1..];
+            if flags.contains('f') || (base == "rg" && flags.contains('z')) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn is_safe_find_args(args: &[String]) -> bool {
+    !args.iter().any(|a| {
+        matches!(
+            a.as_str(),
+            "-exec"
+                | "-execdir"
+                | "-ok"
+                | "-okdir"
+                | "-delete"
+                | "-fls"
+                | "-fprint"
+                | "-fprint0"
+                | "-fprintf"
+                | "-files0-from"
+        )
+    })
+}
+
+fn sed_has_in_place_flag(args: &[String]) -> bool {
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--" {
+            break;
+        }
+        if arg == "-e" || arg == "-f" || arg == "--expression" || arg == "--file" {
+            i += 2;
+            continue;
+        }
+        if arg == "-i" || arg == "--in-place" || arg.starts_with("--in-place=") {
+            return true;
+        }
+        if arg.starts_with('-') && !arg.starts_with("--") && arg.len() > 1 {
+            for ch in arg[1..].chars() {
+                if ch == 'e' || ch == 'f' {
+                    break;
+                }
+                if ch == 'i' {
+                    return true;
+                }
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+fn is_safe_sed_args(args: &[String]) -> bool {
+    let mut saw_expr = false;
+    let mut saw_end_opts = false;
+    let mut i = 0;
+    let mut positional_count = 0usize;
+
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if !saw_end_opts && arg == "--" {
+            saw_end_opts = true;
+            i += 1;
+            continue;
+        }
+        if !saw_end_opts {
+            if arg == "-e" || arg == "--expression" {
+                let Some(script) = args.get(i + 1) else {
+                    return false;
+                };
+                if !is_safe_sed_print_script(script) {
+                    return false;
+                }
+                saw_expr = true;
+                i += 2;
+                continue;
+            }
+            if let Some(script) = arg.strip_prefix("--expression=") {
+                if !is_safe_sed_print_script(script) {
+                    return false;
+                }
+                saw_expr = true;
+                i += 1;
+                continue;
+            }
+            if matches!(
+                arg,
+                "-n" | "--quiet" | "--silent" | "-E" | "-r" | "--regexp-extended"
+            ) {
+                i += 1;
+                continue;
+            }
+            if arg.starts_with('-') && arg.len() > 1 {
+                return false;
+            }
+        }
+
+        if !saw_expr && positional_count == 0 {
+            if !is_safe_sed_print_script(arg) {
+                return false;
+            }
+            saw_expr = true;
+        }
+        positional_count += 1;
+        i += 1;
+    }
+    saw_expr
+}
+
+fn is_safe_sed_print_script(script: &str) -> bool {
+    let trimmed = script.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let mut has_cmd = false;
+    for ch in trimmed.chars() {
+        match ch {
+            '0'..='9' | ',' | '$' | ';' | ' ' | '\t' => {}
+            'p' | 'q' => has_cmd = true,
+            _ => return false,
+        }
+    }
+    has_cmd
+}
+
+fn is_safe_sort_args(args: &[String]) -> bool {
+    for arg in args {
+        if arg == "--" {
+            break;
+        }
+        if matches!(
+            arg.as_str(),
+            "-o" | "--output" | "--compress-program" | "-T" | "--temporary-directory"
+        ) || arg.starts_with("--output=")
+            || arg.starts_with("--compress-program=")
+            || arg.starts_with("--temporary-directory=")
+        {
+            return false;
+        }
+        if arg.starts_with('-') && !arg.starts_with("--") && arg.len() > 1 {
+            let flags = &arg[1..];
+            if flags.contains('o') || flags.contains('T') {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn git_subcommand_index(args: &[String]) -> Option<usize> {
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        match arg {
+            "-C" => i += 2,
+            "--no-pager" | "--literal-pathspecs" | "--no-optional-locks" => i += 1,
+            a if a.starts_with('-') => return None,
+            _ => return Some(i),
+        }
+    }
+    None
+}
+
+fn is_safe_git_args(args: &[String]) -> bool {
+    let Some(sub_idx) = git_subcommand_index(args) else {
+        return false;
+    };
+    let sub = args[sub_idx].as_str();
+    let sub_args = &args[sub_idx + 1..];
+
+    if sub == "branch" {
+        return sub_args.iter().all(|a| {
+            matches!(
+                a.as_str(),
+                "-a" | "--all"
+                    | "-r"
+                    | "--remotes"
+                    | "-v"
+                    | "-vv"
+                    | "--verbose"
+                    | "--list"
+                    | "--show-current"
+                    | "--no-color"
+                    | "--color"
+                    | "--no-pager"
+            )
+        });
+    }
+    if sub == "tag" {
+        return sub_args
+            .iter()
+            .all(|a| matches!(a.as_str(), "-l" | "--list" | "--no-color" | "--color"));
+    }
+
+    let allowed_sub = matches!(
+        sub,
+        "status"
+            | "log"
+            | "diff"
+            | "show"
+            | "ls-files"
+            | "grep"
+            | "blame"
+            | "rev-parse"
+            | "describe"
+            | "shortlog"
+            | "cat-file"
+            | "ls-tree"
+    );
+    if !allowed_sub {
+        return false;
+    }
+
+    for arg in sub_args {
+        if arg == "--" {
+            break;
+        }
+        if matches!(
+            arg.as_str(),
+            "--ext-diff"
+                | "--textconv"
+                | "--output"
+                | "-O"
+                | "--open-files-in-pager"
+                | "--exec"
+        ) || arg.starts_with("--output=")
+            || arg.starts_with("--open-files-in-pager=")
+            || arg.starts_with("--exec=")
+            || (arg.starts_with("-O") && !arg.starts_with("--"))
+        {
+            return false;
+        }
+    }
+    true
 }
 
 async fn recv_kill(kill_rx: &mut Option<oneshot::Receiver<String>>) -> Option<String> {
@@ -557,23 +1426,72 @@ mod tests {
         }
     }
 
+    fn sample_shell_call(raw_input: Value) -> NormalizedToolCall {
+        let classification = classify_tool_name("Bash", &raw_input);
+        NormalizedToolCall {
+            call_id: None,
+            raw_tool_name: "Bash".to_string(),
+            classification,
+            summary: "Bash".to_string(),
+            raw_input,
+        }
+    }
+
     #[tokio::test]
     async fn read_only_guard_supports_codex_shell_while_blocking_mutating_and_unknown_tools() {
-        let strict = read_only_guard_hook(false, false);
+        let strict = read_only_guard_hook(false, false, ShellFilterAmbiguousPolicy::AuditOrAllow);
         assert!(matches!(
             strict(sample_call("Bash")).await,
             ToolHookAction::Abort { .. }
         ));
 
-        let codex_guard = read_only_guard_hook(false, true);
+        let codex_guard =
+            read_only_guard_hook(false, true, ShellFilterAmbiguousPolicy::AuditOrAllow);
         assert!(matches!(
             codex_guard(sample_call("Read")).await,
             ToolHookAction::Continue
         ));
-        assert!(matches!(
-            codex_guard(sample_call("Bash")).await,
-            ToolHookAction::Continue
-        ));
+
+        // Tier 1: Fast-allow safe single read-only commands
+        for allowed in [
+            serde_json::json!({ "command": "ls -la" }),
+            serde_json::json!({ "command": ["bash", "-lc", "rg \"foo|bar\" src/"] }),
+            serde_json::json!({ "command": "sed -n '1,120p' src/main.rs" }),
+            serde_json::json!({ "command": "find . -maxdepth 2 -name '*.rs'" }),
+            serde_json::json!({ "command": "git -C /tmp/repo status" }),
+            serde_json::json!({ "command": "git branch --show-current" }),
+            serde_json::json!({ "command": "rg SWARM_AUDIT_TOKEN src/" }),
+        ] {
+            assert!(
+                matches!(codex_guard(sample_shell_call(allowed.clone())).await, ToolHookAction::Continue),
+                "expected Tier 1 fast-allow for {allowed}"
+            );
+        }
+
+        // Tier 2: Non-fatal soft-deny for obvious writes, network, env dumps, and sensitive paths
+        for soft_denied in [
+            serde_json::json!({ "command": "rm -rf build" }),
+            serde_json::json!({ "command": "ls -la && rm README.md" }),
+            serde_json::json!({ "command": "echo hi > notes.txt" }),
+            serde_json::json!({ "command": "echo hi | tee /tmp/out" }),
+            serde_json::json!({ "command": "env" }),
+            serde_json::json!({ "command": "echo \"$SWARM_OPENAI_API_KEY\"" }),
+            serde_json::json!({ "command": "cat /proc/self/environ" }),
+            serde_json::json!({ "command": "cat /run/swarm/mcp.json" }),
+            serde_json::json!({ "command": "sed -i 's/a/b/' src/main.rs" }),
+            serde_json::json!({ "command": "find . -name '*.tmp' -delete" }),
+            serde_json::json!({ "command": "git -C /tmp/repo commit -m test" }),
+        ] {
+            assert!(
+                matches!(
+                    codex_guard(sample_shell_call(soft_denied.clone())).await,
+                    ToolHookAction::DenyTool { .. }
+                ),
+                "expected Tier 2 DenyTool for {soft_denied}"
+            );
+        }
+
+        // Mutating, network, subagent, and unknown non-shell tools still abort fail-closed.
         for blocked in [
             "Write",
             "Edit",
@@ -591,7 +1509,8 @@ mod tests {
             );
         }
 
-        // With an inner auditor hook, ShellExec must delegate to inner rather than bypassing it.
+        // Tier 3 (AuditOrAllow + inner auditor): pipes & complex commands delegate to inner;
+        // Tier 1 fast-allows without calling inner; Tier 2 soft-denies without calling inner.
         let calls = Arc::new(AtomicUsize::new(0));
         let calls_ref = calls.clone();
         let inner: ToolAuditHook = Arc::new(move |_| {
@@ -605,12 +1524,48 @@ mod tests {
                 }
             })
         });
-        let wrapped = wrap_with_read_only_guard(false, true, Some(inner));
+        let wrapped = wrap_with_read_only_guard(
+            false,
+            true,
+            ShellFilterAmbiguousPolicy::AuditOrAllow,
+            Some(inner),
+        );
         assert!(matches!(
-            wrapped(sample_call("Bash")).await,
-            ToolHookAction::Abort { reason, .. } if reason == "denied by inner auditor"
+            wrapped(sample_shell_call(serde_json::json!({ "command": "ls -la" }))).await,
+            ToolHookAction::Continue
         ));
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(matches!(
+            wrapped(sample_shell_call(serde_json::json!({ "command": "rm foo" }))).await,
+            ToolHookAction::DenyTool { .. }
+        ));
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        for ambiguous in [
+            serde_json::json!({ "command": "rg foo src/ | head -n 40" }),
+            serde_json::json!({ "command": "ls foo 2>/dev/null" }),
+            serde_json::json!({ "command": "python3 -c 'print(1)'" }),
+            serde_json::json!({ "command": "rg --pre=/tmp/x foo ." }),
+        ] {
+            assert!(
+                matches!(
+                    wrapped(sample_shell_call(ambiguous.clone())).await,
+                    ToolHookAction::Abort { reason, .. } if reason == "denied by inner auditor"
+                ),
+                "expected Tier 3 delegation to inner auditor for {ambiguous}"
+            );
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 4);
+
+        // Tier 3 (SoftDeny policy): rejects ambiguous commands non-fatally.
+        let strict_amb =
+            read_only_guard_hook(false, true, ShellFilterAmbiguousPolicy::SoftDeny);
+        assert!(matches!(
+            strict_amb(sample_shell_call(
+                serde_json::json!({ "command": "rg foo src/ | head -n 40" })
+            ))
+            .await,
+            ToolHookAction::DenyTool { .. }
+        ));
     }
 
     #[tokio::test]

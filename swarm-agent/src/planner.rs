@@ -9,7 +9,7 @@ use swarm_core::protocol::{PlannerOutput, ProblemId, TokenUsage};
 
 use crate::client::ControlPlaneClient;
 use crate::errors::AgentError;
-use crate::exec::{ExecOutcome, SandboxRunParams, read_only_guard_hook, run_sandboxed_harness};
+use crate::exec::{ExecOutcome, SandboxRunParams, read_only_guard_hook, run_sandboxed_harness, ShellFilterAmbiguousPolicy};
 use crate::prompts::{
     parse_planner_output, planner_output_schema, planner_system_prompt, planner_turn_prompt,
 };
@@ -74,8 +74,13 @@ pub async fn run_planner_turn(
     let turn_prompt = planner_turn_prompt(&view, &claimed, resuming_session);
     let schema = planner_output_schema();
     let run_id = format!("plan-{}-t{turn}-{}", problem_id.0, Uuid::now_v7());
-    let tool_audit_hook = (cfg.harness().kind == HarnessKind::Codex)
-        .then(|| read_only_guard_hook(!cfg.sandbox().mcp_servers.is_empty(), true));
+    let tool_audit_hook = (cfg.harness().kind == HarnessKind::Codex).then(|| {
+        read_only_guard_hook(
+            !cfg.sandbox().mcp_servers.is_empty(),
+            true,
+            ShellFilterAmbiguousPolicy::AuditOrAllow,
+        )
+    });
 
     let exec_result = run_sandboxed_harness(
         SandboxRunParams {

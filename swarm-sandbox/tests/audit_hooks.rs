@@ -207,3 +207,55 @@ async fn hooks_fail_closed_on_malformed_json() {
         }
     }
 }
+
+#[tokio::test]
+async fn hooks_soft_deny_omits_continue_false_for_claude_and_codex() {
+    let (base, ca, token, _b, _h) = spawn_hook_proxy(AuditHookDecision::DenyTool {
+        reason: "use read-only inspection commands".into(),
+    })
+    .await;
+    let client = proxy_client(&ca, &token);
+
+    for path in ["/hook/claude", "/hook/codex"] {
+        let res: Value = client
+            .post(format!("{base}{path}"))
+            .json(&json!({ "tool_name": "Bash", "tool_input": { "command": "rm foo" } }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            res["hookSpecificOutput"]["permissionDecision"],
+            json!("deny")
+        );
+        assert!(
+            res["hookSpecificOutput"]["permissionDecisionReason"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("read-only inspection commands")
+        );
+        assert!(
+            res.get("continue").is_none(),
+            "{path} soft-deny should omit 'continue': {res}"
+        );
+    }
+
+    let pi_res: Value = client
+        .post(format!("{base}/hook/pi"))
+        .json(&json!({ "toolName": "bash", "input": { "command": "rm foo" } }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(pi_res["allow"], json!(false));
+    assert!(
+        pi_res["reason"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("read-only inspection commands")
+    );
+}

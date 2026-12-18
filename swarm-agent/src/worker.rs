@@ -18,7 +18,7 @@ use crate::auditor::{AuditorClientCache, RuntimeAuditParams, audit_runtime_tool_
 use crate::client::ControlPlaneClient;
 use crate::errors::AgentError;
 use crate::exec::{
-    ExecOutcome, SandboxRunParams, ToolAuditHook, ToolHookAction, run_sandboxed_harness, wrap_with_read_only_guard,
+    ExecOutcome, SandboxRunParams, ShellFilterAmbiguousPolicy, ToolAuditHook, ToolHookAction, run_sandboxed_harness, wrap_with_read_only_guard,
 };
 use crate::prompts::{worker_system_prompt, worker_task_prompt};
 
@@ -211,6 +211,7 @@ pub async fn run_worker_task(
         Some(wrap_with_read_only_guard(
             !cfg.sandbox().mcp_servers.is_empty(),
             true,
+            ShellFilterAmbiguousPolicy::AuditOrAllow,
             tool_audit_hook,
         ))
     } else {

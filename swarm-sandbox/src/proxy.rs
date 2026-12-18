@@ -57,6 +57,10 @@ pub struct AuditHookRequest {
 #[derive(Debug, Clone)]
 pub enum AuditHookDecision {
     Allow,
+    /// Denies only this single tool call so the harness can self-correct
+    /// without aborting the turn (omits `"continue": false` for Claude/Codex).
+    DenyTool { reason: String },
+    /// Denies the tool call and halts the entire turn (`"continue": false`).
     Deny { reason: String },
 }
 
@@ -468,7 +472,9 @@ fn format_audit_hook_response(path: &str, decision: AuditHookDecision) -> Respon
     let payload = if path.ends_with("/pi") {
         match decision {
             AuditHookDecision::Allow => json!({ "allow": true }),
-            AuditHookDecision::Deny { reason } => json!({ "allow": false, "reason": reason }),
+            AuditHookDecision::DenyTool { reason } | AuditHookDecision::Deny { reason } => {
+                json!({ "allow": false, "reason": reason })
+            }
         }
     } else {
         // Claude Code & Codex PreToolUse wire format
@@ -477,6 +483,13 @@ fn format_audit_hook_response(path: &str, decision: AuditHookDecision) -> Respon
                 "hookSpecificOutput": {
                     "hookEventName": "PreToolUse",
                     "permissionDecision": "allow"
+                }
+            }),
+            AuditHookDecision::DenyTool { reason } => json!({
+                "hookSpecificOutput": {
+                    "hookEventName": "PreToolUse",
+                    "permissionDecision": "deny",
+                    "permissionDecisionReason": reason
                 }
             }),
             AuditHookDecision::Deny { reason } => json!({

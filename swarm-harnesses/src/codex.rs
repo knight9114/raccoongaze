@@ -73,10 +73,16 @@ impl HarnessAdapter for CodexAdapter {
             toml::Value::String("never".into()),
         );
 
-        let sandbox_mode = match req.fs_access {
-            swarm_core::config::primitives::FsAccessMode::ReadOnly => "read-only",
-            swarm_core::config::primitives::FsAccessMode::ReadWrite => "danger-full-access",
-        };
+        // Always use `danger-full-access` inside `swarm-sandbox`: newer Codex CLI
+        // uses nested `bwrap` for `-s read-only`, which fails inside our outer
+        // `bwrap` on restricted work kernels. Kernel-level ReadOnly/offline
+        // isolation is enforced by `bwrap --ro-bind` + `pasta -4`, with the
+        // 3-tier PreToolUse hook providing fast read-only shell hygiene.
+        let sandbox_mode = "danger-full-access";
+        root.insert(
+            "sandbox_mode".into(),
+            toml::Value::String(sandbox_mode.into()),
+        );
         root.insert(
             "sandbox_mode".into(),
             toml::Value::String(sandbox_mode.into()),
