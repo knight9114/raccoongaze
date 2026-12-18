@@ -177,6 +177,14 @@ pub fn build_sandbox_command(spec: &SandboxLaunchSpec<'_>) -> BuiltSandboxComman
     args.extend([OsString::from("--remount-ro"), OsString::from("/")]);
     args.push(OsString::from("--chdir"));
     args.push(spec.project_dir.as_os_str().to_os_string());
+    // Apply LD_LIBRARY_PATH strictly inside the sandbox so custom libs cannot break pasta/bwrap.
+    if let Some(ld_lib_path) = spec.harness_env.get("LD_LIBRARY_PATH")
+        && !ld_lib_path.is_empty()
+    {
+        args.push(OsString::from("--setenv"));
+        args.push(OsString::from("LD_LIBRARY_PATH"));
+        args.push(OsString::from(ld_lib_path));
+    }
     args.push(OsString::from("--"));
 
     // 3. Harness binary + synthesized arguments
@@ -203,6 +211,9 @@ pub fn build_sandbox_command(spec: &SandboxLaunchSpec<'_>) -> BuiltSandboxComman
 
     // Harness-specific vars (base URL -> proxy.base_url(), ephemeral bearer token, PATH) win last
     for (k, v) in spec.harness_env {
+        if k == "LD_LIBRARY_PATH" {
+            continue;
+        }
         env.insert(k.clone(), v.clone());
     }
 

@@ -10,8 +10,7 @@ use crate::errors::HarnessError;
 use crate::mcp::render_mcp_servers_json;
 use crate::normalize::{classify_tool_name, summarize_tool_input};
 use crate::types::{
-    HarnessAdapter, HarnessEvent, HarnessRunRequest, NormalizedToolCall, PreparedHarnessRun,
-    extend_path_env,
+    HarnessAdapter, HarnessEvent, HarnessRunRequest, NormalizedToolCall, PreparedHarnessRun, extend_ld_library_path_env, extend_path_env,
 };
 
 const CLAUDE_AUDIT_TOKEN_ENV: &str = "SWARM_AUDIT_TOKEN";
@@ -158,6 +157,7 @@ impl HarnessAdapter for ClaudeAdapter {
             env.insert(CLAUDE_AUDIT_TOKEN_ENV.into(), tok.expose().to_string());
         }
         extend_path_env(&mut env, req.extra_path_dirs);
+        extend_ld_library_path_env(&mut env, req.extra_lib_dirs);
 
         Ok(PreparedHarnessRun {
             args,

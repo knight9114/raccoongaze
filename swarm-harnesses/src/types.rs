@@ -28,6 +28,7 @@ pub struct HarnessRunRequest<'a> {
     pub prompt: &'a str,
     /// Optional extra PATH directories (e.g., harness `runtime_ro_dirs` containing `node`).
     pub extra_path_dirs: &'a [PathBuf],
+    pub extra_lib_dirs: &'a [PathBuf],
     pub sandbox_home: &'a Path,
     pub session_id: Option<&'a str>,
     pub resume_session: bool,
@@ -202,6 +203,23 @@ pub(crate) fn extend_path_env(env: &mut BTreeMap<String, String>, extra_dirs: &[
         .collect();
     parts.push("/usr/local/bin:/usr/bin:/bin".into());
     env.insert("PATH".into(), parts.join(":"));
+}
+
+pub(crate) fn extend_ld_library_path_env(
+    env: &mut BTreeMap<String, String>,
+    extra_dirs: &[PathBuf],
+) {
+    if extra_dirs.is_empty() {
+        return;
+    }
+    let parts: Vec<String> = extra_dirs
+        .iter()
+        .map(|p| p.to_string_lossy().into_owned())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if !parts.is_empty() {
+        env.insert("LD_LIBRARY_PATH".into(), parts.join(":"));
+    }
 }
 
 /// Renders a flat JSON Schema as a concrete JSON example plus plain field notes

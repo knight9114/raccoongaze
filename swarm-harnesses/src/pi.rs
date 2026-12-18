@@ -10,8 +10,7 @@ use crate::errors::HarnessError;
 use crate::mcp::render_mcp_servers_json;
 use crate::normalize::{classify_tool_name, summarize_tool_input};
 use crate::types::{
-    HarnessAdapter, HarnessEvent, HarnessRunRequest, NormalizedToolCall, PreparedHarnessRun,
-    extend_path_env, render_prompt_schema_instructions,
+    HarnessAdapter, HarnessEvent, HarnessRunRequest, NormalizedToolCall, PreparedHarnessRun, extend_ld_library_path_env, extend_path_env, render_prompt_schema_instructions,
 };
 
 pub struct PiAdapter;
@@ -181,6 +180,7 @@ impl HarnessAdapter for PiAdapter {
             env.insert(PI_AUDIT_TOKEN_ENV.into(), audit_tok.expose().to_string());
         }
         extend_path_env(&mut env, req.extra_path_dirs);
+        extend_ld_library_path_env(&mut env, req.extra_lib_dirs);
 
         Ok(PreparedHarnessRun {
             args,

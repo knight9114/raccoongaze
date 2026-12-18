@@ -1,7 +1,7 @@
 use std::collections::VecDeque;
 use std::ffi::OsStr;
 use std::future::Future;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
@@ -286,6 +286,7 @@ pub async fn run_sandboxed_harness(
                     }
                 })
                 .collect();
+            let extra_lib_dirs = collect_runtime_lib_dirs(&canon_sandbox.runtime_ro_dirs);
 
             let prepared = adapter
                 .prepare(&HarnessRunRequest {
@@ -300,6 +301,7 @@ pub async fn run_sandboxed_harness(
                     system_prompt: params.system_prompt,
                     prompt: params.prompt,
                     extra_path_dirs: &extra_path_dirs,
+                    extra_lib_dirs: &extra_lib_dirs,
                     sandbox_home: Path::new(SANDBOX_HOME_PATH),
                     session_id: params.session_id,
                     resume_session: params.resume_session,
@@ -1409,6 +1411,38 @@ async fn next_lossy_line<R: tokio::io::AsyncBufRead + Unpin>(
     Ok(Some(String::from_utf8_lossy(buf).into_owned()))
 }
 
+fn collect_runtime_lib_dirs(runtime_ro_dirs: &[PathBuf]) -> Vec<PathBuf> {
+    collect_runtime_lib_dirs_with(runtime_ro_dirs, |p| p.is_dir())
+}
+
+fn collect_runtime_lib_dirs_with<F>(runtime_ro_dirs: &[PathBuf], is_dir: F) -> Vec<PathBuf>
+where
+    F: Fn(&Path) -> bool,
+{
+    let mut out: Vec<PathBuf> = Vec::new();
+    let mut push_unique = |p: PathBuf| {
+        if !out.contains(&p) {
+            out.push(p);
+        }
+    };
+
+    for d in runtime_ro_dirs {
+        let name = d.file_name();
+        if name == Some(OsStr::new("lib")) || name == Some(OsStr::new("lib64")) {
+            push_unique(d.clone());
+        } else if name != Some(OsStr::new("bin")) {
+            // Prefer lib64 over lib on 64-bit Linux when both exist.
+            for child in ["lib64", "lib"] {
+                let candidate = d.join(child);
+                if is_dir(&candidate) {
+                    push_unique(candidate);
+                }
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1593,5 +1627,35 @@ mod tests {
         // After the remaining budget elapses with no hook active, it expires.
         tokio::time::sleep(Duration::from_millis(220)).await;
         assert!(tracker.next_deadline_wait().is_none());
+    }
+
+    #[test]
+    fn collect_runtime_lib_dirs_mirrors_lib_and_lib64_and_deduplicates() {
+        let dirs = vec![
+            PathBuf::from("/opt/tool-both"),
+            PathBuf::from("/opt/tool-lib-only"),
+            PathBuf::from("/opt/direct/lib"),
+            PathBuf::from("/opt/direct64/lib64"),
+            PathBuf::from("/opt/only-bin/bin"),
+            PathBuf::from("/opt/tool-both/lib"), // duplicate of child from /opt/tool-both
+        ];
+
+        let existing = [
+            Path::new("/opt/tool-both/lib64"),
+            Path::new("/opt/tool-both/lib"),
+            Path::new("/opt/tool-lib-only/lib"),
+        ];
+
+        let resolved = collect_runtime_lib_dirs_with(&dirs, |p| existing.contains(&p));
+        assert_eq!(
+            resolved,
+            vec![
+                PathBuf::from("/opt/tool-both/lib64"),
+                PathBuf::from("/opt/tool-both/lib"),
+                PathBuf::from("/opt/tool-lib-only/lib"),
+                PathBuf::from("/opt/direct/lib"),
+                PathBuf::from("/opt/direct64/lib64"),
+            ]
+        );
     }
 }
