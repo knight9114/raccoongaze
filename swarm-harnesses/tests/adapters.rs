@@ -1041,3 +1041,122 @@ fn codex_read_only_uses_danger_full_access_inside_bwrap() {
     let cfg: toml::Value = toml::from_str(raw_toml).unwrap();
     assert_eq!(cfg["sandbox_mode"].as_str(), Some("danger-full-access"));
 }
+
+#[test]
+fn harness_error_filters_ignore_benign_recover_transient_and_preserve_fatal() {
+    use swarm_harnesses::{ErrorSeverity, classify_harness_error, filter_harness_stderr};
+
+    // Claude: benign unrecognized_model & optional probes
+    for benign in [
+        "[unrecognized_model:corp-qwen]",
+        r#"[claude-code:unrecognized_model] {"model":"my-proxy-model","query_source":"sdk"}"#,
+        "HEAD /api/hello HTTP/1.1 404 Not Found",
+        "404 Not Found: POST /v1/messages/count_tokens",
+    ] {
+        assert_eq!(
+            classify_harness_error(HarnessKind::Claude, benign),
+            ErrorSeverity::Benign,
+            "expected Benign for: {benign}"
+        );
+    }
+
+    // Claude: fatal errors stay fatal, even when mixed with benign tags/paths
+    for fatal in [
+        r#"[claude-code:unrecognized_model] {"model":"claude-opus-5-5"} API Error: 400 Claude Code 2.1.267 does not support this model"#,
+        "[unrecognized_model:corp-qwen] 429 Too Many Requests",
+        "429 Too Many Requests: POST /v1/messages/count_tokens",
+        "404 Not Found: POST /v1/messages",
+        "401 Unauthorized",
+        "503 Service Unavailable",
+        "[unrecognized_model:corp-qwen]\n429 Too Many Requests",
+    ] {
+        assert_eq!(
+            classify_harness_error(HarnessKind::Claude, fatal),
+            ErrorSeverity::Fatal,
+            "expected Fatal for: {fatal}"
+        );
+    }
+
+    // Claude stderr filter strips only benign lines
+    let filtered = filter_harness_stderr(
+        HarnessKind::Claude,
+        "[unrecognized_model:corp-qwen]\nHEAD /api/hello 404 Not Found\nError: 429 Too Many Requests\n",
+    );
+    assert_eq!(filtered, "Error: 429 Too Many Requests");
+
+    // Claude result event with benign is_error does not clobber earlier assistant output
+    let claude = adapter_for(HarnessKind::Claude);
+    let mut c_acc = OutputAccumulator::default();
+    let ok_msg = json!({
+        "type": "assistant",
+        "message": { "content": [{ "type": "text", "text": "completed cleanly" }] }
+    })
+    .to_string();
+    let benign_res = json!({
+        "type": "result",
+        "result": "[unrecognized_model:corp-qwen]",
+        "is_error": true
+    })
+    .to_string();
+    for line in [&ok_msg, &benign_res] {
+        for ev in claude.parse_stdout_line(line) {
+            c_acc.push(&ev);
+        }
+    }
+    let c_out = c_acc.finish().unwrap();
+    assert!(!c_out.is_error);
+    assert_eq!(c_out.text, "completed cleanly");
+
+    // Codex: transient Reconnecting... recovers when followed by valid output,
+    // and still fails when the run ends with no output.
+    let codex = adapter_for(HarnessKind::Codex);
+    let mut x_recovered = OutputAccumulator::default();
+    let reconnect = json!({
+        "type": "error",
+        "message": "Reconnecting... 1/5 (Selected model is at capacity. Please try a different model.)"
+    })
+    .to_string();
+    let msg = json!({
+        "type": "item.completed",
+        "item": { "type": "agent_message", "text": "{\"verdict\":\"approved\"}" }
+    })
+    .to_string();
+    for line in [&reconnect, &msg] {
+        for ev in codex.parse_stdout_line(line) {
+            x_recovered.push(&ev);
+        }
+    }
+    let x_out = x_recovered.finish().unwrap();
+    assert!(!x_out.is_error);
+    assert_eq!(x_out.text, "{\"verdict\":\"approved\"}");
+
+    let mut x_dead = OutputAccumulator::default();
+    for ev in codex.parse_stdout_line(&reconnect) {
+        x_dead.push(&ev);
+    }
+    let x_fail = x_dead.finish().unwrap();
+    assert!(x_fail.is_error);
+    assert!(x_fail.text.contains("Reconnecting... 1/5"));
+
+    // Pi: summarization retry emits Transient diagnostic, 429 stays Fatal
+    let pi = adapter_for(HarnessKind::Pi);
+    let retry_line = json!({
+        "type": "summarization_retry_scheduled",
+        "attempt": 1,
+        "maxAttempts": 3,
+        "delayMs": 2000,
+        "errorMessage": "terminated"
+    })
+    .to_string();
+    assert!(matches!(
+        pi.parse_stdout_line(&retry_line).as_slice(),
+        [HarnessEvent::Diagnostic {
+            severity: ErrorSeverity::Transient,
+            ..
+        }]
+    ));
+    assert_eq!(
+        classify_harness_error(HarnessKind::Pi, "429 Too Many Requests"),
+        ErrorSeverity::Fatal
+    );
+}

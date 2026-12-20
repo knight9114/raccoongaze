@@ -6,6 +6,7 @@ use serde_json::{Value, json};
 use swarm_core::config::primitives::{AgentRole, FsAccessMode, HarnessKind};
 use swarm_core::protocol::TokenUsage;
 
+use crate::{ErrorSeverity, classify_harness_error};
 use crate::errors::HarnessError;
 use crate::mcp::render_mcp_servers_json;
 use crate::normalize::{classify_tool_name, summarize_tool_input};
@@ -240,11 +241,18 @@ impl HarnessAdapter for PiAdapter {
                             .unwrap_or_else(|| {
                                 format!("pi assistant stopped ({})", stop_reason.unwrap_or("error"))
                             });
-                        events.push(HarnessEvent::FinalOutput {
-                            text: err_text,
-                            structured: None,
-                            is_error: true,
-                        });
+                        let severity = classify_harness_error(HarnessKind::Pi, &err_text);
+                        match severity {
+                            ErrorSeverity::Fatal => events.push(HarnessEvent::FinalOutput {
+                                text: err_text,
+                                structured: None,
+                                is_error: true,
+                            }),
+                            _ => events.push(HarnessEvent::Diagnostic {
+                                severity,
+                                message: err_text,
+                            }),
+                        }
                         return events;
                     }
                     if let Some(text) = extract_pi_assistant_text(msg) {
@@ -265,6 +273,20 @@ impl HarnessAdapter for PiAdapter {
                     }
                 }
                 vec![HarnessEvent::Ignored]
+            }
+            Some("summarization_retry_scheduled") => {
+                let attempt = val.get("attempt").and_then(Value::as_u64).unwrap_or(0);
+                let max_attempts = val.get("maxAttempts").and_then(Value::as_u64).unwrap_or(0);
+                let err_msg = val
+                    .get("errorMessage")
+                    .and_then(Value::as_str)
+                    .unwrap_or("retrying summarization");
+                vec![HarnessEvent::Diagnostic {
+                    severity: ErrorSeverity::Transient,
+                    message: format!(
+                        "pi summarization retry {attempt}/{max_attempts}: {err_msg}"
+                    ),
+                }]
             }
             Some("agent_end") => vec![HarnessEvent::TurnComplete],
             _ => vec![HarnessEvent::Ignored],

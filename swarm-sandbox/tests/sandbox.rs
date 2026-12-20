@@ -211,6 +211,17 @@ async fn proxy_enforces_ephemeral_auth_swaps_llm_keys_and_streams_sse() {
         "Bearer real-corp-llm-secret"
     );
 
+    // 3b. Optional Claude Code connection-warming probe returns 204 locally without hitting upstream
+    let hits_before_probe = mock_llm.hits.load(Ordering::SeqCst);
+    let probe = client
+        .head(format!("{}/api/hello", binding.base_url()))
+        .header("x-api-key", binding.llm_token.expose())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(probe.status(), StatusCode::NO_CONTENT);
+    assert_eq!(mock_llm.hits.load(Ordering::SeqCst), hits_before_probe);
+
     // 4. Streaming SSE passes through intact
     let sse = client
         .post(format!("{}/messages", binding.base_url()))

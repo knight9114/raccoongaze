@@ -6,6 +6,7 @@ use serde_json::{Value, json};
 use swarm_core::config::primitives::{FsAccessMode, HarnessKind};
 use swarm_core::protocol::TokenUsage;
 
+use crate::{ErrorSeverity, classify_harness_error};
 use crate::errors::HarnessError;
 use crate::mcp::render_mcp_servers_json;
 use crate::normalize::{classify_tool_name, summarize_tool_input};
@@ -239,12 +240,47 @@ impl HarnessAdapter for ClaudeAdapter {
                     .get("is_error")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
+                if is_error {
+                    let severity = classify_harness_error(HarnessKind::Claude, &text);
+                    if severity != ErrorSeverity::Fatal {
+                        events.push(HarnessEvent::Diagnostic {
+                            severity,
+                            message: text,
+                        });
+                        return events;
+                    }
+                }
                 events.push(HarnessEvent::FinalOutput {
                     text,
                     structured,
                     is_error,
                 });
                 events
+            }
+            Some("error") => {
+                let msg = val
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .or_else(|| {
+                        val.get("error")
+                            .and_then(|e| e.get("message"))
+                            .and_then(Value::as_str)
+                    })
+                    .or_else(|| val.get("error").and_then(Value::as_str))
+                    .map(String::from)
+                    .unwrap_or_else(|| val.to_string());
+                let severity = classify_harness_error(HarnessKind::Claude, &msg);
+                match severity {
+                    ErrorSeverity::Fatal => vec![HarnessEvent::FinalOutput {
+                        text: msg,
+                        structured: None,
+                        is_error: true,
+                    }],
+                    _ => vec![HarnessEvent::Diagnostic {
+                        severity,
+                        message: msg,
+                    }],
+                }
             }
             _ => vec![HarnessEvent::Ignored],
         }

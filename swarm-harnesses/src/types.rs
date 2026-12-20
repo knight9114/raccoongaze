@@ -10,6 +10,7 @@ use swarm_core::config::primitives::{
 use swarm_core::protocol::TokenUsage;
 use swarm_sandbox::SandboxProxyBinding;
 
+use crate::ErrorSeverity;
 use crate::errors::HarnessError;
 
 /// Everything a `HarnessAdapter` needs to synthesize a sandboxed run.
@@ -60,8 +61,12 @@ pub enum HarnessEvent {
         step_id: Option<String>,
         usage: TokenUsage,
     },
-    /// Authoritative cumulative usage for the whole harness invocation (e.g. Claude `result`).
     TotalUsage(TokenUsage),
+    /// Benign warning or transient retry notice that must not fail a run on its own.
+    Diagnostic {
+        severity: ErrorSeverity,
+        message: String,
+    },
     /// Signals end-of-turn when a harness separates text chunks from completion (Codex / Pi).
     TurnComplete,
     Ignored,
@@ -80,6 +85,7 @@ pub struct FinalHarnessResult {
 pub struct OutputAccumulator {
     last_assistant_text: Option<String>,
     final_output: Option<FinalHarnessResult>,
+    last_transient_error: Option<String>,
     step_usages: BTreeMap<String, TokenUsage>,
     anon_step_seq: u64,
     total_usage: Option<TokenUsage>,
@@ -102,6 +108,13 @@ impl OutputAccumulator {
                     is_error: *is_error,
                 });
             }
+            HarnessEvent::Diagnostic {
+                severity: ErrorSeverity::Transient,
+                message,
+            } => {
+                self.last_transient_error = Some(message.clone());
+            }
+            HarnessEvent::Diagnostic { .. } => {}
             HarnessEvent::StepUsage { step_id, usage } => {
                 if usage.is_zero() {
                     return;
@@ -142,21 +155,27 @@ impl OutputAccumulator {
     }
 
     /// Call after stdout reaches EOF (or on `TurnComplete`).
-    /// Prefers an explicit `FinalOutput` (Claude `result`, Pi stop, Codex error);
-    /// otherwise promotes the final `AssistantText` (Codex `agent_message`).
+    /// Prefers an explicit `FinalOutput` (Claude `result`, Pi stop, Codex fatal error);
+    /// otherwise promotes the final `AssistantText` (Codex `agent_message`). Only surfaces
+    /// `last_transient_error` if the run ended with zero usable output.
     pub fn finish(self) -> Option<FinalHarnessResult> {
         if let Some(final_out) = self.final_output {
             return Some(final_out);
         }
-        self.last_assistant_text.map(|text| {
+        if let Some(text) = self.last_assistant_text {
             let structured = serde_json::from_str::<Value>(&text)
                 .ok()
                 .filter(Value::is_object);
-            FinalHarnessResult {
+            return Some(FinalHarnessResult {
                 text,
                 structured,
                 is_error: false,
-            }
+            });
+        }
+        self.last_transient_error.map(|text| FinalHarnessResult {
+            text,
+            structured: None,
+            is_error: true,
         })
     }
 }

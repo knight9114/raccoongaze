@@ -18,7 +18,7 @@ use swarm_core::config::host::HostSecrets;
 use swarm_core::config::primitives::ToolCategory;
 use swarm_core::config::primitives::{AgentRole, FsAccessMode, ModelId};
 use swarm_core::protocol::TokenUsage;
-use swarm_harnesses::ToolClassification;
+use swarm_harnesses::{ErrorSeverity, HarnessEvent, ToolClassification, filter_harness_stderr};
 use swarm_harnesses::{
     FinalHarnessResult, HarnessRunRequest, NormalizedToolCall, OutputAccumulator, adapter_for,
     classify_tool_name, summarize_tool_input,
@@ -326,6 +326,7 @@ pub async fn run_sandboxed_harness(
         .stderr()
         .ok_or_else(|| AgentError::InvalidHarnessOutput("sandbox stderr not piped".into()))?;
 
+    let harness_kind = params.harness.kind;
     // Drain stderr concurrently, keeping the last ~16 KiB so pipe buffers never deadlock.
     let stderr_task = AbortOnDrop::new(tokio::spawn(async move {
         use tokio::io::AsyncReadExt;
@@ -347,7 +348,8 @@ pub async fn run_sandboxed_harness(
             }
         }
         let bytes: Vec<u8> = ring.into_iter().collect();
-        String::from_utf8_lossy(&bytes).into_owned()
+        let raw = String::from_utf8_lossy(&bytes);
+        filter_harness_stderr(harness_kind, &raw)
     }));
 
     let mut stdout_reader = BufReader::new(stdout);
@@ -411,6 +413,27 @@ pub async fn run_sandboxed_harness(
                 };
 
                 for ev in adapter.parse_stdout_line(&line) {
+                    if let HarnessEvent::Diagnostic { severity, message } = &ev {
+                        match severity {
+                            ErrorSeverity::Benign => {
+                                tracing::debug!(
+                                    run_id = %params.run_id,
+                                    harness = ?harness_kind,
+                                    %message,
+                                    "ignoring benign harness diagnostic"
+                                );
+                            }
+                            ErrorSeverity::Transient => {
+                                tracing::warn!(
+                                    run_id = %params.run_id,
+                                    harness = ?harness_kind,
+                                    %message,
+                                    "transient harness retry notice"
+                                );
+                            }
+                            ErrorSeverity::Fatal => {}
+                        }
+                    }
                     acc.push(&ev);
                 }
             }

@@ -6,6 +6,7 @@ use serde_json::{Value, json};
 use swarm_core::config::primitives::HarnessKind;
 use swarm_core::protocol::TokenUsage;
 
+use crate::{ErrorSeverity, classify_harness_error};
 use crate::errors::HarnessError;
 use crate::mcp::render_codex_mcp_toml;
 use crate::normalize::{classify_tool_name, summarize_tool_input};
@@ -306,26 +307,24 @@ impl HarnessAdapter for CodexAdapter {
                 events.push(HarnessEvent::TurnComplete);
                 events
             }
-            Some("turn.failed") | Some("error") | Some("response.failed") => {
-                let msg = val
-                    .get("message")
-                    .and_then(Value::as_str)
-                    .or_else(|| val.get("error").and_then(Value::as_str))
-                    .or_else(|| {
-                        val.get("error")
-                            .and_then(|e| e.get("message"))
-                            .and_then(Value::as_str)
-                    })
-                    .or_else(|| {
-                        val.get("response")
-                            .and_then(|r| r.get("error"))
-                            .and_then(|e| e.get("message"))
-                            .and_then(Value::as_str)
-                    })
-                    .map(String::from)
-                    .unwrap_or_else(|| val.to_string());
+            Some("error") => {
+                let msg = extract_codex_error_message(&val);
+                let severity = classify_harness_error(HarnessKind::Codex, &msg);
+                match severity {
+                    ErrorSeverity::Fatal => vec![HarnessEvent::FinalOutput {
+                        text: msg,
+                        structured: None,
+                        is_error: true,
+                    }],
+                    _ => vec![HarnessEvent::Diagnostic {
+                        severity,
+                        message: msg,
+                    }],
+                }
+            }
+            Some("turn.failed") | Some("response.failed") => {
                 vec![HarnessEvent::FinalOutput {
-                    text: msg,
+                    text: extract_codex_error_message(&val),
                     structured: None,
                     is_error: true,
                 }]
@@ -333,4 +332,23 @@ impl HarnessAdapter for CodexAdapter {
             _ => vec![HarnessEvent::Ignored],
         }
     }
+}
+
+fn extract_codex_error_message(val: &Value) -> String {
+    val.get("message")
+        .and_then(Value::as_str)
+        .or_else(|| val.get("error").and_then(Value::as_str))
+        .or_else(|| {
+            val.get("error")
+                .and_then(|e| e.get("message"))
+                .and_then(Value::as_str)
+        })
+        .or_else(|| {
+            val.get("response")
+                .and_then(|r| r.get("error"))
+                .and_then(|e| e.get("message"))
+                .and_then(Value::as_str)
+        })
+        .map(String::from)
+        .unwrap_or_else(|| val.to_string())
 }

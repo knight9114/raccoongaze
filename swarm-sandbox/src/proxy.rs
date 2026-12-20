@@ -543,10 +543,13 @@ async fn handle_request(req: Request<Incoming>, state: Arc<ProxyState>) -> Respo
         None => return text_response(StatusCode::UNAUTHORIZED, "invalid sandbox token"),
     };
 
-    if matches!(state.target, ForwardTarget::Llm)
-        && !is_allowed_llm_request(req.method(), req.uri().path())
-    {
-        return text_response(StatusCode::FORBIDDEN, "disallowed LLM proxy endpoint");
+    if matches!(state.target, ForwardTarget::Llm) {
+        if is_optional_probe_request(req.method(), req.uri().path()) {
+            return empty_response(StatusCode::NO_CONTENT);
+        }
+        if !is_allowed_llm_request(req.method(), req.uri().path()) {
+            return text_response(StatusCode::FORBIDDEN, "disallowed LLM proxy endpoint");
+        }
     }
 
     let target_url = match join_upstream_url(&state.upstream_base, req.uri()) {
@@ -935,6 +938,16 @@ fn text_response(status: StatusCode, msg: &str) -> Response<BoxBody> {
         .expect("static error response")
 }
 
+fn empty_response(status: StatusCode) -> Response<BoxBody> {
+    let body = Full::new(Bytes::new())
+        .map_err(|never: Infallible| match never {})
+        .boxed();
+    Response::builder()
+        .status(status)
+        .body(body)
+        .expect("static empty response")
+}
+
 fn json_rpc_error_response(
     status: StatusCode,
     id: Value,
@@ -973,6 +986,11 @@ fn is_hop_by_hop_header(lower_name: &str) -> bool {
             | "transfer-encoding"
             | "upgrade"
     )
+}
+
+fn is_optional_probe_request(method: &Method, path: &str) -> bool {
+    matches!(*method, Method::HEAD | Method::GET)
+        && matches!(path.trim_end_matches('/'), "/api/hello" | "/v1/api/hello")
 }
 
 fn is_allowed_llm_request(method: &Method, path: &str) -> bool {

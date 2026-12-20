@@ -162,6 +162,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 HarnessEvent::Ignored => {}
                 HarnessEvent::TurnComplete => println!("[EVENT TurnComplete]"),
+                HarnessEvent::Diagnostic { severity, message } => {
+                    println!("[EVENT Diagnostic:{severity:?}] {message}");
+                },
             }
         }
     }
