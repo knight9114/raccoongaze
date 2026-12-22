@@ -36,6 +36,7 @@ pub struct ServerMtlsPaths {
 /// against `paths.client_ca_pem` and advertises HTTP/2 + HTTP/1.1 via ALPN.
 pub fn build_mtls_server_config(paths: &ServerMtlsPaths) -> io::Result<Arc<ServerConfig>> {
     ensure_rustls_provider();
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
 
     // 1. Load trusted client CA roots
     let mut ca_reader = BufReader::new(File::open(&paths.client_ca_pem)?);
@@ -59,14 +60,15 @@ pub fn build_mtls_server_config(paths: &ServerMtlsPaths) -> io::Result<Arc<Serve
         ));
     }
 
-    let client_verifier = WebPkiClientVerifier::builder(Arc::new(client_roots))
-        .build()
-        .map_err(|e| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("client verifier error: {e}"),
-            )
-        })?;
+    let client_verifier =
+        WebPkiClientVerifier::builder_with_provider(Arc::new(client_roots), provider.clone())
+            .build()
+            .map_err(|e| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("client verifier error: {e}"),
+                )
+            })?;
 
     // 2. Load server certificate chain + private key
     let mut cert_reader = BufReader::new(File::open(&paths.cert_pem)?);
@@ -91,7 +93,14 @@ pub fn build_mtls_server_config(paths: &ServerMtlsPaths) -> io::Result<Arc<Serve
             )
         })?;
 
-    let mut config = ServerConfig::builder()
+    let mut config = ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("TLS protocol version config error: {e}"),
+            )
+        })?
         .with_client_cert_verifier(client_verifier)
         .with_single_cert(certs, key)
         .map_err(|e| {

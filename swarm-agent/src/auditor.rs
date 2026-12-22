@@ -816,7 +816,7 @@ mod tests {
                 "username": "imdahls",
                 "hostname": "localhost"
             },
-            "project_dir": "/tmp/proj",
+            "problem_dir": "/tmp/proj",
             "model": "inkling-2-mini",
             "harness": {
                 "kind": "pi",
@@ -1142,12 +1142,15 @@ mod tests {
         let pfx_bytes = ks.writer("secret-pass").write().unwrap();
         std::fs::write(&pfx_path, pfx_bytes).unwrap();
 
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let mut roots = RootCertStore::empty();
         roots.add(ca_cert.der().clone()).unwrap();
-        let verifier = WebPkiClientVerifier::builder(Arc::new(roots))
+        let verifier = WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider.clone())
             .build()
             .unwrap();
-        let srv_cfg = rustls::ServerConfig::builder()
+        let srv_cfg = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .expect("failed `with_safe_default_protocol_versions`")
             .with_client_cert_verifier(verifier)
             .with_single_cert(
                 vec![srv_cert.der().clone(), ca_cert.der().clone()],
@@ -1255,12 +1258,15 @@ mod tests {
         );
         std::fs::write(&pfx_path, ks.writer("secret-pass").write().unwrap()).unwrap();
 
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let mut roots = RootCertStore::empty();
         roots.add(ca_cert.der().clone()).unwrap();
-        let verifier = WebPkiClientVerifier::builder(Arc::new(roots))
+        let verifier = WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider.clone())
             .build()
             .unwrap();
-        let srv_cfg = rustls::ServerConfig::builder()
+        let srv_cfg = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .expect("failed `with_safe_default_protocol_versions`")
             .with_client_cert_verifier(verifier)
             .with_single_cert(
                 vec![srv_cert.der().clone(), ca_cert.der().clone()],

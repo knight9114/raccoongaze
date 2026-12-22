@@ -19,17 +19,18 @@ use swarm_core::config::host::{
     HarnessHostConfig, HostProfile, IdentityProfile, MultiModelAgentConfig, SandboxCapabilities,
     SandboxProfile, SingleModelAgentConfig,
 };
-use swarm_core::config::turns::{ProblemSpec, TaskSpec};
 use swarm_core::config::policy::ModelSpec;
 use swarm_core::config::primitives::{
-    AgentRole, FsAccessMode, HarnessKind, ModelId, RLimitOverride, PolicyScalar, PolicySet,
+    AgentRole, FsAccessMode, HarnessKind, ModelId, PolicyScalar, PolicySet, RLimitOverride,
 };
+use swarm_core::config::turns::{ProblemSpec, TaskSpec};
 use swarm_core::protocol::{NodeId, PlannerDecision, PlannerOutput, SseEvent};
 use swarm_core::state::ProblemAggregate;
 use swarm_server::build_api_app;
 use swarm_server::state::AppState;
 use swarm_store::{
-    NodeSummary, ProblemDetailView, ProblemSummary, SqliteStore, SwarmStore, open_sqlite_in_memory_pool,
+    NodeSummary, ProblemDetailView, ProblemSummary, SqliteStore, SwarmStore,
+    open_sqlite_in_memory_pool,
 };
 
 struct TestServer {
@@ -51,6 +52,10 @@ async fn start_test_server(broadcast_capacity: usize) -> TestServer {
 
     // Seed an AdminPolicy that enables `claude-opus` on loopback so create_problem succeeds.
     let mut policy = bootstrap_admin_policy("http://127.0.0.1:8080");
+    policy.access.admin_users = PolicySet::SupersetOf {
+        default: BTreeSet::from(["admin@localhost".into()]),
+        required: BTreeSet::new(),
+    };
     policy.models.require_upstream_mtls = false;
     policy.models.models.insert(
         ModelId("claude-opus".into()),
@@ -71,7 +76,10 @@ async fn start_test_server(broadcast_capacity: usize) -> TestServer {
             api_key_ref: None,
         },
     );
-    store.publish_policy(policy, "test-admin", None).await.unwrap();
+    store
+        .publish_policy(policy, "test-admin", None)
+        .await
+        .unwrap();
 
     let (state, shutdown_tx) = AppState::new(store, broadcast_capacity);
     let mut shutdown_rx = state.shutdown.clone();
@@ -375,7 +383,10 @@ async fn rest_read_and_write_endpoints_round_trip() {
     assert_eq!(fetched_spec, task_spec);
 
     let usage_resp = client
-        .get(format!("{}/usage?problem_id={}", server.base_url, problem_id.0))
+        .get(format!(
+            "{}/usage?problem_id={}",
+            server.base_url, problem_id.0
+        ))
         .send()
         .await
         .unwrap();

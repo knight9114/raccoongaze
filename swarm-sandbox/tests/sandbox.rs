@@ -136,7 +136,11 @@ fn sandbox_tls_client(ca_cert_pem: &str) -> reqwest::Client {
     for cert in rustls_pemfile::certs(&mut reader) {
         roots.add(cert.unwrap()).unwrap();
     }
-    let tls_cfg = rustls::ClientConfig::builder()
+
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let tls_cfg = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .expect("failed `with_safe_default_protocol_versions`")
         .with_root_certificates(roots)
         .with_no_client_auth();
 

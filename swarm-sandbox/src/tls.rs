@@ -122,7 +122,10 @@ pub fn generate_ephemeral_loopback_tls() -> Result<EphemeralLoopbackTls, Sandbox
     let cert_chain = vec![leaf_cert.der().clone(), ca_cert.der().clone()];
     let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(leaf_key.serialize_der()));
 
-    let server_config = ServerConfig::builder()
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let server_config = ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| SandboxError::Tls(e.to_string()))?
         .with_no_client_auth()
         .with_single_cert(cert_chain, key_der)
         .map_err(|e| SandboxError::Tls(e.to_string()))?;
@@ -170,21 +173,26 @@ pub fn build_upstream_client_tls(
         )));
     }
 
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let base_builder = ClientConfig::builder_with_provider(Arc::clone(&provider))
+        .with_safe_default_protocol_versions()
+        .map_err(|e| SandboxError::Tls(e.to_string()))?;
+
     let client_builder = if let Some(override_name) = tls_server_name {
         let expected_name = ServerName::try_from(override_name.to_string()).map_err(|e| {
             SandboxError::Tls(format!("invalid tls_server_name '{override_name}': {e}"))
         })?;
-        let inner = WebPkiServerVerifier::builder(Arc::new(root_store))
+        let inner = WebPkiServerVerifier::builder_with_provider(Arc::new(root_store), provider)
             .build()
             .map_err(|e| SandboxError::Tls(format!("failed to build server verifier: {e}")))?;
-        ClientConfig::builder()
+        base_builder
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(OverrideNameServerVerifier {
                 inner,
                 expected_name,
             }))
     } else {
-        ClientConfig::builder().with_root_certificates(root_store)
+        base_builder.with_root_certificates(root_store)
     };
 
     if !require_mtls {

@@ -239,6 +239,10 @@ async fn mtls_enforces_user_allowlist_and_derives_created_by_from_cert_email() {
 
     let mut policy = bootstrap_admin_policy("http://127.0.0.1:8080/v1");
     policy.models.require_upstream_mtls = false;
+    policy.access.admin_users = PolicySet::SupersetOf {
+        default: std::collections::BTreeSet::from(["admin@localhost".into()]),
+        required: std::collections::BTreeSet::new(),
+    };
     policy.access.allowed_users = PolicySet::SupersetOf {
         default: std::collections::BTreeSet::from([admin_email.to_string()]),
         required: std::collections::BTreeSet::new(),
