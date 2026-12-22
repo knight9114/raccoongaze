@@ -55,6 +55,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         role: AgentRole::Worker,
         model: &model,
         fs_access: FsAccessMode::ReadOnly,
+        max_context_size: 128_000,
         output_schema: None,
         planner_capabilities: None,
         additional_mounts: &[],

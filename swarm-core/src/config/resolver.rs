@@ -8,20 +8,16 @@ use thiserror::Error;
 use url::{Host, Url};
 
 use crate::config::{
-    effective::{
+    defaults::DEFAULT_MAX_CONTEXT_SIZE, effective::{
         ApiKeySource, AvailableWorkerModel, ConfigProvenance, EffectiveAuditorConfig,
         EffectivePlannerConfig, EffectiveWorkerConfig, PlannerCapabilities, ResolvedHarness,
         ResolvedMcpServer, ResolvedMcpTransport, ResolvedRLimits, ResolvedSandbox,
         ResolvedUpstream, ResolvedWorkerAudit,
-    },
-    host::{HarnessHostConfig, HostMcpServerConfig, HostModelConfig, HostProfile},
-    policy::{AdminPolicy, ModelSpec, RLimitPolicy},
-    primitives::{
+    }, host::{HarnessHostConfig, HostMcpServerConfig, HostModelConfig, HostProfile}, policy::{AdminPolicy, ModelSpec, RLimitPolicy}, primitives::{
         AgentRole, AllowedScheme, AllowedUpstream, ExtraMount, FsAccessMode, HarnessKind,
         HostProfileHash, McpAccessMode, McpAuthScheme, McpServerId, ModelId, PolicyScalar,
         PolicySet, PolicyToggle, PolicyVersion, PortRule, RLimitOverride,
-    },
-    turns::{ProblemSpec, TaskSpec},
+    }, turns::{ProblemSpec, TaskSpec},
 };
 
 /// Environment variable names blocked from `ProblemSpec.env` so user jobs cannot
@@ -457,6 +453,11 @@ pub fn resolve_planner_config(
             role: AgentRole::Planner,
         })?;
 
+    let max_context_size = match policy.models.models.get(&model) {
+        Some(spec) => spec.max_context_size,
+        None => DEFAULT_MAX_CONTEXT_SIZE,
+    };
+
     let harness_kind = problem
         .planner
         .as_ref()
@@ -514,6 +515,7 @@ pub fn resolve_planner_config(
         provenance: provenance(policy, host, host_hash),
         problem_dir: problem.problem_dir.clone(),
         model,
+        max_context_size,
         harness,
         upstream: resolved_model.upstream,
         sandbox,
@@ -544,6 +546,11 @@ pub fn resolve_worker_config(
             model: task.model.clone(),
         });
     }
+
+    let max_context_size = match policy.models.models.get(&task.model) {
+        Some(spec) => spec.max_context_size,
+        None => DEFAULT_MAX_CONTEXT_SIZE,
+    };
 
     let harness_kind = problem
         .worker
@@ -608,6 +615,7 @@ pub fn resolve_worker_config(
         problem_dir: problem.problem_dir.clone(),
         fs_access_mode,
         model: task.model.clone(),
+        max_context_size,
         harness,
         upstream: resolved_model.upstream,
         sandbox,
@@ -635,6 +643,11 @@ pub fn resolve_auditor_config(
         .ok_or(ConfigError::MissingModelSelection {
             role: AgentRole::Auditor,
         })?;
+
+    let max_context_size = match policy.models.models.get(&model) {
+        Some(spec) => spec.max_context_size,
+        None => DEFAULT_MAX_CONTEXT_SIZE,
+    };
 
     let harness_kind = problem
         .auditor
@@ -672,6 +685,7 @@ pub fn resolve_auditor_config(
         provenance: provenance(policy, host, host_hash),
         problem_dir: problem.problem_dir.clone(),
         model,
+        max_context_size,
         harness,
         upstream: resolved_model.upstream,
         sandbox,

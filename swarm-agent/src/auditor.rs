@@ -818,6 +818,7 @@ mod tests {
             },
             "problem_dir": "/tmp/proj",
             "model": "inkling-2-mini",
+            "max_context_size": 128000,
             "harness": {
                 "kind": "pi",
                 "bin": "/usr/bin/true"

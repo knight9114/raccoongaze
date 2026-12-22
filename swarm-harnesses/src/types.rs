@@ -18,6 +18,7 @@ pub struct HarnessRunRequest<'a> {
     pub role: AgentRole,
     pub model: &'a ModelId,
     pub fs_access: FsAccessMode,
+    pub max_context_size: u64,
     /// Optional structured JSON Schema enforced on final output (PlannerOutput / AuditDecision).
     pub output_schema: Option<&'a Value>,
     /// Populated only for `AgentRole::Planner` (prompt/tool capability framing).

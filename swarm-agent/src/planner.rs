@@ -88,6 +88,7 @@ pub async fn run_planner_turn(
             username: &cfg.provenance().username,
             role: AgentRole::Planner,
             model: cfg.model(),
+            max_context_size: cfg.max_context_size(),
             upstream: cfg.upstream(),
             harness: cfg.harness(),
             sandbox: cfg.sandbox(),

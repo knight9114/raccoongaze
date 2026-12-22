@@ -52,6 +52,8 @@ pub const DEFAULT_PLANNER_TIMEOUT_SECS: u64 = 2 * HOUR;
 pub const MIN_PLANNER_TIMEOUT_SECS: u64 = 1 * MINUTE;
 pub const MAX_PLANNER_TIMEOUT_SECS: u64 = 12 * HOUR;
 
+pub const DEFAULT_MAX_CONTEXT_SIZE: u64 = 128_000;
+
 // ------------------------------------------------------------------------
 //  Bootstrap
 // ------------------------------------------------------------------------

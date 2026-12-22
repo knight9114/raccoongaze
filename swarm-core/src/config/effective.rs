@@ -150,6 +150,7 @@ pub struct EffectivePlannerConfig {
     pub(crate) provenance: ConfigProvenance,
     pub(crate) problem_dir: PathBuf,
     pub(crate) model: ModelId,
+    pub(crate) max_context_size: u64,
     pub(crate) harness: ResolvedHarness,
     pub(crate) upstream: ResolvedUpstream,
     pub(crate) sandbox: ResolvedSandbox,
@@ -170,6 +171,9 @@ impl EffectivePlannerConfig {
     }
     pub fn model(&self) -> &ModelId {
         &self.model
+    }
+    pub fn max_context_size(&self) -> u64 {
+        self.max_context_size
     }
     pub fn harness(&self) -> &ResolvedHarness {
         &self.harness
@@ -220,6 +224,7 @@ pub struct EffectiveWorkerConfig {
     /// Validated against `min(policy_max, host_max)` for `self.model`.
     pub(crate) fs_access_mode: FsAccessMode,
     pub(crate) model: ModelId,
+    pub(crate) max_context_size: u64,
     pub(crate) harness: ResolvedHarness,
     pub(crate) upstream: ResolvedUpstream,
     pub(crate) sandbox: ResolvedSandbox,
@@ -239,6 +244,9 @@ impl EffectiveWorkerConfig {
     }
     pub fn model(&self) -> &ModelId {
         &self.model
+    }
+    pub fn max_context_size(&self) -> u64 {
+        self.max_context_size
     }
     pub fn harness(&self) -> &ResolvedHarness {
         &self.harness
@@ -268,6 +276,7 @@ pub struct EffectiveAuditorConfig {
     pub(crate) provenance: ConfigProvenance,
     pub(crate) problem_dir: PathBuf,
     pub(crate) model: ModelId,
+    pub(crate) max_context_size: u64,
     pub(crate) harness: ResolvedHarness,
     pub(crate) upstream: ResolvedUpstream,
     pub(crate) sandbox: ResolvedSandbox,
@@ -285,6 +294,9 @@ impl EffectiveAuditorConfig {
     }
     pub fn model(&self) -> &ModelId {
         &self.model
+    }
+    pub fn max_context_size(&self) -> u64 {
+        self.max_context_size
     }
     pub fn harness(&self) -> &ResolvedHarness {
         &self.harness

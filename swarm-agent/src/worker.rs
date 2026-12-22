@@ -228,6 +228,7 @@ pub async fn run_worker_task(
             username: &cfg.provenance().username,
             role: AgentRole::Worker,
             model: cfg.model(),
+            max_context_size: cfg.max_context_size(),
             upstream: cfg.upstream(),
             harness: cfg.harness(),
             sandbox: cfg.sandbox(),
