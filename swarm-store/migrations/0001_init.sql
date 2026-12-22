@@ -18,6 +18,7 @@ CREATE TABLE nodes (
     node_id              TEXT PRIMARY KEY,
     username             TEXT NOT NULL,
     hostname             TEXT NOT NULL,
+    owner_email          TEXT NOT NULL DEFAULT '', 
     current_profile_hash TEXT NOT NULL REFERENCES host_profiles(profile_hash),
     last_seen_at         TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
 );
@@ -79,14 +80,15 @@ CREATE TABLE task_runs (
     finished_at           TEXT
 );
 
--- 7. Bidirectional User <-> Planner messages
+-- 7. Bidirectional User/Collaborator <-> Planner messages
 CREATE TABLE messages (
-    id          TEXT PRIMARY KEY,
-    problem_id  TEXT NOT NULL REFERENCES problems(id) ON DELETE CASCADE,
-    sender      TEXT NOT NULL CHECK (sender IN ('user', 'planner')),
-    blocking    INTEGER NOT NULL DEFAULT 0 CHECK (blocking IN (0, 1)),
-    body        TEXT NOT NULL,
-    created_at  TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+    id           TEXT PRIMARY KEY,
+    problem_id   TEXT NOT NULL REFERENCES problems(id) ON DELETE CASCADE,
+    sender       TEXT NOT NULL CHECK (sender IN ('user', 'planner')),
+    sender_email TEXT,
+    blocking     INTEGER NOT NULL DEFAULT 0 CHECK (blocking IN (0, 1)),
+    body         TEXT NOT NULL,
+    created_at   TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
 );
 
 CREATE INDEX idx_messages_problem_created ON messages(problem_id, created_at);
@@ -118,3 +120,35 @@ CREATE TABLE outbox_events (
 );
 
 CREATE INDEX idx_outbox_node_seq ON outbox_events(target_node_id, seq);
+
+-- 10. Token utilizations and bookkeeping
+CREATE TABLE token_usage_events (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    problem_id     TEXT NOT NULL REFERENCES problems(id) ON DELETE CASCADE,
+    task_id        TEXT REFERENCES tasks(id) ON DELETE CASCADE,
+    planner_turn   INTEGER,
+    audit_event_id INTEGER REFERENCES audit_events(id) ON DELETE CASCADE,
+    user_email     TEXT NOT NULL,
+    role           TEXT NOT NULL CHECK (role IN ('planner', 'worker', 'auditor')),
+    model          TEXT NOT NULL,
+    input_tokens   INTEGER NOT NULL CHECK (input_tokens >= 0),
+    output_tokens  INTEGER NOT NULL CHECK (output_tokens >= 0),
+    created_at     TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+);
+
+CREATE INDEX idx_token_usage_problem ON token_usage_events(problem_id, role);
+CREATE INDEX idx_token_usage_task ON token_usage_events(task_id);
+CREATE INDEX idx_token_usage_user ON token_usage_events(user_email, created_at);
+CREATE INDEX idx_token_usage_model ON token_usage_events(model, created_at);
+CREATE INDEX idx_token_usage_created ON token_usage_events(created_at);
+
+-- 11. Multi-user problem access
+CREATE TABLE problem_collaborators (
+    problem_id TEXT NOT NULL REFERENCES problems(id) ON DELETE CASCADE,
+    user_email TEXT NOT NULL,
+    added_by   TEXT NOT NULL,
+    added_at   TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    PRIMARY KEY (problem_id, user_email)
+);
+
+CREATE INDEX idx_problem_collaborators_user ON problem_collaborators(user_email, problem_id);
