@@ -142,7 +142,7 @@ impl HarnessAdapter for CodexAdapter {
         providers.insert("swarm".into(), toml::Value::Table(provider));
         root.insert("model_providers".into(), toml::Value::Table(providers));
 
-        let (mcp_table, mcp_env) = render_codex_mcp_toml(req.mcp_servers, req.proxy)?;
+        let (mcp_table, mcp_env) = render_codex_mcp_toml(req.mcps, req.proxy)?;
         if !mcp_table.is_empty() {
             root.insert("mcp_servers".into(), toml::Value::Table(mcp_table));
         }

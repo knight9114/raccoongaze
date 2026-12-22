@@ -70,7 +70,7 @@ impl HarnessAdapter for ClaudeAdapter {
         let mcp_abs = PathBuf::from("/run/swarm/mcp.json");
         staged_ro_files.insert(
             mcp_abs.clone(),
-            render_mcp_servers_json(req.mcp_servers, req.proxy)?,
+            render_mcp_servers_json(req.mcps, req.proxy)?,
         );
 
         let mut args = vec![

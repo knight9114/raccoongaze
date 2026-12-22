@@ -109,10 +109,10 @@ impl HarnessAdapter for PiAdapter {
         }
 
         // 2. $PI_CODING_AGENT_DIR/mcp.json for Pi's MCP extension
-        if !req.mcp_servers.is_empty() {
+        if !req.mcps.is_empty() {
             staged_ro_files.insert(
                 req.sandbox_home.join(".pi/agent/mcp.json"),
-                render_mcp_servers_json(req.mcp_servers, req.proxy)?,
+                render_mcp_servers_json(req.mcps, req.proxy)?,
             );
             args.push("-e".into());
             args.push("builtin:mcp".into());

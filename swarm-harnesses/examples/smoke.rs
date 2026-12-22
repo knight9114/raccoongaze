@@ -58,7 +58,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         output_schema: None,
         planner_capabilities: None,
         additional_mounts: &[],
-        mcp_servers: &[],
+        mcps: &[],
         proxy: &binding,
         system_prompt: None,
         prompt: "List the files in the current directory using a read-only tool, then reply in one sentence.",

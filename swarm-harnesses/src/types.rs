@@ -23,7 +23,7 @@ pub struct HarnessRunRequest<'a> {
     /// Populated only for `AgentRole::Planner` (prompt/tool capability framing).
     pub planner_capabilities: Option<&'a PlannerCapabilities>,
     pub additional_mounts: &'a [ExtraMount],
-    pub mcp_servers: &'a [ResolvedMcpServer],
+    pub mcps: &'a [ResolvedMcpServer],
     pub proxy: &'a SandboxProxyBinding,
     pub system_prompt: Option<&'a str>,
     pub prompt: &'a str,
@@ -83,9 +83,9 @@ pub struct FinalHarnessResult {
 /// across Claude, Codex, and Pi.
 #[derive(Debug, Default, Clone)]
 pub struct OutputAccumulator {
-    last_assistant_text: Option<String>,
+    latest_assistant_text: Option<String>,
     final_output: Option<FinalHarnessResult>,
-    last_transient_error: Option<String>,
+    latest_transient_error: Option<String>,
     step_usages: BTreeMap<String, TokenUsage>,
     anon_step_seq: u64,
     total_usage: Option<TokenUsage>,
@@ -95,7 +95,7 @@ impl OutputAccumulator {
     pub fn push(&mut self, event: &HarnessEvent) {
         match event {
             HarnessEvent::AssistantText(text) => {
-                self.last_assistant_text = Some(text.clone());
+                self.latest_assistant_text = Some(text.clone());
             }
             HarnessEvent::FinalOutput {
                 text,
@@ -112,7 +112,7 @@ impl OutputAccumulator {
                 severity: ErrorSeverity::Transient,
                 message,
             } => {
-                self.last_transient_error = Some(message.clone());
+                self.latest_transient_error = Some(message.clone());
             }
             HarnessEvent::Diagnostic { .. } => {}
             HarnessEvent::StepUsage { step_id, usage } => {
@@ -157,12 +157,12 @@ impl OutputAccumulator {
     /// Call after stdout reaches EOF (or on `TurnComplete`).
     /// Prefers an explicit `FinalOutput` (Claude `result`, Pi stop, Codex fatal error);
     /// otherwise promotes the final `AssistantText` (Codex `agent_message`). Only surfaces
-    /// `last_transient_error` if the run ended with zero usable output.
+    /// `latest_transient_error` if the run ended with zero usable output.
     pub fn finish(self) -> Option<FinalHarnessResult> {
         if let Some(final_out) = self.final_output {
             return Some(final_out);
         }
-        if let Some(text) = self.last_assistant_text {
+        if let Some(text) = self.latest_assistant_text {
             let structured = serde_json::from_str::<Value>(&text)
                 .ok()
                 .filter(Value::is_object);
@@ -172,7 +172,7 @@ impl OutputAccumulator {
                 is_error: false,
             });
         }
-        self.last_transient_error.map(|text| FinalHarnessResult {
+        self.latest_transient_error.map(|text| FinalHarnessResult {
             text,
             structured: None,
             is_error: true,

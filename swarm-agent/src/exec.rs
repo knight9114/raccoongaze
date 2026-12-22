@@ -296,7 +296,7 @@ pub async fn run_sandboxed_harness(
                     output_schema: params.output_schema,
                     planner_capabilities: params.planner_capabilities,
                     additional_mounts: &canon_sandbox.additional_mounts,
-                    mcp_servers: &canon_sandbox.mcp_servers,
+                    mcps: &canon_sandbox.mcp_servers,
                     proxy: binding,
                     system_prompt: params.system_prompt,
                     prompt: params.prompt,
