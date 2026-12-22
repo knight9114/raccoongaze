@@ -172,6 +172,7 @@ pub struct UsageReport {
 }
 
 pub trait SwarmStore: Send + Sync {
+    /*** Policy Methods ***/
     fn publish_policy(
         &self,
         policy: AdminPolicy,
@@ -198,6 +199,7 @@ pub trait SwarmStore: Send + Sync {
         expected_version: Option<u64>,
     ) -> impl Future<Output = Result<(AdminPolicy, OutboxEnvelope), StoreError>> + Send;
 
+    /*** Node Methods ***/
     fn register_node(
         &self,
         node_id: &NodeId,
@@ -205,6 +207,40 @@ pub trait SwarmStore: Send + Sync {
         profile: &HostProfile,
     ) -> impl Future<Output = Result<HostProfileHash, StoreError>> + Send;
 
+    fn outbox_since_for_node(
+        &self,
+        node_id: &NodeId,
+        last_seq: i64,
+        limit: i64,
+        include_problem_updates: bool,
+    ) -> impl Future<Output = Result<Vec<OutboxEnvelope>, StoreError>> + Send;
+
+    fn list_nodes(
+        &self,
+        owner_email: Option<&str>,
+    ) -> impl Future<Output = Result<Vec<NodeSummary>, StoreError>> + Send;
+
+    fn node_owner_email(
+        &self,
+        node_id: &NodeId,
+    ) -> impl Future<Output = Result<Option<String>, StoreError>> + Send;
+
+    fn reconcile_node_on_startup(
+        &self,
+        node_id: &NodeId,
+    ) -> impl Future<Output = Result<Vec<OutboxEnvelope>, StoreError>> + Send;
+
+    fn pending_work_for_node(
+        &self,
+        node_id: &NodeId,
+    ) -> impl Future<Output = Result<PendingNodeWork, StoreError>> + Send;
+
+    fn problem_target_node(
+        &self,
+        problem_id: &ProblemId,
+    ) -> impl Future<Output = Result<NodeId, StoreError>> + Send;
+
+    /*** User-facing Methods ***/
     fn create_problem(
         &self,
         target_node_id: &NodeId,
@@ -212,6 +248,45 @@ pub trait SwarmStore: Send + Sync {
         spec: ProblemSpec,
     ) -> impl Future<Output = Result<(ProblemAggregate, Vec<OutboxEnvelope>), StoreError>> + Send;
 
+    fn submit_user_message(
+        &self,
+        problem_id: &ProblemId,
+        sender_email: Option<String>,
+        body: String,
+        expected_revision: Option<u64>,
+    ) -> impl Future<Output = Result<(MessageId, ProblemAggregate, Vec<OutboxEnvelope>), StoreError>>
+    + Send;
+
+    fn list_problems(
+        &self,
+        limit: i64,
+        owner_email: Option<&str>,
+    ) -> impl Future<Output = Result<Vec<ProblemSummary>, StoreError>> + Send;
+
+    fn get_problem_view(
+        &self,
+        problem_id: &ProblemId,
+    ) -> impl Future<Output = Result<ProblemDetailView, StoreError>> + Send;
+
+    fn list_collaborators(
+        &self,
+        problem_id: &ProblemId,
+    ) -> impl Future<Output = Result<Vec<CollaboratorRecord>, StoreError>> + Send;
+
+    fn add_collaborator(
+        &self,
+        problem_id: &ProblemId,
+        user_email: &str,
+        added_by: &str,
+    ) -> impl Future<Output = Result<Vec<CollaboratorRecord>, StoreError>> + Send;
+
+    fn remove_collaborator(
+        &self,
+        problem_id: &ProblemId,
+        user_email: &str,
+    ) -> impl Future<Output = Result<Vec<CollaboratorRecord>, StoreError>> + Send;
+
+    /*** Agent-facing Methods ***/
     fn claim_planner_turn(
         &self,
         problem_id: &ProblemId,
@@ -245,43 +320,10 @@ pub trait SwarmStore: Send + Sync {
         completion: WorkerCompletion,
     ) -> impl Future<Output = Result<(ProblemAggregate, Vec<OutboxEnvelope>), StoreError>> + Send;
 
-    fn submit_user_message(
-        &self,
-        problem_id: &ProblemId,
-        sender_email: Option<String>,
-        body: String,
-        expected_revision: Option<u64>,
-    ) -> impl Future<Output = Result<(MessageId, ProblemAggregate, Vec<OutboxEnvelope>), StoreError>>
-    + Send;
-
     fn record_audit_event(
         &self,
         event: NewAuditEvent,
     ) -> impl Future<Output = Result<AuditEventResult, StoreError>> + Send;
-
-    fn outbox_since_for_node(
-        &self,
-        node_id: &NodeId,
-        last_seq: i64,
-        limit: i64,
-        include_problem_updates: bool,
-    ) -> impl Future<Output = Result<Vec<OutboxEnvelope>, StoreError>> + Send;
-
-    fn list_nodes(
-        &self,
-        owner_email: Option<&str>,
-    ) -> impl Future<Output = Result<Vec<NodeSummary>, StoreError>> + Send;
-
-    fn list_problems(
-        &self,
-        limit: i64,
-        owner_email: Option<&str>,
-    ) -> impl Future<Output = Result<Vec<ProblemSummary>, StoreError>> + Send;
-
-    fn get_problem_view(
-        &self,
-        problem_id: &ProblemId,
-    ) -> impl Future<Output = Result<ProblemDetailView, StoreError>> + Send;
 
     fn fail_planner_turn(
         &self,
@@ -297,30 +339,10 @@ pub trait SwarmStore: Send + Sync {
         task_id: &TaskId,
     ) -> impl Future<Output = Result<TaskSpec, StoreError>> + Send;
 
-    fn problem_target_node(
-        &self,
-        problem_id: &ProblemId,
-    ) -> impl Future<Output = Result<NodeId, StoreError>> + Send;
-
-    fn node_owner_email(
-        &self,
-        node_id: &NodeId,
-    ) -> impl Future<Output = Result<Option<String>, StoreError>> + Send;
-
-    fn pending_work_for_node(
-        &self,
-        node_id: &NodeId,
-    ) -> impl Future<Output = Result<PendingNodeWork, StoreError>> + Send;
-
     fn prune_outbox(
         &self,
         keep_latest_rows: i64,
     ) -> impl Future<Output = Result<u64, StoreError>> + Send;
-
-    fn reconcile_node_on_startup(
-        &self,
-        node_id: &NodeId,
-    ) -> impl Future<Output = Result<Vec<OutboxEnvelope>, StoreError>> + Send;
 
     fn query_usage(
         &self,
@@ -331,24 +353,6 @@ pub trait SwarmStore: Send + Sync {
         &self,
         problem_id: &ProblemId,
     ) -> impl Future<Output = Result<ProblemAccessInfo, StoreError>> + Send;
-
-    fn list_collaborators(
-        &self,
-        problem_id: &ProblemId,
-    ) -> impl Future<Output = Result<Vec<CollaboratorRecord>, StoreError>> + Send;
-
-    fn add_collaborator(
-        &self,
-        problem_id: &ProblemId,
-        user_email: &str,
-        added_by: &str,
-    ) -> impl Future<Output = Result<Vec<CollaboratorRecord>, StoreError>> + Send;
-
-    fn remove_collaborator(
-        &self,
-        problem_id: &ProblemId,
-        user_email: &str,
-    ) -> impl Future<Output = Result<Vec<CollaboratorRecord>, StoreError>> + Send;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

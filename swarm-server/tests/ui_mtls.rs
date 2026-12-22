@@ -24,7 +24,7 @@ use swarm_core::protocol::{NodeId, ProblemId};
 use swarm_server::build_app;
 use swarm_server::state::AppState;
 use swarm_server::tls::{ServerMtlsPaths, build_mtls_server_config};
-use swarm_store::{SqliteStore, SwarmStore, open_in_memory_pool};
+use swarm_store::{SqliteStore, SwarmStore, open_sqlite_in_memory_pool};
 
 struct UiTestPki {
     _dir: TempDir,
@@ -195,7 +195,7 @@ async fn seed_store_and_node(store: &SqliteStore, ca_path: PathBuf, key_path: Pa
 #[tokio::test]
 async fn ui_problems_flow_and_admin_allowlist_enforcement() {
     let pki = generate_ui_pki();
-    let pool = open_in_memory_pool().await.unwrap();
+    let pool = open_sqlite_in_memory_pool().await.unwrap();
     let store = SqliteStore::new(pool);
     seed_store_and_node(
         &store,

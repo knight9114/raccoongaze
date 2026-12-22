@@ -309,7 +309,7 @@ mod tests {
     use super::*;
 
     use swarm_core::config::primitives::PolicyVersion;
-    use swarm_store::open_in_memory_pool;
+    use swarm_store::open_sqlite_in_memory_pool;
 
     #[test]
     fn resolve_bootstrap_admin_users_enforces_mtls_requirement_and_normalizes() {
@@ -364,7 +364,7 @@ mod tests {
 
     #[tokio::test]
     async fn sync_bootstrap_policy_seeds_merges_and_skips_noop_restarts() {
-        let pool = open_in_memory_pool().await.unwrap();
+        let pool = open_sqlite_in_memory_pool().await.unwrap();
         let store = SqliteStore::new(pool);
         let db_path = Path::new(":memory:");
         let upstream = "http://127.0.0.1:8080/v1";

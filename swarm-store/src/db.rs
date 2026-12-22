@@ -30,8 +30,7 @@ pub async fn open_sqlite_pool(db_path: &Path) -> Result<SqlitePool, StoreError> 
     Ok(pool)
 }
 
-/// Opens an in-memory SQLite database with all migrations applied (for unit/integration tests).
-pub async fn open_in_memory_pool() -> Result<SqlitePool, StoreError> {
+pub async fn open_sqlite_in_memory_pool() -> Result<SqlitePool, StoreError> {
     let opts = SqliteConnectOptions::from_str("sqlite::memory:")?.foreign_keys(true);
 
     // Keep max_connections = 1 and disable idle reaping so `:memory:` stays alive.

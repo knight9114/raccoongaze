@@ -29,7 +29,7 @@ use swarm_core::state::ProblemAggregate;
 use swarm_server::build_api_app;
 use swarm_server::state::AppState;
 use swarm_store::{
-    NodeSummary, ProblemDetailView, ProblemSummary, SqliteStore, SwarmStore, open_in_memory_pool,
+    NodeSummary, ProblemDetailView, ProblemSummary, SqliteStore, SwarmStore, open_sqlite_in_memory_pool,
 };
 
 struct TestServer {
@@ -46,7 +46,7 @@ impl Drop for TestServer {
 }
 
 async fn start_test_server(broadcast_capacity: usize) -> TestServer {
-    let pool = open_in_memory_pool().await.unwrap();
+    let pool = open_sqlite_in_memory_pool().await.unwrap();
     let store = SqliteStore::new(pool);
 
     // Seed an AdminPolicy that enables `claude-opus` on loopback so create_problem succeeds.

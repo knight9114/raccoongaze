@@ -28,7 +28,7 @@ use swarm_core::{
 };
 use swarm_store::{
     AuditPhase, NewAuditEvent, SqliteStore, StoreError, SwarmStore, UsageQuery, WorkerClaimOutcome,
-    WorkerCompletion, open_in_memory_pool,
+    WorkerCompletion, open_sqlite_in_memory_pool,
 };
 
 fn test_policy_v1() -> AdminPolicy {
@@ -137,7 +137,7 @@ fn test_problem_spec() -> ProblemSpec {
 
 #[tokio::test]
 async fn full_swarm_lifecycle_policy_tightening_and_outbox_replay() {
-    let pool = open_in_memory_pool().await.unwrap();
+    let pool = open_sqlite_in_memory_pool().await.unwrap();
     let store = SqliteStore::new(pool);
 
     // 1. Publish AdminPolicy v1 and register analyst node
@@ -484,7 +484,7 @@ async fn full_swarm_lifecycle_policy_tightening_and_outbox_replay() {
 
 #[tokio::test]
 async fn reconcile_node_on_startup_recovers_orphaned_running_and_post_finish_cancelling_work() {
-    let pool = open_in_memory_pool().await.unwrap();
+    let pool = open_sqlite_in_memory_pool().await.unwrap();
     let store = SqliteStore::new(pool.clone());
 
     store

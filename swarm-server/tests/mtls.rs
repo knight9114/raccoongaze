@@ -29,7 +29,7 @@ use swarm_server::{
     state::AppState,
     tls::{ServerMtlsPaths, build_mtls_server_config, extract_client_email},
 };
-use swarm_store::{SqliteStore, SwarmStore, open_in_memory_pool, open_sqlite_pool};
+use swarm_store::{SqliteStore, SwarmStore, open_sqlite_in_memory_pool, open_sqlite_pool};
 
 struct TestPki {
     _dir: TempDir,
@@ -231,7 +231,7 @@ fn build_mtls_server_config_fails_closed_on_missing_files() {
 #[tokio::test]
 async fn mtls_enforces_user_allowlist_and_derives_created_by_from_cert_email() {
     let pki = generate_test_pki();
-    let pool = open_in_memory_pool().await.unwrap();
+    let pool = open_sqlite_in_memory_pool().await.unwrap();
     let store = SqliteStore::new(pool);
 
     let admin_email = "admin@localhost";

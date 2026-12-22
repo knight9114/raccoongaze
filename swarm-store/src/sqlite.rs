@@ -7,12 +7,12 @@ use swarm_core::{
     config::{
         effective::{EffectivePlannerConfig, EffectiveWorkerConfig},
         host::HostProfile,
-        turns::{ProblemSpec, TaskSpec},
         policy::AdminPolicy,
         primitives::{AgentRole, HostProfileHash, PolicyVersion, ToolCategory},
         resolver::{
             resolve_planner_config, resolve_scalar, resolve_worker_config, validate_admin_policy,
         },
+        turns::{ProblemSpec, TaskSpec},
     },
     hash::hash_host_profile,
     protocol::{
@@ -636,7 +636,8 @@ impl SwarmStore for SqliteStore {
                 }
             }
             PlannerDecision::Suspend { message } => {
-                let msg_id = insert_message(&mut tx, problem_id, "planner", None, true, &message).await?;
+                let msg_id =
+                    insert_message(&mut tx, problem_id, "planner", None, true, &message).await?;
                 PlannerTurnOutcome::Suspend { message_id: msg_id }
             }
             PlannerDecision::Finish { summary } => {
@@ -1165,7 +1166,10 @@ impl SwarmStore for SqliteStore {
                 None => "unknown".to_string(),
             };
 
-            let worker_usage = worker_usage_map.get(&task_id.0).copied().unwrap_or_default();
+            let worker_usage = worker_usage_map
+                .get(&task_id.0)
+                .copied()
+                .unwrap_or_default();
             let audit_usage = audit_usage_map.get(&task_id.0).copied().unwrap_or_default();
 
             tasks.push(TaskView {
@@ -2127,10 +2131,7 @@ async fn ensure_problem_exists(
         .fetch_optional(&mut **tx)
         .await?;
     if exists.is_none() {
-        return Err(StoreError::NotFound(format!(
-            "problem '{}'",
-            problem_id.0
-        )));
+        return Err(StoreError::NotFound(format!("problem '{}'", problem_id.0)));
     }
     Ok(())
 }
@@ -2272,7 +2273,9 @@ async fn load_worker_model_name(
     Ok("unknown".to_string())
 }
 
-fn map_breakdown_rows(rows: Vec<sqlx::sqlite::SqliteRow>) -> Result<Vec<UsageBreakdownRow>, StoreError> {
+fn map_breakdown_rows(
+    rows: Vec<sqlx::sqlite::SqliteRow>,
+) -> Result<Vec<UsageBreakdownRow>, StoreError> {
     let mut out = Vec::with_capacity(rows.len());
     for row in rows {
         let input_tokens = row.try_get::<i64, _>("in_toks")? as u64;
