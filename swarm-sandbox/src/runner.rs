@@ -109,8 +109,8 @@ pub struct SpawnSandboxParams<'a> {
     pub upstream: &'a ResolvedUpstream,
     pub secrets: &'a HostSecrets,
     pub sandbox: &'a ResolvedSandbox,
-    pub project_dir: &'a Path,
-    pub project_access: FsAccessMode,
+    pub problem_dir: &'a Path,
+    pub problem_access: FsAccessMode,
     pub preserved_home_rel: Option<&'a Path>,
     pub harness_bin: &'a Path,
     pub audit_handler: Option<AuditHookHandler>,
@@ -236,8 +236,8 @@ where
 
         let built = build_sandbox_command(&SandboxLaunchSpec {
             sandbox: &canon_sandbox,
-            project_dir: &canon_proj,
-            project_access: params.project_access,
+            problem_dir: &canon_proj,
+            problem_access: params.problem_access,
             proxy: &binding,
             scratch: &scratch,
             host_uid,
@@ -417,8 +417,8 @@ async fn canonicalize_and_validate_sandbox(
     };
 
     // 1. Canonicalize workspace & scratch directories
-    let canon_project = tokio::fs::canonicalize(params.project_dir).await?;
-    validate_mount_dir(&canon_project, params.username).map_err(|e| deny(e.to_string()))?;
+    let canon_problem = tokio::fs::canonicalize(params.problem_dir).await?;
+    validate_mount_dir(&canon_problem, params.username).map_err(|e| deny(e.to_string()))?;
 
     let canon_scratch = canonicalize_dir_for_create(&params.sandbox.scratch_dir).await?;
     validate_mount_dir(&canon_scratch, params.username).map_err(|e| deny(e.to_string()))?;
@@ -474,7 +474,7 @@ async fn canonicalize_and_validate_sandbox(
     }
 
     // 4. Re-verify no mount overlap and no mTLS key exposure on canonicalized paths
-    let workspace_mounts: Vec<&Path> = std::iter::once(canon_project.as_path())
+    let workspace_mounts: Vec<&Path> = std::iter::once(canon_problem.as_path())
         .chain(canon_agent_root.as_deref())
         .chain(canon_mounts.iter().map(|m| m.path.as_path()))
         .collect();
@@ -534,7 +534,7 @@ async fn canonicalize_and_validate_sandbox(
     canon_sandbox.runtime_ro_dirs = canon_ro_dirs;
     canon_sandbox.mcp_servers = canon_mcp_servers;
 
-    Ok((canon_project, canon_sandbox, canon_harness_bin))
+    Ok((canon_problem, canon_sandbox, canon_harness_bin))
 }
 
 #[cfg(target_os = "linux")]

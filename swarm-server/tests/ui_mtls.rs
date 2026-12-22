@@ -359,7 +359,7 @@ async fn ui_problems_flow_and_admin_allowlist_enforcement() {
         .header("Sec-Fetch-Site", "same-origin")
         .form(&[
             ("target_node_id", "analyst@localhost"),
-            ("project_directory", "/tmp/proj"),
+            ("problem_directory", "/tmp/proj"),
             ("statement", "Summarize workspace"),
         ])
         .send()

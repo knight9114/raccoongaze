@@ -28,8 +28,8 @@ pub struct RunScratchPaths {
 #[derive(Debug, Clone)]
 pub struct SandboxLaunchSpec<'a> {
     pub sandbox: &'a ResolvedSandbox,
-    pub project_dir: &'a Path,
-    pub project_access: FsAccessMode,
+    pub problem_dir: &'a Path,
+    pub problem_access: FsAccessMode,
     pub proxy: &'a SandboxProxyBinding,
     pub scratch: &'a RunScratchPaths,
     pub host_uid: u32,
@@ -158,16 +158,16 @@ pub fn build_sandbox_command(spec: &SandboxLaunchSpec<'_>) -> BuiltSandboxComman
 
     // Optional persistent agent root directory (if configured on ProblemSpec)
     if let Some(agent_root) = &spec.sandbox.agent_root_dir {
-        let flag = bind_flag(spec.project_access);
+        let flag = bind_flag(spec.problem_access);
         push_bind(&mut args, flag, agent_root, agent_root);
     }
 
-    // Primary project workspace
+    // Primary problem workspace
     push_bind(
         &mut args,
-        bind_flag(spec.project_access),
-        spec.project_dir,
-        spec.project_dir,
+        bind_flag(spec.problem_access),
+        spec.problem_dir,
+        spec.problem_dir,
     );
 
     // Validated additional workspace/reference mounts (already clamped by swarm-core)
@@ -176,7 +176,7 @@ pub fn build_sandbox_command(spec: &SandboxLaunchSpec<'_>) -> BuiltSandboxComman
     }
     args.extend([OsString::from("--remount-ro"), OsString::from("/")]);
     args.push(OsString::from("--chdir"));
-    args.push(spec.project_dir.as_os_str().to_os_string());
+    args.push(spec.problem_dir.as_os_str().to_os_string());
     // Apply LD_LIBRARY_PATH strictly inside the sandbox so custom libs cannot break pasta/bwrap.
     if let Some(ld_lib_path) = spec.harness_env.get("LD_LIBRARY_PATH")
         && !ld_lib_path.is_empty()

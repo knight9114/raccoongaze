@@ -144,7 +144,7 @@ pub struct AvailableWorkerModel {
 }
 
 /// Immutable snapshot persisted per Planner session/turn.
-/// Always mounts `project_dir` and all `additional_mounts` as `ReadOnly`.
+/// Always mounts `problem_dir` and all `additional_mounts` as `ReadOnly`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EffectivePlannerConfig {
     pub(crate) provenance: ConfigProvenance,
@@ -262,7 +262,7 @@ impl EffectiveWorkerConfig {
 // ---------------------------------------------------------------------------
 
 /// Immutable snapshot persisted for pre-task and runtime Worker audits.
-/// Always mounts `project_dir` and all `additional_mounts` as `ReadOnly`.
+/// Always mounts `problem_dir` and all `additional_mounts` as `ReadOnly`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EffectiveAuditorConfig {
     pub(crate) provenance: ConfigProvenance,

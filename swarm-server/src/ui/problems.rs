@@ -170,7 +170,7 @@ struct ProblemLiveData {
     planner_label: String,
     can_cancel: bool,
     statement: String,
-    project_directory: String,
+    problem_directory: String,
     usage_summary: String,
     usage_breakdown: String,
     messages: Vec<MessageItemView>,
@@ -291,7 +291,7 @@ pub async fn create_problem_ui<S: SwarmStore>(
 
     let mut target_node_id = String::new();
     let mut statement = String::new();
-    let mut project_directory = String::new();
+    let mut problem_directory = String::new();
     let mut planner_model: Option<String> = None;
     let mut worker_models = BTreeSet::new();
     let mut max_planner_turns_raw: Option<String> = None;
@@ -303,7 +303,7 @@ pub async fn create_problem_ui<S: SwarmStore>(
         match k.as_ref() {
             "target_node_id" => target_node_id = val,
             "statement" => statement = val,
-            "project_directory" => project_directory = val,
+            "problem_directory" => problem_directory = val,
             "planner_model" => planner_model = Some(val),
             "worker_models" => {
                 let trimmed = val.trim();
@@ -331,7 +331,7 @@ pub async fn create_problem_ui<S: SwarmStore>(
     if statement.trim().is_empty() {
         return inline_alert(StatusCode::BAD_REQUEST, "Problem statement must not be empty.");
     }
-    if project_directory.trim().is_empty() {
+    if problem_directory.trim().is_empty() {
         return inline_alert(StatusCode::BAD_REQUEST, "Project directory must not be empty.");
     }
 
@@ -363,7 +363,7 @@ pub async fn create_problem_ui<S: SwarmStore>(
 
     let spec = ProblemSpec {
         statement,
-        problem_dir: PathBuf::from(project_directory.trim()),
+        problem_dir: PathBuf::from(problem_directory.trim()),
         agent_root_directory: None,
         scratch_directory: None,
         additional_mounts: vec![],
@@ -774,7 +774,7 @@ fn build_problem_live_data(view: &ProblemDetailView, banner: Option<Banner>) -> 
         planner_label,
         can_cancel,
         statement: view.spec.statement.clone(),
-        project_directory: view.spec.problem_dir.display().to_string(),
+        problem_directory: view.spec.problem_dir.display().to_string(),
         messages,
         tasks,
         audit_events,

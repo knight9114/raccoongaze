@@ -438,8 +438,8 @@ fn cmd_builder_emits_multi_port_pasta_uid_bwrap_mounts_and_clean_env() {
 
     let built = build_sandbox_command(&SandboxLaunchSpec {
         sandbox: &sandbox,
-        project_dir: &PathBuf::from("/home/analyst/repos/app"),
-        project_access: FsAccessMode::ReadOnly,
+        problem_dir: &PathBuf::from("/home/analyst/repos/app"),
+        problem_access: FsAccessMode::ReadOnly,
         proxy: &proxy,
         scratch: &scratch,
         host_uid: 1001,
@@ -463,7 +463,7 @@ fn cmd_builder_emits_multi_port_pasta_uid_bwrap_mounts_and_clean_env() {
         "expected -T 18443,18444 in args: {args:?}"
     );
 
-    // bwrap UID/GID mapping + RO project + RO extra mount + RO standalone stdio MCP binary
+    // bwrap UID/GID mapping + RO problem + RO extra mount + RO standalone stdio MCP binary
     assert!(args.windows(2).any(|w| w == ["--uid", "1001"]));
     assert!(args.windows(3).any(|w| w
         == [
@@ -514,8 +514,8 @@ async fn spawn_sandbox_rejects_symlink_escape_to_system_dir() {
     let _ = std::fs::remove_dir_all(&base);
     std::fs::create_dir_all(&base).unwrap();
 
-    let evil_project = base.join("proj-link");
-    std::os::unix::fs::symlink("/etc", &evil_project).unwrap();
+    let evil_problem = base.join("proj-link");
+    std::os::unix::fs::symlink("/etc", &evil_problem).unwrap();
 
     let scratch = base.join("scratch");
     let sandbox = ResolvedSandbox {
@@ -553,8 +553,8 @@ async fn spawn_sandbox_rejects_symlink_escape_to_system_dir() {
             upstream: &upstream,
             secrets: &HostSecrets::default(),
             sandbox: &sandbox,
-            project_dir: &evil_project,
-            project_access: FsAccessMode::ReadOnly,
+            problem_dir: &evil_problem,
+            problem_access: FsAccessMode::ReadOnly,
             harness_bin: Path::new("/usr/bin/true"),
             audit_handler: None,
             preserved_home_rel: None,

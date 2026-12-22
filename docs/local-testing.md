@@ -364,7 +364,7 @@ PROB_ID=$(mcurl -X POST "$SERVER/problems" \
     \"created_by\": \"local-admin\",
     \"spec\": {
       \"statement\": \"Spawn one read_write worker to create notes.txt with a one-line summary of README.md, then finish.\",
-      \"project_directory\": \"$BASE/projdir\",
+      \"problem_directory\": \"$BASE/projdir\",
       \"task_timeout_secs\": 3600
     }
   }" | jq -r '.id')

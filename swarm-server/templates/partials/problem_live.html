@@ -32,7 +32,7 @@
       </div>
     </div>
     <p><strong>Statement:</strong> {{ live.statement }}</p>
-    <p class="muted">Workspace: <code>{{ live.project_directory }}</code></p>
+    <p class="muted">Workspace: <code>{{ live.problem_directory }}</code></p>
     <p class="muted">
       Tokens: <strong>{{ live.usage_summary }}</strong>
       {% if !live.usage_breakdown.is_empty() %} &middot; {{ live.usage_breakdown }}{% endif %}
