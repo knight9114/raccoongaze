@@ -6,13 +6,14 @@ use serde_json::{Value, json};
 use swarm_core::config::primitives::HarnessKind;
 use swarm_core::protocol::TokenUsage;
 
-use crate::{ErrorSeverity, classify_harness_error};
 use crate::errors::HarnessError;
 use crate::mcp::render_codex_mcp_toml;
 use crate::normalize::{classify_tool_name, summarize_tool_input};
 use crate::types::{
-    HarnessAdapter, HarnessEvent, HarnessRunRequest, NormalizedToolCall, PreparedHarnessRun, extend_ld_library_path_env, extend_path_env, render_prompt_schema_instructions,
+    HarnessAdapter, HarnessEvent, HarnessRunRequest, NormalizedToolCall, PreparedHarnessRun,
+    extend_ld_library_path_env, extend_path_env, render_prompt_schema_instructions,
 };
+use crate::{ErrorSeverity, classify_harness_error};
 
 pub struct CodexAdapter;
 
@@ -68,6 +69,10 @@ impl HarnessAdapter for CodexAdapter {
         let mut root = toml::map::Map::new();
         root.insert("model".into(), toml::Value::String(req.model.0.clone()));
         root.insert("model_provider".into(), toml::Value::String("swarm".into()));
+        root.insert(
+            "model_context_window".into(),
+            toml::Value::Integer(req.max_context_size.try_into().expect("u64 -> i64 failure")),
+        );
         root.insert(
             "approval_policy".into(),
             toml::Value::String("never".into()),

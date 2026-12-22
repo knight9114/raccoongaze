@@ -154,6 +154,10 @@ impl HarnessAdapter for ClaudeAdapter {
             "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC".into(),
             "1".into(),
         );
+        env.insert(
+            "CLAUDE_CODE_MAX_CONTEXT_TOKENS".into(), 
+            format!("{}", req.max_context_size),
+        );
         if let Some(tok) = req.proxy.audit_token() {
             env.insert(CLAUDE_AUDIT_TOKEN_ENV.into(), tok.expose().to_string());
         }

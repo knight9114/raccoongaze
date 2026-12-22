@@ -6,13 +6,14 @@ use serde_json::{Value, json};
 use swarm_core::config::primitives::{AgentRole, FsAccessMode, HarnessKind};
 use swarm_core::protocol::TokenUsage;
 
-use crate::{ErrorSeverity, classify_harness_error};
 use crate::errors::HarnessError;
 use crate::mcp::render_mcp_servers_json;
 use crate::normalize::{classify_tool_name, summarize_tool_input};
 use crate::types::{
-    HarnessAdapter, HarnessEvent, HarnessRunRequest, NormalizedToolCall, PreparedHarnessRun, extend_ld_library_path_env, extend_path_env, render_prompt_schema_instructions,
+    HarnessAdapter, HarnessEvent, HarnessRunRequest, NormalizedToolCall, PreparedHarnessRun,
+    extend_ld_library_path_env, extend_path_env, render_prompt_schema_instructions,
 };
+use crate::{ErrorSeverity, classify_harness_error};
 
 pub struct PiAdapter;
 
@@ -77,7 +78,10 @@ impl HarnessAdapter for PiAdapter {
                     "api": "openai-completions",
                     "apiKey": format!("${PI_API_KEY_ENV}"),
                     "models": [
-                        { "id": req.model.0 }
+                        {
+                            "id": req.model.0,
+                            "contextWindow": req.max_context_size,
+                        }
                     ]
                 }
             }
@@ -283,9 +287,7 @@ impl HarnessAdapter for PiAdapter {
                     .unwrap_or("retrying summarization");
                 vec![HarnessEvent::Diagnostic {
                     severity: ErrorSeverity::Transient,
-                    message: format!(
-                        "pi summarization retry {attempt}/{max_attempts}: {err_msg}"
-                    ),
+                    message: format!("pi summarization retry {attempt}/{max_attempts}: {err_msg}"),
                 }]
             }
             Some("agent_end") => vec![HarnessEvent::TurnComplete],
