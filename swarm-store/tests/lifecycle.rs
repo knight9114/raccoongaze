@@ -12,11 +12,11 @@ use swarm_core::{
             HarnessHostConfig, HostModelConfig, HostProfile, IdentityProfile,
             MultiModelAgentConfig, SandboxCapabilities, SandboxProfile, SingleModelAgentConfig,
         },
-        jobs::{ProblemSpec, TaskSpec},
+        turns::{ProblemSpec, TaskSpec},
         policy::{AdminPolicy, ModelSpec},
         primitives::{
             AgentRole, FsAccessMode, HarnessKind, ModelId, PolicyVersion, RLimitOverride,
-            ScalarPolicy, SetPolicy, ToolCategory,
+            PolicyScalar, PolicySet, ToolCategory,
         },
         resolver::ConfigError,
     },
@@ -33,7 +33,7 @@ use swarm_store::{
 
 fn test_policy_v1() -> AdminPolicy {
     let mut policy = bootstrap_admin_policy("http://127.0.0.1:11434/v1");
-    policy.problems.max_planner_turns = ScalarPolicy::Bounded {
+    policy.problems.max_planner_turns = PolicyScalar::Bounded {
         default: 2,
         min: Some(1),
         max: Some(10),
@@ -42,11 +42,12 @@ fn test_policy_v1() -> AdminPolicy {
         ModelId("claude-opus".into()),
         ModelSpec {
             enabled: true,
-            allowed_roles: SetPolicy::Locked {
+            allowed_roles: PolicySet::Locked {
                 values: BTreeSet::from([AgentRole::Planner, AgentRole::Worker, AgentRole::Auditor]),
             },
             description: "Primary model".into(),
-            fs_access_mode: ScalarPolicy::Bounded {
+            max_context_size: 128_000,
+            fs_access_mode: PolicyScalar::Bounded {
                 default: FsAccessMode::ReadOnly,
                 min: None,
                 max: Some(FsAccessMode::ReadWrite),
@@ -103,6 +104,7 @@ fn test_host_profile() -> HostProfile {
             ModelId("claude-opus".into()),
             HostModelConfig {
                 description: None,
+                max_context_size: None,
                 max_fs_access_mode: None,
                 base_url: None,
                 tls_server_name: None,
@@ -110,14 +112,14 @@ fn test_host_profile() -> HostProfile {
             },
         )]),
         local_rlimits_cap: None,
-        mcp_servers: BTreeMap::new(),
+        mcps: BTreeMap::new(),
     }
 }
 
 fn test_problem_spec() -> ProblemSpec {
     ProblemSpec {
         statement: "Refactor parser and run tests".into(),
-        project_directory: PathBuf::from("/home/analyst/repos/target"),
+        problem_dir: PathBuf::from("/home/analyst/repos/target"),
         agent_root_directory: None,
         scratch_directory: None,
         additional_mounts: vec![],
@@ -196,7 +198,7 @@ async fn full_swarm_lifecycle_policy_tightening_and_outbox_replay() {
                             model: ModelId("claude-opus".into()),
                             requested_fs_access_mode: FsAccessMode::ReadWrite,
                             timeout_secs: None,
-                            mcp_servers: None,
+                            mcps: None,
                         },
                         TaskSpec {
                             role: "verifier".into(),
@@ -204,7 +206,7 @@ async fn full_swarm_lifecycle_policy_tightening_and_outbox_replay() {
                             model: ModelId("claude-opus".into()),
                             requested_fs_access_mode: FsAccessMode::ReadWrite,
                             timeout_secs: None,
-                            mcp_servers: None,
+                            mcps: None,
                         },
                     ],
                 },
@@ -267,10 +269,10 @@ async fn full_swarm_lifecycle_policy_tightening_and_outbox_replay() {
         .models
         .get_mut(&ModelId("claude-opus".into()))
         .unwrap()
-        .fs_access_mode = ScalarPolicy::Locked {
+        .fs_access_mode = PolicyScalar::Locked {
         value: FsAccessMode::ReadOnly,
     };
-    v2_policy.problems.max_planner_turns = ScalarPolicy::Bounded {
+    v2_policy.problems.max_planner_turns = PolicyScalar::Bounded {
         default: 1,
         min: Some(1),
         max: Some(1),
@@ -529,7 +531,7 @@ async fn reconcile_node_on_startup_recovers_orphaned_running_and_post_finish_can
                         model: ModelId("claude-opus".into()),
                         requested_fs_access_mode: FsAccessMode::ReadWrite,
                         timeout_secs: None,
-                        mcp_servers: None,
+                        mcps: None,
                     }],
                 },
             },
@@ -586,7 +588,7 @@ async fn reconcile_node_on_startup_recovers_orphaned_running_and_post_finish_can
                             model: ModelId("claude-opus".into()),
                             requested_fs_access_mode: FsAccessMode::ReadOnly,
                             timeout_secs: None,
-                            mcp_servers: None,
+                            mcps: None,
                         },
                         TaskSpec {
                             role: "slow-worker".into(),
@@ -594,7 +596,7 @@ async fn reconcile_node_on_startup_recovers_orphaned_running_and_post_finish_can
                             model: ModelId("claude-opus".into()),
                             requested_fs_access_mode: FsAccessMode::ReadOnly,
                             timeout_secs: None,
-                            mcp_servers: None,
+                            mcps: None,
                         },
                     ],
                 },

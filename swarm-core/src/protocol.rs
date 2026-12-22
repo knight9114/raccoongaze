@@ -2,7 +2,7 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
-use crate::config::{jobs::TaskSpec, primitives::PolicyVersion};
+use crate::config::{primitives::PolicyVersion, turns::TaskSpec};
 
 macro_rules! string_id {
     ($name:ident) => {

@@ -5,7 +5,7 @@ use axum::{Extension, Json, Router, middleware};
 use serde::{Deserialize, Serialize};
 
 use swarm_core::config::host::HostProfile;
-use swarm_core::config::jobs::{ProblemSpec, TaskSpec};
+use swarm_core::config::turns::{ProblemSpec, TaskSpec};
 use swarm_core::config::policy::AdminPolicy;
 use swarm_core::state::{ProblemAggregate, ProblemEvent};
 use swarm_core::config::primitives::{AgentRole, HostProfileHash, PolicyVersion};

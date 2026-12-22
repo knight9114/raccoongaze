@@ -33,7 +33,7 @@ pub async fn run_worker_task(
     task_id: &TaskId,
     mut kill_rx: oneshot::Receiver<String>,
     resolve_auditor: impl Fn(
-        &swarm_core::config::jobs::ProblemSpec,
+        &swarm_core::config::turns::ProblemSpec,
     ) -> Result<EffectiveAuditorConfig, AgentError>,
 ) -> Result<(), AgentError> {
     if let Ok(reason) = kill_rx.try_recv() {
@@ -232,7 +232,7 @@ pub async fn run_worker_task(
             harness: cfg.harness(),
             sandbox: cfg.sandbox(),
             secrets,
-            project_dir: cfg.project_dir(),
+            project_dir: cfg.problem_dir(),
             project_access: cfg.fs_access_mode(),
             output_schema: None,
             planner_capabilities: None,

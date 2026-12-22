@@ -9,7 +9,17 @@ use crate::config::primitives::{
     FsAccessMode, HarnessKind, McpAuthScheme, McpServerId, ModelId, RLimitOverride, SecretString,
 };
 
-/// Non-secret host configuration registered with the Control Plane at `swarm node` startup.
+/// Sensitive host-local credentials loaded alongside `HostProfile`.
+/// Stays strictly in memory on the analyst node; never implements `Serialize`.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct HostSecrets {
+    pub pfx_password: Option<SecretString>,
+    pub model_api_keys: BTreeMap<ModelId, SecretString>,
+    pub mcp_auth_tokens: BTreeMap<McpServerId, SecretString>,
+}
+
+/// Non-secret host configuration registered with the Control Plane at startup.
 /// Safe to serialize, persist, and SHA-256 hash into `HostProfileHash`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -29,21 +39,10 @@ pub struct HostProfile {
     pub sandbox: SandboxProfile,
     #[serde(default)]
     pub models: BTreeMap<ModelId, HostModelConfig>,
-    /// Optional local resource ceiling tighter than the org-wide AdminPolicy.
     #[serde(default)]
     pub local_rlimits_cap: Option<RLimitOverride>,
     #[serde(default)]
-    pub mcp_servers: BTreeMap<McpServerId, HostMcpServerConfig>,
-}
-
-/// Sensitive host-local credentials loaded alongside `HostProfile`.
-/// Stays strictly in memory on the analyst node; never implements `Serialize`.
-#[derive(Debug, Clone, Default, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct HostSecrets {
-    pub pfx_password: Option<SecretString>,
-    pub model_api_keys: BTreeMap<ModelId, SecretString>,
-    pub mcp_auth_tokens: BTreeMap<McpServerId, SecretString>,
+    pub mcps: BTreeMap<McpServerId, HostMcpServerConfig>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -57,11 +56,8 @@ pub struct IdentityProfile {
 #[serde(deny_unknown_fields)]
 pub struct SandboxProfile {
     pub bwrap_bin: PathBuf,
-    /// Raw output of `bwrap --version` (stored as String to tolerate distro suffixes).
     pub bwrap_version_raw: String,
-
     pub pasta_bin: PathBuf,
-    /// Raw output of `pasta --version` (calendar/commit format, not SemVer).
     pub pasta_version_raw: String,
 
     /// Concrete feature flags verified by the startup `HostProbe`.
@@ -104,13 +100,12 @@ pub struct MultiModelAgentConfig {
     pub inherit_policy_models: bool,
 }
 
-const fn default_inherit_policy_models() -> bool { true }
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HostModelConfig {
     #[serde(default)]
     pub description: Option<String>,
+    pub max_context_size: Option<u64>,
     /// Optional local ceiling (`None` inherits AdminPolicy without risking drift conflicts).
     #[serde(default)]
     pub max_fs_access_mode: Option<FsAccessMode>,
@@ -145,4 +140,8 @@ pub enum HostMcpServerConfig {
         #[serde(default)]
         runtime_ro_dirs: Vec<PathBuf>,
     },
+}
+
+const fn default_inherit_policy_models() -> bool {
+    true
 }

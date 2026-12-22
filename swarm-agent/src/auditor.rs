@@ -12,7 +12,7 @@ use tokio::sync::oneshot;
 
 use swarm_core::config::effective::{ApiKeySource, EffectiveAuditorConfig, ResolvedUpstream};
 use swarm_core::config::host::HostSecrets;
-use swarm_core::config::jobs::{ProblemSpec, TaskSpec};
+use swarm_core::config::turns::{ProblemSpec, TaskSpec};
 use swarm_core::config::primitives::{ModelId, SecretString};
 use swarm_core::protocol::{AuditDecision, ProblemId, TaskId, TokenUsage};
 use swarm_harnesses::{FinalHarnessResult, NormalizedToolCall, ToolClassification};

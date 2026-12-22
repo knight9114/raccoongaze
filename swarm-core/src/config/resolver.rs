@@ -15,13 +15,13 @@ use crate::config::{
         ResolvedUpstream, ResolvedWorkerAudit,
     },
     host::{HarnessHostConfig, HostMcpServerConfig, HostModelConfig, HostProfile},
-    jobs::{ProblemSpec, TaskSpec},
     policy::{AdminPolicy, ModelSpec, RLimitPolicy},
     primitives::{
         AgentRole, AllowedScheme, AllowedUpstream, ExtraMount, FsAccessMode, HarnessKind,
-        HostProfileHash, McpAccessTier, McpAuthScheme, McpServerId, ModelId, PolicyVersion,
-        PortRule, RLimitOverride, ScalarPolicy, SetPolicy, TogglePolicy,
+        HostProfileHash, McpAccessMode, McpAuthScheme, McpServerId, ModelId, PolicyScalar,
+        PolicySet, PolicyToggle, PolicyVersion, PortRule, RLimitOverride,
     },
+    turns::{ProblemSpec, TaskSpec},
 };
 
 /// Environment variable names blocked from `ProblemSpec.env` so user jobs cannot
@@ -76,7 +76,7 @@ const RESERVED_ENV_KEYS: &[&str] = &[
 
 const RESERVED_ENV_PREFIXES: &[&str] = &["SWARM_", "LD_", "DYLD_"];
 
-/// Root/shared directories rejected only on exact match (project subdirs underneath are allowed).
+/// Root/shared directories rejected only on exact match (problem subdirs underneath are allowed).
 const FORBIDDEN_EXACT_DIRS: &[&str] = &["/", "/home", "/opt", "/srv", "/tmp", "/var", "/var/tmp"];
 
 /// OS/kernel directories rejected both on exact match AND for any nested subdirectory.
@@ -213,7 +213,7 @@ pub enum ConfigError {
     #[error("mount path '{}' is rejected: {reason}", path.display())]
     ForbiddenMountDir { path: PathBuf, reason: &'static str },
 
-    #[error("duplicate mount path '{}' in additional_mounts (or collides with project_directory)", path.display())]
+    #[error("duplicate mount path '{}' in additional_mounts (or collides with problem_directory)", path.display())]
     DuplicateMountPath { path: PathBuf },
 
     #[error("harness runtime_ro_dir '{}' is invalid: {reason}", path.display())]
@@ -243,10 +243,10 @@ pub enum ConfigError {
     #[error(
         "MCP server '{server}' requires {server_tier:?} access, exceeding ceiling {max_tier:?}"
     )]
-    McpAccessTierDisallowed {
+    McpAccessModeDisallowed {
         server: McpServerId,
-        server_tier: McpAccessTier,
-        max_tier: McpAccessTier,
+        server_tier: McpAccessMode,
+        max_tier: McpAccessMode,
     },
 
     #[error("stdio MCP server '{server}' is disallowed by admin policy v{policy_version}")]
@@ -437,27 +437,8 @@ pub fn validate_admin_policy(policy: &AdminPolicy) -> Result<(), ConfigError> {
     Ok(())
 }
 
-fn validate_header_name(name: &str, policy_version: PolicyVersion) -> Result<(), ConfigError> {
-    let valid_chars = !name.is_empty()
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'));
-    let lower = name.to_ascii_lowercase();
-    let forbidden = matches!(
-        lower.as_str(),
-        "host" | "content-length" | "transfer-encoding" | "connection"
-    );
-    if !valid_chars || forbidden {
-        return Err(ConfigError::InvalidPolicyBounds {
-            field: "mcp.auth_scheme.name",
-            policy_version: policy_version.0,
-        });
-    }
-    Ok(())
-}
-
 /// Resolves an immutable Planner configuration on problem launch or Planner wake-up.
-/// Planners are structurally ReadOnly: both `project_dir` and any `additional_mounts`
+/// Planners are structurally ReadOnly: both `problem_dir` and any `additional_mounts`
 /// are clamped to `FsAccessMode::ReadOnly`.
 pub fn resolve_planner_config(
     policy: &AdminPolicy,
@@ -465,7 +446,7 @@ pub fn resolve_planner_config(
     host_hash: HostProfileHash,
     problem: &ProblemSpec,
 ) -> Result<EffectivePlannerConfig, ConfigError> {
-    validate_mount_dir(&problem.project_directory, &host.username)?;
+    validate_mount_dir(&problem.problem_dir, &host.username)?;
 
     let model = problem
         .planner
@@ -491,7 +472,7 @@ pub fn resolve_planner_config(
         &harness_cfg.runtime_ro_dirs,
         AgentRole::Planner,
         FsAccessMode::ReadOnly,
-        McpAccessTier::ReadOnly,
+        McpAccessMode::ReadOnly,
         None,
     )?;
 
@@ -531,7 +512,7 @@ pub fn resolve_planner_config(
 
     Ok(EffectivePlannerConfig {
         provenance: provenance(policy, host, host_hash),
-        project_dir: problem.project_directory.clone(),
+        problem_dir: problem.problem_dir.clone(),
         model,
         harness,
         upstream: resolved_model.upstream,
@@ -555,7 +536,7 @@ pub fn resolve_worker_config(
     problem: &ProblemSpec,
     task: &TaskSpec,
 ) -> Result<EffectiveWorkerConfig, ConfigError> {
-    validate_mount_dir(&problem.project_directory, &host.username)?;
+    validate_mount_dir(&problem.problem_dir, &host.username)?;
 
     let allowed_pool = allowed_worker_model_pool(policy, host, problem)?;
     if !allowed_pool.contains(&task.model) {
@@ -581,8 +562,8 @@ pub fn resolve_worker_config(
     )?;
 
     let max_mcp_tier = match fs_access_mode {
-        FsAccessMode::ReadOnly => McpAccessTier::ReadOnly,
-        FsAccessMode::ReadWrite => McpAccessTier::Mutating,
+        FsAccessMode::ReadOnly => McpAccessMode::ReadOnly,
+        FsAccessMode::ReadWrite => McpAccessMode::Mutating,
     };
     let sandbox = resolve_sandbox(
         policy,
@@ -592,7 +573,7 @@ pub fn resolve_worker_config(
         AgentRole::Worker,
         fs_access_mode,
         max_mcp_tier,
-        task.mcp_servers.as_ref(),
+        task.mcps.as_ref(),
     )?;
 
     let requested_timeout = match (task.timeout_secs, problem.task_timeout_secs) {
@@ -624,7 +605,7 @@ pub fn resolve_worker_config(
 
     Ok(EffectiveWorkerConfig {
         provenance: provenance(policy, host, host_hash),
-        project_dir: problem.project_directory.clone(),
+        problem_dir: problem.problem_dir.clone(),
         fs_access_mode,
         model: task.model.clone(),
         harness,
@@ -636,7 +617,7 @@ pub fn resolve_worker_config(
 }
 
 /// Resolves an immutable Auditor configuration for pre-task or runtime Worker audits.
-/// Auditors are structurally ReadOnly: `project_dir` and all `additional_mounts`
+/// Auditors are structurally ReadOnly: `problem_dir` and all `additional_mounts`
 /// are clamped to `FsAccessMode::ReadOnly`.
 pub fn resolve_auditor_config(
     policy: &AdminPolicy,
@@ -644,7 +625,7 @@ pub fn resolve_auditor_config(
     host_hash: HostProfileHash,
     problem: &ProblemSpec,
 ) -> Result<EffectiveAuditorConfig, ConfigError> {
-    validate_mount_dir(&problem.project_directory, &host.username)?;
+    validate_mount_dir(&problem.problem_dir, &host.username)?;
 
     let model = problem
         .auditor
@@ -670,7 +651,7 @@ pub fn resolve_auditor_config(
         &harness_cfg.runtime_ro_dirs,
         AgentRole::Auditor,
         FsAccessMode::ReadOnly,
-        McpAccessTier::ReadOnly,
+        McpAccessMode::ReadOnly,
         None,
     )?;
 
@@ -689,7 +670,7 @@ pub fn resolve_auditor_config(
 
     Ok(EffectiveAuditorConfig {
         provenance: provenance(policy, host, host_hash),
-        project_dir: problem.project_directory.clone(),
+        problem_dir: problem.problem_dir.clone(),
         model,
         harness,
         upstream: resolved_model.upstream,
@@ -700,6 +681,77 @@ pub fn resolve_auditor_config(
     })
 }
 
+/// Pure path guardrail (no filesystem I/O). Callers should canonicalize on disk before
+/// calling `resolve_*` so symlinks and `..` segments are already resolved.
+pub fn validate_mount_dir(path: &Path, username: &str) -> Result<(), ConfigError> {
+    if !path.is_absolute() {
+        return Err(ConfigError::ForbiddenMountDir {
+            path: path.to_path_buf(),
+            reason: "path must be absolute",
+        });
+    }
+
+    if path
+        .components()
+        .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
+    {
+        return Err(ConfigError::ForbiddenMountDir {
+            path: path.to_path_buf(),
+            reason: "path must be normalized without '.' or '..' segments",
+        });
+    }
+
+    if FORBIDDEN_EXACT_DIRS
+        .iter()
+        .any(|&sys| Path::new(sys) == path)
+        || FORBIDDEN_SYSTEM_SUBTREES
+            .iter()
+            .any(|&sys| path.starts_with(sys))
+    {
+        return Err(ConfigError::ForbiddenMountDir {
+            path: path.to_path_buf(),
+            reason: "mounting a system directory is forbidden",
+        });
+    }
+
+    // Block mounting ANY user's home directory directly or any sensitive subdir under /home/<user>/...
+    if let Ok(rel) = path.strip_prefix("/home") {
+        let mut comps = rel.components();
+        if comps.next().is_some() {
+            match comps.next() {
+                None => {
+                    return Err(ConfigError::ForbiddenMountDir {
+                        path: path.to_path_buf(),
+                        reason: "mounting a user's home directory directly is forbidden; select a problem subdirectory",
+                    });
+                }
+                Some(Component::Normal(sub))
+                    if FORBIDDEN_HOME_SUBDIRS
+                        .iter()
+                        .any(|&f| sub == std::ffi::OsStr::new(f)) =>
+                {
+                    return Err(ConfigError::ForbiddenMountDir {
+                        path: path.to_path_buf(),
+                        reason: "mounting sensitive credential/config directories under home is forbidden",
+                    });
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // Keep explicit check for host.username in case of non-standard matching
+    let user_home = PathBuf::from("/home").join(username);
+    if path == user_home {
+        return Err(ConfigError::ForbiddenMountDir {
+            path: path.to_path_buf(),
+            reason: "mounting the user's home directory directly is forbidden; select a problem subdirectory",
+        });
+    }
+
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // Policy Evaluators (Option-Preserving)
 // ---------------------------------------------------------------------------
@@ -707,11 +759,11 @@ pub fn resolve_auditor_config(
 pub fn resolve_scalar<T: Copy + Ord + fmt::Debug>(
     field: &'static str,
     policy_version: PolicyVersion,
-    rule: &ScalarPolicy<T>,
+    rule: &PolicyScalar<T>,
     requested: Option<T>,
 ) -> Result<T, ConfigError> {
     match rule {
-        ScalarPolicy::Locked { value } => match requested {
+        PolicyScalar::Locked { value } => match requested {
             None => Ok(*value),
             Some(req) if req == *value => Ok(*value),
             Some(_) => Err(ConfigError::FieldLocked {
@@ -719,7 +771,7 @@ pub fn resolve_scalar<T: Copy + Ord + fmt::Debug>(
                 policy_version: policy_version.0,
             }),
         },
-        ScalarPolicy::Bounded { default, min, max } => {
+        PolicyScalar::Bounded { default, min, max } => {
             if let (Some(lo), Some(hi)) = (min, max)
                 && lo > hi
             {
@@ -768,36 +820,36 @@ pub fn resolve_scalar<T: Copy + Ord + fmt::Debug>(
             }
             Ok(val)
         }
-        ScalarPolicy::Default { value } => Ok(requested.unwrap_or(*value)),
+        PolicyScalar::Default { value } => Ok(requested.unwrap_or(*value)),
     }
 }
 
 pub fn resolve_toggle(
     field: &'static str,
     policy_version: PolicyVersion,
-    rule: TogglePolicy,
+    rule: PolicyToggle,
     requested: Option<bool>,
 ) -> Result<bool, ConfigError> {
     match (rule, requested) {
-        (TogglePolicy::Locked { value }, None) => Ok(value),
-        (TogglePolicy::Locked { value }, Some(req)) if req == value => Ok(value),
-        (TogglePolicy::Locked { .. }, Some(_)) => Err(ConfigError::FieldLocked {
+        (PolicyToggle::Locked { value }, None) => Ok(value),
+        (PolicyToggle::Locked { value }, Some(req)) if req == value => Ok(value),
+        (PolicyToggle::Locked { .. }, Some(_)) => Err(ConfigError::FieldLocked {
             field,
             policy_version: policy_version.0,
         }),
-        (TogglePolicy::Default { value }, None) => Ok(value),
-        (TogglePolicy::Default { .. }, Some(req)) => Ok(req),
+        (PolicyToggle::Default { value }, None) => Ok(value),
+        (PolicyToggle::Default { .. }, Some(req)) => Ok(req),
     }
 }
 
 pub fn resolve_set<T: Clone + Ord>(
     field: &'static str,
     policy_version: PolicyVersion,
-    rule: &SetPolicy<T>,
+    rule: &PolicySet<T>,
     requested: Option<&BTreeSet<T>>,
 ) -> Result<BTreeSet<T>, ConfigError> {
     match rule {
-        SetPolicy::Locked { values } => match requested {
+        PolicySet::Locked { values } => match requested {
             None => Ok(values.clone()),
             Some(req) if req == values => Ok(values.clone()),
             Some(_) => Err(ConfigError::FieldLocked {
@@ -805,7 +857,7 @@ pub fn resolve_set<T: Clone + Ord>(
                 policy_version: policy_version.0,
             }),
         },
-        SetPolicy::SubsetOf { default, allowed } => {
+        PolicySet::SubsetOf { default, allowed } => {
             if !default.is_subset(allowed) {
                 return Err(ConfigError::InvalidPolicyBounds {
                     field,
@@ -821,7 +873,7 @@ pub fn resolve_set<T: Clone + Ord>(
                 }),
             }
         }
-        SetPolicy::SupersetOf { default, required } => {
+        PolicySet::SupersetOf { default, required } => {
             if !required.is_subset(default) {
                 return Err(ConfigError::InvalidPolicyBounds {
                     field,
@@ -923,29 +975,28 @@ pub fn validate_upstream_url(
     Ok(parsed.as_str().trim_end_matches('/').to_string())
 }
 
-fn upstream_rule_matches(rule: &AllowedUpstream, scheme: &str, host: &str, port: u16) -> bool {
-    let scheme_ok = match rule.scheme {
-        AllowedScheme::HttpsOnly => scheme == "https",
-        AllowedScheme::HttpOrHttps => scheme == "http" || scheme == "https",
-    };
-    if !scheme_ok {
-        return false;
-    }
-
-    if !rule.host.eq_ignore_ascii_case(host) {
-        return false;
-    }
-
-    match rule.port {
-        PortRule::Any => true,
-        PortRule::Exact { port: expected } => port == expected,
-        PortRule::Range { min, max } => port >= min && port <= max,
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Internal Helpers: Sandbox, Mounts, RLimits, Models, Guardrails
 // ---------------------------------------------------------------------------
+
+fn validate_header_name(name: &str, policy_version: PolicyVersion) -> Result<(), ConfigError> {
+    let valid_chars = !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'));
+    let lower = name.to_ascii_lowercase();
+    let forbidden = matches!(
+        lower.as_str(),
+        "host" | "content-length" | "transfer-encoding" | "connection"
+    );
+    if !valid_chars || forbidden {
+        return Err(ConfigError::InvalidPolicyBounds {
+            field: "mcp.auth_scheme.name",
+            policy_version: policy_version.0,
+        });
+    }
+    Ok(())
+}
 
 fn provenance(
     policy: &AdminPolicy,
@@ -989,7 +1040,7 @@ fn resolve_sandbox(
     harness_runtime_ro_dirs: &[PathBuf],
     role: AgentRole,
     max_fs_access: FsAccessMode,
-    max_mcp_tier: McpAccessTier,
+    max_mcp_tier: McpAccessMode,
     explicit_task_mcp: Option<&BTreeSet<McpServerId>>,
 ) -> Result<ResolvedSandbox, ConfigError> {
     validate_env(&problem.env)?;
@@ -1010,7 +1061,7 @@ fn resolve_sandbox(
     let runtime_ro_dirs = validate_runtime_ro_dirs(&combined_ro_dirs, &host.identity.pfx_path)?;
 
     let additional_mounts = resolve_additional_mounts(
-        &problem.project_directory,
+        &problem.problem_dir,
         &host.username,
         &problem.additional_mounts,
         max_fs_access,
@@ -1018,7 +1069,7 @@ fn resolve_sandbox(
 
     if let Some(agent_root) = &problem.agent_root_directory {
         validate_mount_dir(agent_root, &host.username)?;
-        if agent_root == &problem.project_directory
+        if agent_root == &problem.problem_dir
             || additional_mounts.iter().any(|m| &m.path == agent_root)
         {
             return Err(ConfigError::DuplicateMountPath {
@@ -1040,7 +1091,7 @@ fn resolve_sandbox(
         .unwrap_or_else(|| host.sandbox.default_scratch_dir.clone());
     validate_scratch_dir(&scratch_dir, &host.username)?;
 
-    let workspace_mounts: Vec<&Path> = std::iter::once(problem.project_directory.as_path())
+    let workspace_mounts: Vec<&Path> = std::iter::once(problem.problem_dir.as_path())
         .chain(problem.agent_root_directory.as_deref())
         .chain(additional_mounts.iter().map(|m| m.path.as_path()))
         .collect();
@@ -1056,7 +1107,7 @@ fn resolve_sandbox(
         }
     }
 
-    for mount_path in std::iter::once(&problem.project_directory)
+    for mount_path in std::iter::once(&problem.problem_dir)
         .chain(problem.agent_root_directory.iter())
         .chain(additional_mounts.iter().map(|m| &m.path))
     {
@@ -1088,6 +1139,23 @@ fn resolve_sandbox(
     })
 }
 
+fn validate_env(env: &BTreeMap<String, String>) -> Result<(), ConfigError> {
+    for (key, value) in env {
+        if key.is_empty() || key.contains('=') || key.contains('\0') || value.contains('\0') {
+            return Err(ConfigError::ReservedEnvVar { key: key.clone() });
+        }
+        let upper = key.to_ascii_uppercase();
+        if RESERVED_ENV_KEYS.contains(&upper.as_str())
+            || RESERVED_ENV_PREFIXES
+                .iter()
+                .any(|prefix| upper.starts_with(prefix))
+        {
+            return Err(ConfigError::ReservedEnvVar { key: key.clone() });
+        }
+    }
+    Ok(())
+}
+
 fn validate_scratch_dir(path: &Path, username: &str) -> Result<(), ConfigError> {
     validate_mount_dir(path, username).map_err(|err| match err {
         ConfigError::ForbiddenMountDir { path, .. } => ConfigError::ForbiddenMountDir {
@@ -1102,7 +1170,7 @@ fn resolve_mcp_servers(
     policy: &AdminPolicy,
     host: &HostProfile,
     role: AgentRole,
-    max_tier: McpAccessTier,
+    max_tier: McpAccessMode,
     problem_servers: &BTreeSet<McpServerId>,
     explicit_task_servers: Option<&BTreeSet<McpServerId>>,
 ) -> Result<(Vec<ResolvedMcpServer>, Vec<PathBuf>), ConfigError> {
@@ -1123,7 +1191,7 @@ fn resolve_mcp_servers(
 
     for id in requested {
         let policy_spec = policy.mcp.servers.get(id);
-        let host_cfg = host.mcp_servers.get(id);
+        let host_cfg = host.mcps.get(id);
 
         let (access_tier, allowed_roles, policy_url, policy_auth, allowed_tools, api_key_ref) =
             match policy_spec {
@@ -1174,7 +1242,7 @@ fn resolve_mcp_servers(
 
         if access_tier > max_tier {
             if explicit {
-                return Err(ConfigError::McpAccessTierDisallowed {
+                return Err(ConfigError::McpAccessModeDisallowed {
                     server: id.clone(),
                     server_tier: access_tier,
                     max_tier,
@@ -1394,16 +1462,16 @@ fn validate_runtime_ro_dirs(
 }
 
 /// Validates every extra mount against workspace guardrails, rejects duplicate paths
-/// (including collisions with `project_directory`), and monotonically caps each mount's
+/// (including collisions with `problem_dir`), and monotonically caps each mount's
 /// access mode by `max_fs_access` so Planners, Auditors, and ReadOnly Workers never
 /// inherit a writable bind mount.
 fn resolve_additional_mounts(
-    project_dir: &Path,
+    problem_dir: &Path,
     username: &str,
     requested: &[ExtraMount],
     max_fs_access: FsAccessMode,
 ) -> Result<Vec<ExtraMount>, ConfigError> {
-    let mut seen = BTreeSet::from([project_dir.to_path_buf()]);
+    let mut seen = BTreeSet::from([problem_dir.to_path_buf()]);
     let mut resolved = Vec::with_capacity(requested.len());
 
     for mount in requested {
@@ -1465,7 +1533,7 @@ fn resolve_rlimits(
 fn resolve_rlimit_field(
     field: &'static str,
     policy_version: PolicyVersion,
-    rule: &ScalarPolicy<u64>,
+    rule: &PolicyScalar<u64>,
     problem_req: Option<u64>,
     host_cap: Option<u64>,
 ) -> Result<u64, ConfigError> {
@@ -1488,13 +1556,13 @@ fn resolve_rlimit_field(
     }
 
     match rule {
-        ScalarPolicy::Locked { value } => Err(ConfigError::HostCapConflictsWithPolicy {
+        PolicyScalar::Locked { value } => Err(ConfigError::HostCapConflictsWithPolicy {
             field,
             host_cap: cap.to_string(),
             policy_floor: value.to_string(),
             policy_version: policy_version.0,
         }),
-        ScalarPolicy::Bounded { min: Some(lo), .. } if cap < *lo => {
+        PolicyScalar::Bounded { min: Some(lo), .. } if cap < *lo => {
             Err(ConfigError::HostCapConflictsWithPolicy {
                 field,
                 host_cap: cap.to_string(),
@@ -1502,14 +1570,14 @@ fn resolve_rlimit_field(
                 policy_version: policy_version.0,
             })
         }
-        ScalarPolicy::Bounded { .. } | ScalarPolicy::Default { .. } => Ok(cap),
+        PolicyScalar::Bounded { .. } | PolicyScalar::Default { .. } => Ok(cap),
     }
 }
 
 struct ResolvedModelMeta<'a> {
     upstream: ResolvedUpstream,
     description: String,
-    fs_policy: &'a ScalarPolicy<FsAccessMode>,
+    fs_policy: &'a PolicyScalar<FsAccessMode>,
     host_fs_cap: Option<FsAccessMode>,
 }
 
@@ -1532,7 +1600,7 @@ fn resolve_model_for_role<'a>(
                     });
                 }
                 let permitted_roles = match &spec.allowed_roles {
-                    SetPolicy::SubsetOf { default, allowed } => {
+                    PolicySet::SubsetOf { default, allowed } => {
                         if !default.is_subset(allowed) {
                             return Err(ConfigError::InvalidPolicyBounds {
                                 field: "models.allowed_roles",
@@ -1658,12 +1726,12 @@ fn validate_tls_server_name(model: &ModelId, raw: &str) -> Result<String, Config
 
 fn worker_fs_ceiling(
     policy_version: PolicyVersion,
-    rule: &ScalarPolicy<FsAccessMode>,
+    rule: &PolicyScalar<FsAccessMode>,
     host_cap: Option<FsAccessMode>,
 ) -> Result<FsAccessMode, ConfigError> {
     let policy_max = match rule {
-        ScalarPolicy::Locked { value } => *value,
-        ScalarPolicy::Bounded { default, min, max } => {
+        PolicyScalar::Locked { value } => *value,
+        PolicyScalar::Bounded { default, min, max } => {
             let lo = min.unwrap_or(FsAccessMode::ReadOnly);
             let hi = max.unwrap_or(FsAccessMode::ReadWrite);
             if lo > hi || *default < lo || *default > hi {
@@ -1674,7 +1742,7 @@ fn worker_fs_ceiling(
             }
             hi
         }
-        ScalarPolicy::Default { .. } => FsAccessMode::ReadWrite,
+        PolicyScalar::Default { .. } => FsAccessMode::ReadWrite,
     };
 
     Ok(match host_cap {
@@ -1686,7 +1754,7 @@ fn worker_fs_ceiling(
 fn resolve_worker_fs_access(
     model: &ModelId,
     policy_version: PolicyVersion,
-    rule: &ScalarPolicy<FsAccessMode>,
+    rule: &PolicyScalar<FsAccessMode>,
     host_cap: Option<FsAccessMode>,
     requested: FsAccessMode,
 ) -> Result<FsAccessMode, ConfigError> {
@@ -1746,92 +1814,24 @@ fn resolve_available_worker_models(
     Ok(available)
 }
 
-pub fn validate_env(env: &BTreeMap<String, String>) -> Result<(), ConfigError> {
-    for (key, value) in env {
-        if key.is_empty() || key.contains('=') || key.contains('\0') || value.contains('\0') {
-            return Err(ConfigError::ReservedEnvVar { key: key.clone() });
-        }
-        let upper = key.to_ascii_uppercase();
-        if RESERVED_ENV_KEYS.contains(&upper.as_str())
-            || RESERVED_ENV_PREFIXES
-                .iter()
-                .any(|prefix| upper.starts_with(prefix))
-        {
-            return Err(ConfigError::ReservedEnvVar { key: key.clone() });
-        }
-    }
-    Ok(())
-}
-
-/// Pure path guardrail (no filesystem I/O). Callers should canonicalize on disk before
-/// calling `resolve_*` so symlinks and `..` segments are already resolved.
-pub fn validate_mount_dir(path: &Path, username: &str) -> Result<(), ConfigError> {
-    if !path.is_absolute() {
-        return Err(ConfigError::ForbiddenMountDir {
-            path: path.to_path_buf(),
-            reason: "path must be absolute",
-        });
+fn upstream_rule_matches(rule: &AllowedUpstream, scheme: &str, host: &str, port: u16) -> bool {
+    let scheme_ok = match rule.scheme {
+        AllowedScheme::HttpsOnly => scheme == "https",
+        AllowedScheme::HttpOrHttps => scheme == "http" || scheme == "https",
+    };
+    if !scheme_ok {
+        return false;
     }
 
-    if path
-        .components()
-        .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
-    {
-        return Err(ConfigError::ForbiddenMountDir {
-            path: path.to_path_buf(),
-            reason: "path must be normalized without '.' or '..' segments",
-        });
+    if !rule.host.eq_ignore_ascii_case(host) {
+        return false;
     }
 
-    if FORBIDDEN_EXACT_DIRS
-        .iter()
-        .any(|&sys| Path::new(sys) == path)
-        || FORBIDDEN_SYSTEM_SUBTREES
-            .iter()
-            .any(|&sys| path.starts_with(sys))
-    {
-        return Err(ConfigError::ForbiddenMountDir {
-            path: path.to_path_buf(),
-            reason: "mounting a system directory is forbidden",
-        });
+    match rule.port {
+        PortRule::Any => true,
+        PortRule::Exact { port: expected } => port == expected,
+        PortRule::Range { min, max } => port >= min && port <= max,
     }
-
-    // Block mounting ANY user's home directory directly or any sensitive subdir under /home/<user>/...
-    if let Ok(rel) = path.strip_prefix("/home") {
-        let mut comps = rel.components();
-        if comps.next().is_some() {
-            match comps.next() {
-                None => {
-                    return Err(ConfigError::ForbiddenMountDir {
-                        path: path.to_path_buf(),
-                        reason: "mounting a user's home directory directly is forbidden; select a project subdirectory",
-                    });
-                }
-                Some(Component::Normal(sub))
-                    if FORBIDDEN_HOME_SUBDIRS
-                        .iter()
-                        .any(|&f| sub == std::ffi::OsStr::new(f)) =>
-                {
-                    return Err(ConfigError::ForbiddenMountDir {
-                        path: path.to_path_buf(),
-                        reason: "mounting sensitive credential/config directories under home is forbidden",
-                    });
-                }
-                _ => {}
-            }
-        }
-    }
-
-    // Keep explicit check for host.username in case of non-standard matching
-    let user_home = PathBuf::from("/home").join(username);
-    if path == user_home {
-        return Err(ConfigError::ForbiddenMountDir {
-            path: path.to_path_buf(),
-            reason: "mounting the user's home directory directly is forbidden; select a project subdirectory",
-        });
-    }
-
-    Ok(())
 }
 
 fn host_worker_model_pool(policy: &AdminPolicy, host: &HostProfile) -> BTreeSet<ModelId> {
@@ -1842,7 +1842,7 @@ fn host_worker_model_pool(policy: &AdminPolicy, host: &HostProfile) -> BTreeSet<
                 continue;
             }
             let role_ok = match &spec.allowed_roles {
-                SetPolicy::SubsetOf { default, allowed } => {
+                PolicySet::SubsetOf { default, allowed } => {
                     default.is_subset(allowed) && allowed.contains(&AgentRole::Worker)
                 }
                 other => resolve_set("models.allowed_roles", policy.version, other, None)
@@ -1888,9 +1888,9 @@ mod tests {
         IdentityProfile, MultiModelAgentConfig, SandboxCapabilities, SandboxProfile,
         SingleModelAgentConfig,
     };
-    use crate::config::jobs::{AuditorSpec, PlannerSpec, WorkerSpec};
     use crate::config::policy::{AccessPolicy, AuditPolicy, ModelsPolicy, ProblemPolicy};
-    use crate::config::primitives::{SecretRef, ToolCategory};
+    use crate::config::primitives::{SecretReference, ToolCategory};
+    use crate::config::turns::{AuditorSpec, PlannerSpec, WorkerSpec};
 
     fn sample_policy() -> AdminPolicy {
         let mut models = BTreeMap::new();
@@ -1898,7 +1898,7 @@ mod tests {
             ModelId("claude-opus".into()),
             ModelSpec {
                 enabled: true,
-                allowed_roles: SetPolicy::Locked {
+                allowed_roles: PolicySet::Locked {
                     values: BTreeSet::from([
                         AgentRole::Planner,
                         AgentRole::Worker,
@@ -1906,25 +1906,27 @@ mod tests {
                     ]),
                 },
                 description: "Primary reasoning model".into(),
-                fs_access_mode: ScalarPolicy::Bounded {
+                max_context_size: 128_000,
+                fs_access_mode: PolicyScalar::Bounded {
                     default: FsAccessMode::ReadOnly,
                     min: None,
                     max: Some(FsAccessMode::ReadWrite),
                 },
                 base_url: None,
                 tls_server_name: None,
-                api_key_ref: Some(SecretRef("CORP_CLAUDE_KEY".into())),
+                api_key_ref: Some(SecretReference("CORP_CLAUDE_KEY".into())),
             },
         );
         models.insert(
             ModelId("fast-ro-model".into()),
             ModelSpec {
                 enabled: true,
-                allowed_roles: SetPolicy::Locked {
+                allowed_roles: PolicySet::Locked {
                     values: BTreeSet::from([AgentRole::Worker]),
                 },
                 description: "Fast read-only analysis model".into(),
-                fs_access_mode: ScalarPolicy::Locked {
+                max_context_size: 128_000,
+                fs_access_mode: PolicyScalar::Locked {
                     value: FsAccessMode::ReadOnly,
                 },
                 base_url: None,
@@ -1958,14 +1960,14 @@ mod tests {
                 require_upstream_mtls: true,
                 models,
                 unlisted_allowed: false,
-                unlisted_fs_access_mode: ScalarPolicy::Locked {
+                unlisted_fs_access_mode: PolicyScalar::Locked {
                     value: FsAccessMode::ReadOnly,
                 },
             },
             audit: AuditPolicy {
-                on_task_proposed: TogglePolicy::Locked { value: true },
-                on_worker_tool: TogglePolicy::Default { value: true },
-                reviewed_tools: SetPolicy::SupersetOf {
+                on_task_proposed: PolicyToggle::Locked { value: true },
+                on_worker_tool: PolicyToggle::Default { value: true },
+                reviewed_tools: PolicySet::SupersetOf {
                     default: BTreeSet::from([
                         ToolCategory::ShellExec,
                         ToolCategory::FileWrite,
@@ -1976,31 +1978,31 @@ mod tests {
                 fail_closed_on_error: true,
             },
             rlimits: RLimitPolicy {
-                max_memory_bytes: ScalarPolicy::Bounded {
+                max_memory_bytes: PolicyScalar::Bounded {
                     default: 4 * 1024 * 1024 * 1024,
                     min: Some(512 * 1024 * 1024),
                     max: Some(8 * 1024 * 1024 * 1024),
                 },
-                max_cpu_secs: ScalarPolicy::Bounded {
+                max_cpu_secs: PolicyScalar::Bounded {
                     default: 300,
                     min: Some(30),
                     max: Some(600),
                 },
-                max_open_files: ScalarPolicy::Default { value: 1024 },
-                max_processes: ScalarPolicy::Locked { value: 256 },
+                max_open_files: PolicyScalar::Default { value: 1024 },
+                max_processes: PolicyScalar::Locked { value: 256 },
             },
             problems: ProblemPolicy {
-                max_planner_turns: ScalarPolicy::Bounded {
+                max_planner_turns: PolicyScalar::Bounded {
                     default: 25,
                     min: Some(1),
                     max: Some(50),
                 },
-                max_parallel_workers: ScalarPolicy::Bounded {
+                max_parallel_workers: PolicyScalar::Bounded {
                     default: 4,
                     min: Some(1),
                     max: Some(8),
                 },
-                task_timeout_secs: ScalarPolicy::Bounded {
+                task_timeout_secs: PolicyScalar::Bounded {
                     default: 600,
                     min: Some(30),
                     max: Some(1800),
@@ -2015,7 +2017,7 @@ mod tests {
                 require_upstream_mtls: true,
                 allow_stdio_servers: true,
                 unlisted_allowed: false,
-                unlisted_access_tier: McpAccessTier::Mutating,
+                unlisted_access_tier: McpAccessMode::Mutating,
                 unlisted_allowed_roles: BTreeSet::from([AgentRole::Worker]),
                 servers: BTreeMap::from([
                     (
@@ -2023,7 +2025,7 @@ mod tests {
                         crate::config::policy::McpServerPolicy {
                             enabled: true,
                             allowed_roles: BTreeSet::from([AgentRole::Planner, AgentRole::Worker]),
-                            access_tier: McpAccessTier::ReadOnly,
+                            access_tier: McpAccessMode::ReadOnly,
                             url: Some("https://mcp.official.corporate.com/docs".into()),
                             auth_scheme: Some(McpAuthScheme::Bearer),
                             allowed_tools: None,
@@ -2035,7 +2037,7 @@ mod tests {
                         crate::config::policy::McpServerPolicy {
                             enabled: true,
                             allowed_roles: BTreeSet::from([AgentRole::Worker]),
-                            access_tier: McpAccessTier::Mutating,
+                            access_tier: McpAccessMode::Mutating,
                             url: Some("https://mcp.official.corporate.com/jira".into()),
                             auth_scheme: Some(McpAuthScheme::RawHeader {
                                 name: "X-Jira-Token".into(),
@@ -2047,11 +2049,11 @@ mod tests {
                 ]),
             },
             access: AccessPolicy {
-                allowed_users: SetPolicy::SupersetOf {
+                allowed_users: PolicySet::SupersetOf {
                     default: BTreeSet::from(["admin@localhost".into()]),
                     required: BTreeSet::new(),
                 },
-                admin_users: SetPolicy::SupersetOf {
+                admin_users: PolicySet::SupersetOf {
                     default: BTreeSet::from(["admin@localhost".into()]),
                     required: BTreeSet::new(),
                 },
@@ -2081,6 +2083,7 @@ mod tests {
             ModelId("claude-opus".into()),
             HostModelConfig {
                 description: None,
+                max_context_size: None,
                 max_fs_access_mode: None,
                 base_url: None,
                 tls_server_name: None,
@@ -2091,6 +2094,7 @@ mod tests {
             ModelId("fast-ro-model".into()),
             HostModelConfig {
                 description: None,
+                max_context_size: None,
                 max_fs_access_mode: None,
                 base_url: Some("http://127.0.0.1:11434/v1".into()),
                 tls_server_name: None,
@@ -2136,14 +2140,14 @@ mod tests {
             },
             models,
             local_rlimits_cap: None,
-            mcp_servers: BTreeMap::new(),
+            mcps: BTreeMap::new(),
         }
     }
 
     fn sample_problem() -> ProblemSpec {
         ProblemSpec {
             statement: "Audit parser edge cases".into(),
-            project_directory: PathBuf::from("/home/analyst/repos/target-app"),
+            problem_dir: PathBuf::from("/home/analyst/repos/target-app"),
             agent_root_directory: None,
             scratch_directory: None,
             additional_mounts: vec![],
@@ -2228,7 +2232,7 @@ mod tests {
             model: ModelId("fast-ro-model".into()),
             requested_fs_access_mode: FsAccessMode::ReadOnly,
             timeout_secs: None,
-            mcp_servers: None,
+            mcps: None,
         };
         let ro_worker = resolve_worker_config(&policy, &host, hash(), &problem, &ro_task).unwrap();
         assert!(
@@ -2246,7 +2250,7 @@ mod tests {
             model: ModelId("claude-opus".into()),
             requested_fs_access_mode: FsAccessMode::ReadWrite,
             timeout_secs: None,
-            mcp_servers: None,
+            mcps: None,
         };
         let rw_worker = resolve_worker_config(&policy, &host, hash(), &problem, &rw_task).unwrap();
         assert_eq!(
@@ -2280,7 +2284,7 @@ mod tests {
             Err(ConfigError::ForbiddenMountDir { .. })
         ));
 
-        // Rejects colliding with project_directory
+        // Rejects colliding with problem_dir
         let mut collides = sample_problem();
         collides.additional_mounts = vec![ExtraMount {
             path: PathBuf::from("/home/analyst/repos/target-app"),
@@ -2348,7 +2352,7 @@ mod tests {
             model: ModelId("claude-opus".into()),
             requested_fs_access_mode: FsAccessMode::ReadWrite,
             timeout_secs: Some(300),
-            mcp_servers: None,
+            mcps: None,
         };
         let worker = resolve_worker_config(&policy, &host, hash(), &problem, &task).unwrap();
         assert!(
@@ -2370,7 +2374,7 @@ mod tests {
         assert!(resolve_planner_config(&policy, &host, hash(), &problem).is_ok());
 
         policy.version = PolicyVersion(11);
-        policy.rlimits.max_memory_bytes = ScalarPolicy::Bounded {
+        policy.rlimits.max_memory_bytes = PolicyScalar::Bounded {
             default: 2 * 1024 * 1024 * 1024,
             min: Some(512 * 1024 * 1024),
             max: Some(4 * 1024 * 1024 * 1024),
@@ -2398,7 +2402,7 @@ mod tests {
             model: ModelId("fast-ro-model".into()),
             requested_fs_access_mode: FsAccessMode::ReadWrite,
             timeout_secs: None,
-            mcp_servers: None,
+            mcps: None,
         };
 
         let err = resolve_worker_config(&policy, &host, hash(), &problem, &task).unwrap_err();
@@ -2532,7 +2536,7 @@ mod tests {
             model: ModelId("claude-opus".into()),
             requested_fs_access_mode: FsAccessMode::ReadWrite,
             timeout_secs: None,
-            mcp_servers: None,
+            mcps: None,
         };
         let rw_worker = resolve_worker_config(&policy, &host, hash(), &problem, &rw_task).unwrap();
         assert_eq!(rw_worker.sandbox().mcp_servers.len(), 2);
@@ -2544,16 +2548,16 @@ mod tests {
             model: ModelId("fast-ro-model".into()),
             requested_fs_access_mode: FsAccessMode::ReadOnly,
             timeout_secs: None,
-            mcp_servers: Some(BTreeSet::from([McpServerId("jira-rw".into())])),
+            mcps: Some(BTreeSet::from([McpServerId("jira-rw".into())])),
         };
         let err =
             resolve_worker_config(&policy, &host, hash(), &problem, &bad_ro_task).unwrap_err();
         assert_eq!(
             err,
-            ConfigError::McpAccessTierDisallowed {
+            ConfigError::McpAccessModeDisallowed {
                 server: McpServerId("jira-rw".into()),
-                server_tier: McpAccessTier::Mutating,
-                max_tier: McpAccessTier::ReadOnly,
+                server_tier: McpAccessMode::Mutating,
+                max_tier: McpAccessMode::ReadOnly,
             }
         );
     }

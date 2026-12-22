@@ -9,7 +9,7 @@ use serde::Deserialize;
 use swarm_core::config::policy::{AdminPolicy, ModelSpec};
 use swarm_core::config::primitives::{
     AgentRole, AllowedScheme, AllowedUpstream, FsAccessMode, ModelId, PolicyVersion, PortRule,
-    ScalarPolicy, SecretRef, SetPolicy,
+    PolicyScalar, SecretReference, PolicySet,
 };
 use swarm_store::{PolicyVersionSummary, SwarmStore};
 
@@ -341,10 +341,10 @@ pub async fn upsert_model_ui<S: SwarmStore>(
     }
 
     let fs_access_mode = match form.max_fs_mode.as_str() {
-        "read_only" => ScalarPolicy::Locked {
+        "read_only" => PolicyScalar::Locked {
             value: FsAccessMode::ReadOnly,
         },
-        "read_write" => ScalarPolicy::Bounded {
+        "read_write" => PolicyScalar::Bounded {
             default: FsAccessMode::ReadOnly,
             min: Some(FsAccessMode::ReadOnly),
             max: Some(FsAccessMode::ReadWrite),
@@ -370,12 +370,13 @@ pub async fn upsert_model_ui<S: SwarmStore>(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(|s| SecretRef(s.to_string()));
+        .map(|s| SecretReference(s.to_string()));
 
     let spec = ModelSpec {
         enabled: form.enabled.is_some(),
-        allowed_roles: SetPolicy::Locked { values: roles },
+        allowed_roles: PolicySet::Locked { values: roles },
         description: form.description.trim().to_string(),
+        max_context_size: 1_000_000, // TODO: add form value
         fs_access_mode,
         base_url,
         tls_server_name: None,
@@ -439,17 +440,17 @@ pub async fn update_limits_ui<S: SwarmStore>(
     let actor = ensure_admin_user(&state.store, &client).await?;
 
     mutate_and_publish(&state, &actor, |policy| {
-        policy.problems.max_parallel_workers = ScalarPolicy::Bounded {
+        policy.problems.max_parallel_workers = PolicyScalar::Bounded {
             default: form.max_parallel_workers_default,
             min: Some(1),
             max: Some(form.max_parallel_workers_max),
         };
-        policy.problems.max_planner_turns = ScalarPolicy::Bounded {
+        policy.problems.max_planner_turns = PolicyScalar::Bounded {
             default: form.max_planner_turns_default,
             min: Some(1),
             max: Some(form.max_planner_turns_max),
         };
-        policy.problems.task_timeout_secs = ScalarPolicy::Bounded {
+        policy.problems.task_timeout_secs = PolicyScalar::Bounded {
             default: form.task_timeout_secs_default,
             min: Some(60),
             max: Some(form.task_timeout_secs_max),
@@ -593,9 +594,9 @@ async fn load_policy_live<S: SwarmStore>(
             let roles: Vec<&str> = [AgentRole::Planner, AgentRole::Worker, AgentRole::Auditor]
                 .into_iter()
                 .filter(|r| match &spec.allowed_roles {
-                    SetPolicy::Locked { values } => values.contains(r),
-                    SetPolicy::SubsetOf { allowed, .. } => allowed.contains(r),
-                    SetPolicy::SupersetOf { default, .. } => default.contains(r),
+                    PolicySet::Locked { values } => values.contains(r),
+                    PolicySet::SubsetOf { allowed, .. } => allowed.contains(r),
+                    PolicySet::SupersetOf { default, .. } => default.contains(r),
                 })
                 .map(|r| match r {
                     AgentRole::Planner => "planner",
@@ -604,8 +605,8 @@ async fn load_policy_live<S: SwarmStore>(
                 })
                 .collect();
             let fs_label = match &spec.fs_access_mode {
-                ScalarPolicy::Locked { value } => format!("locked ({value})"),
-                ScalarPolicy::Bounded { max: Some(hi), .. } => format!("up to {hi}"),
+                PolicyScalar::Locked { value } => format!("locked ({value})"),
+                PolicyScalar::Bounded { max: Some(hi), .. } => format!("up to {hi}"),
                 _ => "read-write".into(),
             };
             ModelRow {
@@ -695,56 +696,56 @@ fn parse_upstream_form(form: &UpstreamForm) -> Result<AllowedUpstream, String> {
     Ok(AllowedUpstream { scheme, host, port })
 }
 
-fn scalar_default_max(rule: &ScalarPolicy<u64>) -> (u64, u64) {
+fn scalar_default_max(rule: &PolicyScalar<u64>) -> (u64, u64) {
     match rule {
-        ScalarPolicy::Locked { value } => (*value, *value),
-        ScalarPolicy::Bounded { default, max, .. } => (*default, max.unwrap_or(*default)),
-        ScalarPolicy::Default { value } => (*value, *value),
+        PolicyScalar::Locked { value } => (*value, *value),
+        PolicyScalar::Bounded { default, max, .. } => (*default, max.unwrap_or(*default)),
+        PolicyScalar::Default { value } => (*value, *value),
     }
 }
 
-fn effective_set_entries(rule: &SetPolicy<String>) -> Vec<String> {
+fn effective_set_entries(rule: &PolicySet<String>) -> Vec<String> {
     match rule {
-        SetPolicy::Locked { values } => values.iter().cloned().collect(),
-        SetPolicy::SubsetOf { default, .. } | SetPolicy::SupersetOf { default, .. } => {
+        PolicySet::Locked { values } => values.iter().cloned().collect(),
+        PolicySet::SubsetOf { default, .. } | PolicySet::SupersetOf { default, .. } => {
             default.iter().cloned().collect()
         }
     }
 }
 
-fn mutate_set_add(rule: &mut SetPolicy<String>, email: &str, field: &str) -> Result<(), String> {
+fn mutate_set_add(rule: &mut PolicySet<String>, email: &str, field: &str) -> Result<(), String> {
     match rule {
-        SetPolicy::SupersetOf { default, .. } => {
+        PolicySet::SupersetOf { default, .. } => {
             default.insert(email.to_string());
             Ok(())
         }
-        SetPolicy::SubsetOf { default, allowed } => {
+        PolicySet::SubsetOf { default, allowed } => {
             if !allowed.contains(email) {
                 return Err(format!("'{email}' is outside policy allowed set for {field}."));
             }
             default.insert(email.to_string());
             Ok(())
         }
-        SetPolicy::Locked { .. } => {
+        PolicySet::Locked { .. } => {
             Err(format!("access.{field} is locked by policy; publish via API to modify."))
         }
     }
 }
 
-fn mutate_set_remove(rule: &mut SetPolicy<String>, email: &str, field: &str) -> Result<(), String> {
+fn mutate_set_remove(rule: &mut PolicySet<String>, email: &str, field: &str) -> Result<(), String> {
     match rule {
-        SetPolicy::SupersetOf { default, required } => {
+        PolicySet::SupersetOf { default, required } => {
             if required.contains(email) {
                 return Err(format!("'{email}' is in required {field} and cannot be removed."));
             }
             default.remove(email);
             Ok(())
         }
-        SetPolicy::SubsetOf { default, .. } => {
+        PolicySet::SubsetOf { default, .. } => {
             default.remove(email);
             Ok(())
         }
-        SetPolicy::Locked { .. } => {
+        PolicySet::Locked { .. } => {
             Err(format!("access.{field} is locked by policy; publish via API to modify."))
         }
     }

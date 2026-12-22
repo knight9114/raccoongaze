@@ -7,7 +7,7 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
 use swarm_core::config::effective::{AvailableWorkerModel, PlannerCapabilities};
-use swarm_core::config::jobs::{ProblemSpec, TaskSpec};
+use swarm_core::config::turns::{ProblemSpec, TaskSpec};
 use swarm_core::config::primitives::{FsAccessMode, McpServerId, ModelId};
 use swarm_core::protocol::{AuditDecision, PlannerDecision, PlannerOutput, TaskId};
 use swarm_core::state::PlannerInboxItem;
@@ -370,7 +370,7 @@ pub fn parse_planner_output(res: &FinalHarnessResult) -> Result<PlannerOutput, A
                     instructions: t.instructions,
                     model: t.model,
                     requested_fs_access_mode: t.requested_fs_access_mode,
-                    mcp_servers: t
+                    mcps: t
                         .mcp_servers
                         .filter(|v| !v.is_empty())
                         .map(|v| v.into_iter().collect()),
@@ -718,7 +718,7 @@ mod tests {
             PlannerDecision::Continue { new_tasks } => {
                 assert_eq!(new_tasks.len(), 1);
                 assert_eq!(new_tasks[0].timeout_secs, None);
-                assert_eq!(new_tasks[0].mcp_servers, None);
+                assert_eq!(new_tasks[0].mcps, None);
             }
             other => panic!("expected Continue, got {other:?}"),
         }

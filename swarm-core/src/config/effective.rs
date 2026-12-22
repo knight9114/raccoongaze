@@ -8,8 +8,8 @@ use serde::{Deserialize, Serialize};
 use crate::config::{
     host::{IdentityProfile, SandboxCapabilities},
     primitives::{
-        ExtraMount, FsAccessMode, HarnessKind, HostProfileHash, McpAccessTier, McpAuthScheme,
-        McpServerId, ModelId, PolicyVersion, SecretRef, ToolCategory,
+        ExtraMount, FsAccessMode, HarnessKind, HostProfileHash, McpAccessMode, McpAuthScheme,
+        McpServerId, ModelId, PolicyVersion, SecretReference, ToolCategory,
     },
 };
 
@@ -55,7 +55,7 @@ pub enum ApiKeySource {
     HostLocal,
     /// Resolve via admin-configured secret reference.
     AdminSecretRef {
-        key_ref: SecretRef,
+        key_ref: SecretReference,
     },
 }
 
@@ -76,7 +76,7 @@ pub struct ResolvedUpstream {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResolvedMcpServer {
     pub id: McpServerId,
-    pub access_tier: McpAccessTier,
+    pub access_tier: McpAccessMode,
     pub allowed_tools: Option<BTreeSet<String>>,
     pub transport: ResolvedMcpTransport,
 }
@@ -148,7 +148,7 @@ pub struct AvailableWorkerModel {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EffectivePlannerConfig {
     pub(crate) provenance: ConfigProvenance,
-    pub(crate) project_dir: PathBuf,
+    pub(crate) problem_dir: PathBuf,
     pub(crate) model: ModelId,
     pub(crate) harness: ResolvedHarness,
     pub(crate) upstream: ResolvedUpstream,
@@ -165,8 +165,8 @@ impl EffectivePlannerConfig {
     pub fn provenance(&self) -> &ConfigProvenance {
         &self.provenance
     }
-    pub fn project_dir(&self) -> &Path {
-        &self.project_dir
+    pub fn problem_dir(&self) -> &Path {
+        &self.problem_dir
     }
     pub fn model(&self) -> &ModelId {
         &self.model
@@ -216,7 +216,7 @@ pub struct ResolvedWorkerAudit {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EffectiveWorkerConfig {
     pub(crate) provenance: ConfigProvenance,
-    pub(crate) project_dir: PathBuf,
+    pub(crate) problem_dir: PathBuf,
     /// Validated against `min(policy_max, host_max)` for `self.model`.
     pub(crate) fs_access_mode: FsAccessMode,
     pub(crate) model: ModelId,
@@ -231,8 +231,8 @@ impl EffectiveWorkerConfig {
     pub fn provenance(&self) -> &ConfigProvenance {
         &self.provenance
     }
-    pub fn project_dir(&self) -> &Path {
-        &self.project_dir
+    pub fn problem_dir(&self) -> &Path {
+        &self.problem_dir
     }
     pub fn fs_access_mode(&self) -> FsAccessMode {
         self.fs_access_mode
@@ -266,7 +266,7 @@ impl EffectiveWorkerConfig {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EffectiveAuditorConfig {
     pub(crate) provenance: ConfigProvenance,
-    pub(crate) project_dir: PathBuf,
+    pub(crate) problem_dir: PathBuf,
     pub(crate) model: ModelId,
     pub(crate) harness: ResolvedHarness,
     pub(crate) upstream: ResolvedUpstream,
@@ -280,8 +280,8 @@ impl EffectiveAuditorConfig {
     pub fn provenance(&self) -> &ConfigProvenance {
         &self.provenance
     }
-    pub fn project_dir(&self) -> &Path {
-        &self.project_dir
+    pub fn problem_dir(&self) -> &Path {
+        &self.problem_dir
     }
     pub fn model(&self) -> &ModelId {
         &self.model

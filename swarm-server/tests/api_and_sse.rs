@@ -19,10 +19,10 @@ use swarm_core::config::host::{
     HarnessHostConfig, HostProfile, IdentityProfile, MultiModelAgentConfig, SandboxCapabilities,
     SandboxProfile, SingleModelAgentConfig,
 };
-use swarm_core::config::jobs::{ProblemSpec, TaskSpec};
+use swarm_core::config::turns::{ProblemSpec, TaskSpec};
 use swarm_core::config::policy::ModelSpec;
 use swarm_core::config::primitives::{
-    AgentRole, FsAccessMode, HarnessKind, ModelId, RLimitOverride, ScalarPolicy, SetPolicy,
+    AgentRole, FsAccessMode, HarnessKind, ModelId, RLimitOverride, PolicyScalar, PolicySet,
 };
 use swarm_core::protocol::{NodeId, PlannerDecision, PlannerOutput, SseEvent};
 use swarm_core::state::ProblemAggregate;
@@ -56,11 +56,12 @@ async fn start_test_server(broadcast_capacity: usize) -> TestServer {
         ModelId("claude-opus".into()),
         ModelSpec {
             enabled: true,
-            allowed_roles: SetPolicy::Locked {
+            allowed_roles: PolicySet::Locked {
                 values: BTreeSet::from([AgentRole::Planner, AgentRole::Worker, AgentRole::Auditor]),
             },
             description: "Test model".into(),
-            fs_access_mode: ScalarPolicy::Bounded {
+            max_context_size: 128_000,
+            fs_access_mode: PolicyScalar::Bounded {
                 default: FsAccessMode::ReadOnly,
                 min: Some(FsAccessMode::ReadOnly),
                 max: Some(FsAccessMode::ReadWrite),
@@ -123,7 +124,7 @@ fn sample_host_profile(hostname: &str) -> HostProfile {
                 runtime_ro_dirs: vec![],
             },
         )]),
-        mcp_servers: BTreeMap::new(),
+        mcps: BTreeMap::new(),
         planner: SingleModelAgentConfig {
             model: Some(model.clone()),
             harness: HarnessKind::Claude,
@@ -157,7 +158,7 @@ fn sample_host_profile(hostname: &str) -> HostProfile {
 fn sample_problem_spec(statement: &str) -> ProblemSpec {
     ProblemSpec {
         statement: statement.into(),
-        project_directory: PathBuf::from("/home/analyst/repo"),
+        problem_dir: PathBuf::from("/home/analyst/repo"),
         scratch_directory: None,
         agent_root_directory: None,
         additional_mounts: vec![],
@@ -328,7 +329,7 @@ async fn rest_read_and_write_endpoints_round_trip() {
         model: ModelId("claude-opus".into()),
         requested_fs_access_mode: FsAccessMode::ReadOnly,
         timeout_secs: None,
-        mcp_servers: None,
+        mcps: None,
     };
     let planner_out = PlannerOutput {
         status_messages: vec!["Dispatching check task.".into()],

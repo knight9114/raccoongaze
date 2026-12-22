@@ -9,7 +9,7 @@ use serde::de::DeserializeOwned;
 use serde_json::json;
 
 use swarm_core::config::host::{HostProfile, HostSecrets, IdentityProfile};
-use swarm_core::config::jobs::TaskSpec;
+use swarm_core::config::turns::TaskSpec;
 use swarm_core::config::policy::AdminPolicy;
 use swarm_core::config::primitives::HostProfileHash;
 use swarm_core::protocol::{NodeId, PlannerOutput, ProblemId, SseEvent, TaskId, TokenUsage};

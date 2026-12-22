@@ -6,28 +6,55 @@ use crate::config::{
         RLimitPolicy,
     },
     primitives::{
-        AgentRole, AllowedScheme, AllowedUpstream, FsAccessMode, McpAccessTier, PolicyVersion,
-        PortRule, ScalarPolicy, SetPolicy, TogglePolicy, ToolCategory,
+        AgentRole, AllowedScheme, AllowedUpstream, FsAccessMode, McpAccessMode, PolicyVersion,
+        PortRule, PolicyScalar, PolicySet, PolicyToggle, ToolCategory,
     },
 };
 
-const GIB: u64 = 1024 * 1024 * 1024;
+// ------------------------------------------------------------------------
+//  Constants
+// ------------------------------------------------------------------------
 
-// Virtual address space (RLIMIT_AS), not physical RAM.
-// Node 24's undici/llhttp reserves ~10 GiB of PROT_NONE Wasm guard pages
-// on top of V8's 4 GiB pointer-compression cage.
+const MIB: u64 = 1024 * 1024;
+const GIB: u64 = 1024 * MIB;
+const MINUTE: u64 = 60;
+const HOUR: u64 = 60 * MINUTE;
+
 pub const DEFAULT_MAX_MEMORY_BYTES: u64 = 64 * GIB;
-pub const MIN_MAX_MEMORY_BYTES: u64 = 512 * 1024 * 1024; // 512 MiB
+pub const MIN_MAX_MEMORY_BYTES: u64 = 512 * MIB;
 pub const MAX_MAX_MEMORY_BYTES: u64 = 128 * GIB;
 
-// Multi-hour timeout bounds for large models, slow auditors, and deep tasks.
-pub const DEFAULT_TASK_TIMEOUT_SECS: u64 = 2 * 60 * 60; // 2 hours
-pub const MIN_TASK_TIMEOUT_SECS: u64 = 60; // 1 minute
-pub const MAX_TASK_TIMEOUT_SECS: u64 = 12 * 60 * 60; // 12 hours
+pub const DEFAULT_MAX_CPU_SECS: u64 = 4 * HOUR;
+pub const MIN_MAX_CPU_SECS: u64 = 30;
+pub const MAX_MAX_CPU_SECS: u64 = 10 * HOUR;
 
-pub const DEFAULT_PLANNER_TIMEOUT_SECS: u64 = 2 * 60 * 60; // 2 hours
-pub const MIN_PLANNER_TIMEOUT_SECS: u64 = 60; // 1 minute
-pub const MAX_PLANNER_TIMEOUT_SECS: u64 = 12 * 60 * 60; // 12 hours
+pub const DEFAULT_MAX_OPEN_FILES: u64 = 2048;
+pub const MIN_MAX_OPEN_FILES: u64 = 128;
+pub const MAX_MAX_OPEN_FILES: u64 = 8192;
+
+pub const DEFAULT_MAX_PROCESSES: u64 = 2048;
+pub const MIN_MAX_PROCESSES: u64 = 64;
+pub const MAX_MAX_PROCESSES: u64 = 8192;
+
+pub const DEFAULT_MAX_PLANNER_TURNS: u64 = 20;
+pub const MIN_MAX_PLANNER_TURNS: u64 = 1;
+pub const MAX_MAX_PLANNER_TURNS: u64 = 50;
+
+pub const DEFAULT_MAX_PARALLEL_WORKERS: u64 = 4;
+pub const MIN_MAX_PARALLEL_WORKERS: u64 = 1;
+pub const MAX_MAX_PARALLEL_WORKERS: u64 = 8;
+
+pub const DEFAULT_TASK_TIMEOUT_SECS: u64 = 2 * HOUR;
+pub const MIN_TASK_TIMEOUT_SECS: u64 = 1 * MINUTE;
+pub const MAX_TASK_TIMEOUT_SECS: u64 = 12 * HOUR;
+
+pub const DEFAULT_PLANNER_TIMEOUT_SECS: u64 = 2 * HOUR;
+pub const MIN_PLANNER_TIMEOUT_SECS: u64 = 1 * MINUTE;
+pub const MAX_PLANNER_TIMEOUT_SECS: u64 = 12 * HOUR;
+
+// ------------------------------------------------------------------------
+//  Bootstrap
+// ------------------------------------------------------------------------
 
 /// Generates a fail-closed seed `AdminPolicy` v1 for bootstrapping an empty database.
 /// Admins should add their organization's models and corporate upstream host via the UI/CLI.
@@ -80,14 +107,14 @@ pub fn bootstrap_admin_policy(default_base_url: impl Into<String>) -> AdminPolic
             require_upstream_mtls: true,
             models: BTreeMap::new(),
             unlisted_allowed: false,
-            unlisted_fs_access_mode: ScalarPolicy::Locked {
+            unlisted_fs_access_mode: PolicyScalar::Locked {
                 value: FsAccessMode::ReadOnly,
             },
         },
         audit: AuditPolicy {
-            on_task_proposed: TogglePolicy::Locked { value: true },
-            on_worker_tool: TogglePolicy::Locked { value: true },
-            reviewed_tools: SetPolicy::SupersetOf {
+            on_task_proposed: PolicyToggle::Locked { value: true },
+            on_worker_tool: PolicyToggle::Locked { value: true },
+            reviewed_tools: PolicySet::SupersetOf {
                 default: BTreeSet::from([
                     ToolCategory::ShellExec,
                     ToolCategory::FileWrite,
@@ -105,39 +132,39 @@ pub fn bootstrap_admin_policy(default_base_url: impl Into<String>) -> AdminPolic
             fail_closed_on_error: true,
         },
         rlimits: RLimitPolicy {
-            max_memory_bytes: ScalarPolicy::Bounded {
+            max_memory_bytes: PolicyScalar::Bounded {
                 default: DEFAULT_MAX_MEMORY_BYTES,
                 min: Some(MIN_MAX_MEMORY_BYTES),
                 max: Some(MAX_MAX_MEMORY_BYTES),
             },
-            max_cpu_secs: ScalarPolicy::Bounded {
-                default: 14400,
-                min: Some(30),
-                max: Some(36000),
+            max_cpu_secs: PolicyScalar::Bounded {
+                default: DEFAULT_MAX_CPU_SECS,
+                min: Some(MIN_MAX_CPU_SECS),
+                max: Some(MAX_MAX_CPU_SECS),
             },
-            max_open_files: ScalarPolicy::Bounded {
-                default: 4096,
-                min: Some(128),
-                max: Some(8192),
+            max_open_files: PolicyScalar::Bounded {
+                default: DEFAULT_MAX_OPEN_FILES,
+                min: Some(MIN_MAX_OPEN_FILES),
+                max: Some(MAX_MAX_OPEN_FILES),
             },
-            max_processes: ScalarPolicy::Bounded {
-                default: 2048,
-                min: Some(64),
-                max: Some(8192),
+            max_processes: PolicyScalar::Bounded {
+                default: DEFAULT_MAX_PROCESSES,
+                min: Some(MIN_MAX_PROCESSES),
+                max: Some(MAX_MAX_PROCESSES),
             },
         },
         problems: ProblemPolicy {
-            max_planner_turns: ScalarPolicy::Bounded {
-                default: 20,
-                min: Some(1),
-                max: Some(50),
+            max_planner_turns: PolicyScalar::Bounded {
+                default: DEFAULT_MAX_PLANNER_TURNS,
+                min: Some(MIN_MAX_PLANNER_TURNS),
+                max: Some(MAX_MAX_PLANNER_TURNS),
             },
-            max_parallel_workers: ScalarPolicy::Bounded {
-                default: 4,
-                min: Some(1),
-                max: Some(8),
+            max_parallel_workers: PolicyScalar::Bounded {
+                default: DEFAULT_MAX_PARALLEL_WORKERS,
+                min: Some(MIN_MAX_PARALLEL_WORKERS),
+                max: Some(MAX_MAX_PARALLEL_WORKERS),
             },
-            task_timeout_secs: ScalarPolicy::Bounded {
+            task_timeout_secs: PolicyScalar::Bounded {
                 default: DEFAULT_TASK_TIMEOUT_SECS,
                 min: Some(MIN_TASK_TIMEOUT_SECS),
                 max: Some(MAX_TASK_TIMEOUT_SECS),
@@ -148,18 +175,18 @@ pub fn bootstrap_admin_policy(default_base_url: impl Into<String>) -> AdminPolic
             require_upstream_mtls: true,
             allow_stdio_servers: false,
             unlisted_allowed: false,
-            unlisted_access_tier: McpAccessTier::Mutating,
+            unlisted_access_tier: McpAccessMode::Mutating,
             unlisted_allowed_roles: BTreeSet::from([AgentRole::Worker]),
             servers: BTreeMap::new(),
         },
         access: AccessPolicy {
-            allowed_users: SetPolicy::SupersetOf {
-                default: BTreeSet::from(["admin@localhost".to_string()]),
+            allowed_users: PolicySet::SupersetOf {
+                default: BTreeSet::new(),
                 required: BTreeSet::new(),
             },
-            admin_users: SetPolicy::SupersetOf {
+            admin_users: PolicySet::SupersetOf {
                 // TODO: update with actual admin creds
-                default: BTreeSet::from(["admin@localhost".to_string()]),
+                default: BTreeSet::new(),
                 required: BTreeSet::new(),
             },
         },

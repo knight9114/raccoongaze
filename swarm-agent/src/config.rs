@@ -79,6 +79,8 @@ pub struct HostModelFile {
     #[serde(default)]
     pub description: Option<String>,
     #[serde(default)]
+    pub max_context_size: Option<u64>,
+    #[serde(default)]
     pub max_fs_access_mode: Option<FsAccessMode>,
     #[serde(default)]
     pub base_url: Option<String>,
@@ -208,6 +210,7 @@ impl HostConfigFile {
                 id,
                 HostModelConfig {
                     description: cfg.description,
+                    max_context_size: cfg.max_context_size,
                     max_fs_access_mode: cfg.max_fs_access_mode,
                     base_url: cfg.base_url,
                     tls_server_name: cfg.tls_server_name,
@@ -262,7 +265,7 @@ impl HostConfigFile {
                 pfx_path: self.identity.pfx_path,
             },
             harnesses: self.harnesses,
-            mcp_servers,
+            mcps: mcp_servers,
             planner: self.planner,
             worker: self.worker,
             auditor: self.auditor,

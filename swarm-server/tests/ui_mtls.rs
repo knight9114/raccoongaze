@@ -18,7 +18,7 @@ use swarm_core::config::host::{
 };
 use swarm_core::config::policy::ModelSpec;
 use swarm_core::config::primitives::{
-    AgentRole, FsAccessMode, HarnessKind, ModelId, ScalarPolicy, SetPolicy,
+    AgentRole, FsAccessMode, HarnessKind, ModelId, PolicyScalar, PolicySet,
 };
 use swarm_core::protocol::{NodeId, ProblemId};
 use swarm_server::build_app;
@@ -114,11 +114,11 @@ async fn seed_store_and_node(store: &SqliteStore, ca_path: PathBuf, key_path: Pa
     let admin = "admin@localhost".to_string();
     let mut policy = bootstrap_admin_policy("http://127.0.0.1:8080/v1");
     policy.models.require_upstream_mtls = false;
-    policy.access.allowed_users = SetPolicy::SupersetOf {
+    policy.access.allowed_users = PolicySet::SupersetOf {
         default: BTreeSet::from([admin.clone()]),
         required: BTreeSet::new(),
     };
-    policy.access.admin_users = SetPolicy::SupersetOf {
+    policy.access.admin_users = PolicySet::SupersetOf {
         default: BTreeSet::from([admin]),
         required: BTreeSet::new(),
     };
@@ -126,11 +126,12 @@ async fn seed_store_and_node(store: &SqliteStore, ca_path: PathBuf, key_path: Pa
         ModelId("inkling-2-mini".into()),
         ModelSpec {
             enabled: true,
-            allowed_roles: SetPolicy::Locked {
+            allowed_roles: PolicySet::Locked {
                 values: BTreeSet::from([AgentRole::Planner, AgentRole::Worker, AgentRole::Auditor]),
             },
             description: "Local test model".into(),
-            fs_access_mode: ScalarPolicy::Bounded {
+            max_context_size: 128_000,
+            fs_access_mode: PolicyScalar::Bounded {
                 default: FsAccessMode::ReadOnly,
                 min: Some(FsAccessMode::ReadOnly),
                 max: Some(FsAccessMode::ReadWrite),
@@ -156,7 +157,7 @@ async fn seed_store_and_node(store: &SqliteStore, ca_path: PathBuf, key_path: Pa
                 runtime_ro_dirs: vec![],
             },
         )]),
-        mcp_servers: BTreeMap::new(),
+        mcps: BTreeMap::new(),
         planner: SingleModelAgentConfig {
             model: Some(ModelId("inkling-2-mini".into())),
             harness: HarnessKind::Pi,

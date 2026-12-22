@@ -8,6 +8,10 @@ use crate::{
     protocol::{MessageId, NodeId, ProblemId, TaskId},
 };
 
+// ------------------------------------------------------------------------
+//  Problem States
+// ------------------------------------------------------------------------
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProblemAggregate {
     pub id: ProblemId,
@@ -63,6 +67,25 @@ pub enum PlannerInboxItem {
     TaskOutcome { task_id: TaskId },
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProposedTask {
+    pub id: TaskId,
+    pub role: String,
+    pub model: ModelId,
+    pub requested_fs_access: FsAccessMode,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PlannerTurnOutcome {
+    Continue { new_tasks: Vec<ProposedTask> },
+    Suspend { message_id: MessageId },
+    Finish { message_id: MessageId },
+}
+
+// ------------------------------------------------------------------------
+//  Task States
+// ------------------------------------------------------------------------
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskRecord {
     pub id: TaskId,
@@ -103,21 +126,9 @@ pub enum TaskFailureReason {
     ExecutionFailed { error: String },
 }
 
-/// Lightweight task descriptor extracted from `PlannerOutput` after assigning a `TaskId`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ProposedTask {
-    pub id: TaskId,
-    pub role: String,
-    pub model: ModelId,
-    pub requested_fs_access: FsAccessMode,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum PlannerTurnOutcome {
-    Continue { new_tasks: Vec<ProposedTask> },
-    Suspend { message_id: MessageId },
-    Finish { message_id: MessageId },
-}
+// ------------------------------------------------------------------------
+//  Events
+// ------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProblemEvent {

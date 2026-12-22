@@ -8,10 +8,10 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{Html, IntoResponse, Response};
 use serde::Deserialize;
 
-use swarm_core::config::jobs::{PlannerSpec, ProblemSpec, WorkerSpec};
+use swarm_core::config::turns::{PlannerSpec, ProblemSpec, WorkerSpec};
 use swarm_core::config::policy::AdminPolicy;
 use swarm_core::config::primitives::{
-    AgentRole, ModelId, RLimitOverride, ScalarPolicy, SetPolicy,
+    AgentRole, ModelId, RLimitOverride, PolicyScalar, PolicySet,
 };
 use swarm_core::protocol::{NodeId, ProblemId, TaskId};
 use swarm_core::state::{PlannerStatus, ProblemEvent, ProblemStatus};
@@ -363,7 +363,7 @@ pub async fn create_problem_ui<S: SwarmStore>(
 
     let spec = ProblemSpec {
         statement,
-        project_directory: PathBuf::from(project_directory.trim()),
+        problem_dir: PathBuf::from(project_directory.trim()),
         agent_root_directory: None,
         scratch_directory: None,
         additional_mounts: vec![],
@@ -774,7 +774,7 @@ fn build_problem_live_data(view: &ProblemDetailView, banner: Option<Banner>) -> 
         planner_label,
         can_cancel,
         statement: view.spec.statement.clone(),
-        project_directory: view.spec.project_directory.display().to_string(),
+        project_directory: view.spec.problem_dir.display().to_string(),
         messages,
         tasks,
         audit_events,
@@ -815,13 +815,13 @@ fn compute_node_model_options(
     }
 }
 
-fn role_permitted_by_set(rule: &SetPolicy<AgentRole>, role: AgentRole) -> bool {
+fn role_permitted_by_set(rule: &PolicySet<AgentRole>, role: AgentRole) -> bool {
     match rule {
-        SetPolicy::Locked { values } => values.contains(&role),
-        SetPolicy::SubsetOf { default, allowed } => {
+        PolicySet::Locked { values } => values.contains(&role),
+        PolicySet::SubsetOf { default, allowed } => {
             default.contains(&role) || allowed.contains(&role)
         }
-        SetPolicy::SupersetOf { default, required } => {
+        PolicySet::SupersetOf { default, required } => {
             default.contains(&role) || required.contains(&role)
         }
     }
@@ -837,16 +837,16 @@ fn legal_models_for_role(policy: &AdminPolicy, role: AgentRole) -> Vec<String> {
         .collect()
 }
 
-fn scalar_limit_hint(rule: &ScalarPolicy<u64>, unit: &str) -> ScalarLimitHint {
+fn scalar_limit_hint(rule: &PolicyScalar<u64>, unit: &str) -> ScalarLimitHint {
     match rule {
-        ScalarPolicy::Locked { value } => ScalarLimitHint {
+        PolicyScalar::Locked { value } => ScalarLimitHint {
             default: *value,
             min: Some(*value),
             max: Some(*value),
             locked: true,
             bounds_label: format!("Locked at {value}{unit}"),
         },
-        ScalarPolicy::Bounded { default, min, max } => {
+        PolicyScalar::Bounded { default, min, max } => {
             let bounds_label = match (min, max) {
                 (Some(lo), Some(hi)) => {
                     format!("Default: {default}{unit} (min {lo}{unit}, max {hi}{unit})")
@@ -863,7 +863,7 @@ fn scalar_limit_hint(rule: &ScalarPolicy<u64>, unit: &str) -> ScalarLimitHint {
                 bounds_label,
             }
         }
-        ScalarPolicy::Default { value } => ScalarLimitHint {
+        PolicyScalar::Default { value } => ScalarLimitHint {
             default: *value,
             min: None,
             max: None,

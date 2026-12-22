@@ -14,7 +14,7 @@ use crate::config::primitives::{
 #[serde(deny_unknown_fields)]
 pub struct ProblemSpec {
     pub statement: String,
-    pub project_directory: PathBuf,
+    pub problem_dir: PathBuf,
 
     #[serde(default)]
     pub agent_root_directory: Option<PathBuf>,
@@ -58,7 +58,7 @@ pub struct TaskSpec {
     pub model: ModelId,
     pub requested_fs_access_mode: FsAccessMode,
     #[serde(default)]
-    pub mcp_servers: Option<BTreeSet<McpServerId>>,
+    pub mcps: Option<BTreeSet<McpServerId>>,
     #[serde(default)]
     pub timeout_secs: Option<u64>,
 }

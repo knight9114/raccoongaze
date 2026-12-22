@@ -92,7 +92,7 @@ pub async fn run_planner_turn(
             harness: cfg.harness(),
             sandbox: cfg.sandbox(),
             secrets,
-            project_dir: cfg.project_dir(),
+            project_dir: cfg.problem_dir(),
             project_access: FsAccessMode::ReadOnly,
             preserved_home_rel: Some(&home_rel),
             session_id: Some(&problem_id.0),

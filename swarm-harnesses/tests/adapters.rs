@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 
 use swarm_core::config::effective::{ApiKeySource, ResolvedMcpServer, ResolvedMcpTransport};
 use swarm_core::config::primitives::{
-    AgentRole, ExtraMount, FsAccessMode, HarnessKind, McpAccessTier, McpAuthScheme, McpServerId,
+    AgentRole, ExtraMount, FsAccessMode, HarnessKind, McpAccessMode, McpAuthScheme, McpServerId,
     ModelId, SecretString, ToolCategory,
 };
 use swarm_harnesses::{
@@ -37,7 +37,7 @@ fn sample_mcp_servers() -> Vec<ResolvedMcpServer> {
     vec![
         ResolvedMcpServer {
             id: McpServerId("docs-ro".into()),
-            access_tier: McpAccessTier::ReadOnly,
+            access_tier: McpAccessMode::ReadOnly,
             allowed_tools: Some(BTreeSet::from(["search_docs".into()])),
             transport: ResolvedMcpTransport::Http {
                 url: "https://mcp.corp.internal/docs".into(),
@@ -49,7 +49,7 @@ fn sample_mcp_servers() -> Vec<ResolvedMcpServer> {
         },
         ResolvedMcpServer {
             id: McpServerId("local-sqlite".into()),
-            access_tier: McpAccessTier::ReadOnly,
+            access_tier: McpAccessMode::ReadOnly,
             allowed_tools: None,
             transport: ResolvedMcpTransport::Stdio {
                 bin: PathBuf::from("/opt/mcp/sqlite-mcp"),

@@ -16,10 +16,10 @@ use swarm_core::{
             HarnessHostConfig, HostProfile, IdentityProfile, MultiModelAgentConfig,
             SandboxCapabilities, SandboxProfile, SingleModelAgentConfig,
         },
-        jobs::ProblemSpec,
+        turns::ProblemSpec,
         policy::ModelSpec,
         primitives::{
-            AgentRole, FsAccessMode, HarnessKind, ModelId, RLimitOverride, ScalarPolicy, SetPolicy,
+            AgentRole, FsAccessMode, HarnessKind, ModelId, RLimitOverride, PolicyScalar, PolicySet,
         },
     },
     protocol::NodeId,
@@ -239,7 +239,7 @@ async fn mtls_enforces_user_allowlist_and_derives_created_by_from_cert_email() {
 
     let mut policy = bootstrap_admin_policy("http://127.0.0.1:8080/v1");
     policy.models.require_upstream_mtls = false;
-    policy.access.allowed_users = SetPolicy::SupersetOf {
+    policy.access.allowed_users = PolicySet::SupersetOf {
         default: std::collections::BTreeSet::from([admin_email.to_string()]),
         required: std::collections::BTreeSet::new(),
     };
@@ -247,7 +247,7 @@ async fn mtls_enforces_user_allowlist_and_derives_created_by_from_cert_email() {
         ModelId("inkling-2-mini".into()),
         ModelSpec {
             enabled: true,
-            allowed_roles: SetPolicy::Locked {
+            allowed_roles: PolicySet::Locked {
                 values: std::collections::BTreeSet::from([
                     AgentRole::Planner,
                     AgentRole::Worker,
@@ -255,7 +255,8 @@ async fn mtls_enforces_user_allowlist_and_derives_created_by_from_cert_email() {
                 ]),
             },
             description: "Local test model".into(),
-            fs_access_mode: ScalarPolicy::Bounded {
+            max_context_size: 128_000,
+            fs_access_mode: PolicyScalar::Bounded {
                 default: FsAccessMode::ReadOnly,
                 min: Some(FsAccessMode::ReadOnly),
                 max: Some(FsAccessMode::ReadWrite),
@@ -282,7 +283,7 @@ async fn mtls_enforces_user_allowlist_and_derives_created_by_from_cert_email() {
                 runtime_ro_dirs: vec![],
             },
         )]),
-        mcp_servers: std::collections::BTreeMap::new(),
+        mcps: std::collections::BTreeMap::new(),
         planner: SingleModelAgentConfig {
             model: Some(ModelId("inkling-2-mini".into())),
             harness: HarnessKind::Pi,
@@ -336,7 +337,7 @@ async fn mtls_enforces_user_allowlist_and_derives_created_by_from_cert_email() {
         "created_by": "spoofed-body-user",
         "spec": ProblemSpec {
             statement: "Check repo".into(),
-            project_directory: std::path::PathBuf::from("/tmp/proj"),
+            problem_dir: std::path::PathBuf::from("/tmp/proj"),
             agent_root_directory: None,
             scratch_directory: None,
             additional_mounts: vec![],
@@ -369,7 +370,7 @@ async fn mtls_enforces_user_allowlist_and_derives_created_by_from_cert_email() {
         .unwrap();
 
     let mut latest = store.latest_policy().await.unwrap();
-    latest.access.allowed_users = SetPolicy::SupersetOf {
+    latest.access.allowed_users = PolicySet::SupersetOf {
         default: std::collections::BTreeSet::from([
             admin_email.to_string(),
             analyst_email.to_string(),

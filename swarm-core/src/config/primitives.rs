@@ -2,6 +2,10 @@ use std::{collections::BTreeSet, fmt, path::PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+// ------------------------------------------------------------------------
+//  Policy Values
+// ------------------------------------------------------------------------
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct PolicyVersion(pub u64);
@@ -12,96 +16,10 @@ impl fmt::Display for PolicyVersion {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct HostProfileHash(pub String);
-
-impl fmt::Display for HostProfileHash {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct ModelId(pub String);
-
-impl fmt::Display for ModelId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-/// Reference to a secret stored outside the versioned policy (e.g., an env var name
-/// or secret manager key). Safe to serialize, hash, and display in logs.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct SecretRef(pub String);
-
-/// In-memory secret loaded on the analyst host.
-/// Deliberately omits `Serialize` and redacts `Debug` so it cannot leak into
-/// SQLite snapshots, HTTP payloads, or tracing logs.
-#[derive(Clone, Deserialize)]
-#[serde(transparent)]
-pub struct SecretString(String);
-
-impl SecretString {
-    pub fn new(value: impl Into<String>) -> Self {
-        Self(value.into())
-    }
-
-    pub fn expose(&self) -> &str {
-        &self.0
-    }
-}
-
-impl fmt::Debug for SecretString {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("[REDACTED]")
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AgentRole {
-    Planner,
-    Worker,
-    Auditor,
-}
-
-/// Ordered strictly from least privilege to most privilege.
-/// `ReadOnly < ReadWrite` enables direct ceiling checks (`requested <= max`).
-#[derive(
-    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
-)]
-#[serde(rename_all = "snake_case")]
-pub enum FsAccessMode {
-    #[default]
-    ReadOnly,
-    ReadWrite,
-}
-
-impl fmt::Display for FsAccessMode {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::ReadOnly => f.write_str("read-only"),
-            Self::ReadWrite => f.write_str("read-write"),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum HarnessKind {
-    Claude,
-    Codex,
-    Pi,
-}
-
 /// Governance rule for ordered scalar values (numbers, `FsAccessMode`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
-pub enum ScalarPolicy<T> {
+pub enum PolicyScalar<T> {
     Locked {
         value: T,
     },
@@ -120,7 +38,7 @@ pub enum ScalarPolicy<T> {
 /// Governance rule for boolean flags that lower layers are permitted to override.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
-pub enum TogglePolicy {
+pub enum PolicyToggle {
     Locked { value: bool },
     Default { value: bool },
 }
@@ -136,7 +54,7 @@ pub enum TogglePolicy {
         deserialize = "T: Ord + Deserialize<'de>"
     )
 )]
-pub enum SetPolicy<T> {
+pub enum PolicySet<T> {
     /// Exact set enforced by admin.
     Locked { values: BTreeSet<T> },
     /// Lower layers may narrow the set (e.g., `allowed_roles`), never add unlisted entries.
@@ -151,6 +69,35 @@ pub enum SetPolicy<T> {
     },
 }
 
+// ------------------------------------------------------------------------
+//  Host Values
+// ------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct HostProfileHash(pub String);
+
+impl fmt::Display for HostProfileHash {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// Ordered strictly from least privilege to most privilege.
+/// `ReadOnly < ReadWrite` enables direct ceiling checks (`requested <= max`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FsAccessMode {
+    ReadOnly,
+    ReadWrite,
+}
+
+impl Default for FsAccessMode {
+    fn default() -> Self {
+        Self::ReadOnly
+    }
+}
+
 /// Optional resource-limit overrides or local host caps, applied via `setrlimit`/`prlimit`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -161,11 +108,22 @@ pub struct RLimitOverride {
     pub max_processes: Option<u64>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExtraMount {
+    pub path: PathBuf,
+    pub access: FsAccessMode,
+}
+
+// ------------------------------------------------------------------------
+//  Network Values
+// ------------------------------------------------------------------------
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AllowedScheme {
     HttpsOnly,
-    HttpOrHttps, // Useful for local loopback proxies/tunnels only
+    HttpOrHttps,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -180,9 +138,38 @@ pub enum PortRule {
 #[serde(deny_unknown_fields)]
 pub struct AllowedUpstream {
     pub scheme: AllowedScheme,
-    /// Exact hostname or IPv4 literal (e.g. "api.official.corporate.com", "127.0.0.1", "localhost")
     pub host: String,
     pub port: PortRule,
+}
+
+// ------------------------------------------------------------------------
+//  Agent Values
+// ------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct ModelId(pub String);
+
+impl fmt::Display for ModelId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentRole {
+    Planner,
+    Worker,
+    Auditor,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HarnessKind {
+    Claude,
+    Codex,
+    Pi,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -194,13 +181,6 @@ pub enum ToolCategory {
     Network,
     Subagent,
     McpTool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ExtraMount {
-    pub path: PathBuf,
-    pub access: FsAccessMode,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -226,7 +206,49 @@ pub enum McpAuthScheme {
 /// read-only Workers from calling external MCP servers that mutate external state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum McpAccessTier {
+pub enum McpAccessMode {
     ReadOnly,
     Mutating,
+}
+
+// ------------------------------------------------------------------------
+//  Secret Values
+// ------------------------------------------------------------------------
+
+/// Reference to a secret stored outside the versioned policy (e.g., an env var name
+/// or secret manager key). Safe to serialize, hash, and display in logs.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct SecretReference(pub String);
+
+/// In-memory secret loaded on the analyst host.
+/// Deliberately omits `Serialize` and redacts `Debug` so it cannot leak into
+/// SQLite snapshots, HTTP payloads, or tracing logs.
+#[derive(Clone, Deserialize)]
+#[serde(transparent)]
+pub struct SecretString(String);
+
+impl SecretString {
+    pub fn new(value: impl Into<String>) -> Self {
+        Self(value.into())
+    }
+
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for SecretString {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("[REDACTED]")
+    }
+}
+
+impl fmt::Display for FsAccessMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ReadOnly => f.write_str("read-only"),
+            Self::ReadWrite => f.write_str("read-write"),
+        }
+    }
 }

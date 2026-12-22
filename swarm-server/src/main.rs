@@ -6,7 +6,7 @@ use tracing_subscriber::EnvFilter;
 
 use swarm_core::config::defaults::bootstrap_admin_policy;
 use swarm_core::config::policy::AdminPolicy;
-use swarm_core::config::primitives::SetPolicy;
+use swarm_core::config::primitives::PolicySet;
 use swarm_server::state::AppState;
 use swarm_server::tls::{ServerMtlsPaths, build_mtls_server_config};
 use swarm_server::{serve_dev_with_shutdown, serve_tls_with_shutdown};
@@ -239,11 +239,11 @@ fn apply_fresh_bootstrap_admins(policy: &mut AdminPolicy, admins: &BTreeSet<Stri
     if admins.is_empty() {
         return;
     }
-    policy.access.admin_users = SetPolicy::SupersetOf {
+    policy.access.admin_users = PolicySet::SupersetOf {
         default: admins.clone(),
         required: BTreeSet::new(),
     };
-    policy.access.allowed_users = SetPolicy::SupersetOf {
+    policy.access.allowed_users = PolicySet::SupersetOf {
         default: admins.clone(),
         required: BTreeSet::new(),
     };
@@ -262,19 +262,19 @@ fn merge_bootstrap_admins_into_policy(
 
 fn merge_admins_into_set(
     field: &str,
-    rule: &mut SetPolicy<String>,
+    rule: &mut PolicySet<String>,
     admins: &BTreeSet<String>,
 ) -> Result<bool, String> {
     let mut changed = false;
     match rule {
-        SetPolicy::SupersetOf { default, .. } => {
+        PolicySet::SupersetOf { default, .. } => {
             for email in admins {
                 if default.insert(email.clone()) {
                     changed = true;
                 }
             }
         }
-        SetPolicy::SubsetOf { default, allowed } => {
+        PolicySet::SubsetOf { default, allowed } => {
             let disallowed: Vec<&str> = admins
                 .iter()
                 .filter(|email| !allowed.contains(*email))
@@ -293,7 +293,7 @@ fn merge_admins_into_set(
                 }
             }
         }
-        SetPolicy::Locked { values } => {
+        PolicySet::Locked { values } => {
             for email in admins {
                 if values.insert(email.clone()) {
                     changed = true;
@@ -382,14 +382,14 @@ mod tests {
         assert_eq!(p1.version, PolicyVersion(1));
         assert_eq!(
             p1.access.admin_users,
-            SetPolicy::SupersetOf {
+            PolicySet::SupersetOf {
                 default: initial_admins.clone(),
                 required: BTreeSet::new(),
             }
         );
         assert_eq!(
             p1.access.allowed_users,
-            SetPolicy::SupersetOf {
+            PolicySet::SupersetOf {
                 default: initial_admins.clone(),
                 required: BTreeSet::new(),
             }
@@ -415,14 +415,14 @@ mod tests {
         assert_eq!(p2.version, PolicyVersion(2));
         assert_eq!(
             p2.access.admin_users,
-            SetPolicy::SupersetOf {
+            PolicySet::SupersetOf {
                 default: expanded_admins.clone(),
                 required: BTreeSet::new(),
             }
         );
         assert_eq!(
             p2.access.allowed_users,
-            SetPolicy::SupersetOf {
+            PolicySet::SupersetOf {
                 default: expanded_admins,
                 required: BTreeSet::new(),
             }
@@ -439,44 +439,44 @@ mod tests {
         let admins = BTreeSet::from([alice.clone(), bob.clone()]);
 
         // Locked: merges missing entry into values
-        policy.access.admin_users = SetPolicy::Locked {
+        policy.access.admin_users = PolicySet::Locked {
             values: BTreeSet::from([alice.clone()]),
         };
-        policy.access.allowed_users = SetPolicy::Locked {
+        policy.access.allowed_users = PolicySet::Locked {
             values: BTreeSet::from([alice.clone()]),
         };
         assert!(merge_bootstrap_admins_into_policy(&mut policy, &admins).unwrap());
         assert_eq!(
             policy.access.admin_users,
-            SetPolicy::Locked {
+            PolicySet::Locked {
                 values: admins.clone()
             }
         );
         assert!(!merge_bootstrap_admins_into_policy(&mut policy, &admins).unwrap());
 
         // SubsetOf: rejects when an admin is outside allowed, succeeds when permitted
-        policy.access.admin_users = SetPolicy::SubsetOf {
+        policy.access.admin_users = PolicySet::SubsetOf {
             default: BTreeSet::from([alice.clone()]),
             allowed: BTreeSet::from([alice.clone()]),
         };
-        policy.access.allowed_users = SetPolicy::SubsetOf {
+        policy.access.allowed_users = PolicySet::SubsetOf {
             default: BTreeSet::from([alice.clone()]),
             allowed: BTreeSet::from([alice.clone()]),
         };
         assert!(merge_bootstrap_admins_into_policy(&mut policy, &admins).is_err());
 
-        policy.access.admin_users = SetPolicy::SubsetOf {
+        policy.access.admin_users = PolicySet::SubsetOf {
             default: BTreeSet::from([alice.clone()]),
             allowed: admins.clone(),
         };
-        policy.access.allowed_users = SetPolicy::SubsetOf {
+        policy.access.allowed_users = PolicySet::SubsetOf {
             default: BTreeSet::from([alice]),
             allowed: admins.clone(),
         };
         assert!(merge_bootstrap_admins_into_policy(&mut policy, &admins).unwrap());
         assert_eq!(
             policy.access.admin_users,
-            SetPolicy::SubsetOf {
+            PolicySet::SubsetOf {
                 default: admins.clone(),
                 allowed: admins.clone(),
             }

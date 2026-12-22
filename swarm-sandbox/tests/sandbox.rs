@@ -30,7 +30,7 @@ use swarm_core::config::{
     },
     host::{HostSecrets, SandboxCapabilities},
     primitives::{
-        ExtraMount, FsAccessMode, McpAccessTier, McpAuthScheme, McpServerId, ModelId, SecretString,
+        ExtraMount, FsAccessMode, McpAccessMode, McpAuthScheme, McpServerId, ModelId, SecretString,
     },
 };
 use swarm_sandbox::{
@@ -251,7 +251,7 @@ async fn proxy_routes_mcp_injects_raw_header_and_blocks_disallowed_tools() {
 
     let mcp_servers = vec![ResolvedMcpServer {
         id: jira_id.clone(),
-        access_tier: McpAccessTier::ReadOnly,
+        access_tier: McpAccessMode::ReadOnly,
         allowed_tools: Some(BTreeSet::from(["get_issue".into()])),
         transport: ResolvedMcpTransport::Http {
             url: format!("http://127.0.0.1:{}/mcp", mock_mcp.addr.port()),
@@ -388,7 +388,7 @@ fn cmd_builder_emits_multi_port_pasta_uid_bwrap_mounts_and_clean_env() {
         }],
         mcp_servers: vec![ResolvedMcpServer {
             id: McpServerId("local-sqlite".into()),
-            access_tier: McpAccessTier::ReadOnly,
+            access_tier: McpAccessMode::ReadOnly,
             allowed_tools: None,
             transport: ResolvedMcpTransport::Stdio {
                 bin: PathBuf::from("/opt/mcp/sqlite-mcp"),

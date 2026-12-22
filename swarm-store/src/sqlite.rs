@@ -7,7 +7,7 @@ use swarm_core::{
     config::{
         effective::{EffectivePlannerConfig, EffectiveWorkerConfig},
         host::HostProfile,
-        jobs::{ProblemSpec, TaskSpec},
+        turns::{ProblemSpec, TaskSpec},
         policy::AdminPolicy,
         primitives::{AgentRole, HostProfileHash, PolicyVersion, ToolCategory},
         resolver::{
