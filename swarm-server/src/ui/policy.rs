@@ -382,7 +382,7 @@ pub async fn upsert_model_ui<S: SwarmStore>(
         enabled: form.enabled.is_some(),
         allowed_roles: PolicySet::Locked { values: roles },
         description: form.description.trim().to_string(),
-        max_context_size: 1_000_000, // TODO: add form value
+        max_context_size: swarm_core::config::defaults::DEFAULT_MAX_CONTEXT_SIZE,
         fs_access_mode,
         base_url,
         tls_server_name: None,
@@ -391,11 +391,10 @@ pub async fn upsert_model_ui<S: SwarmStore>(
 
     mutate_and_publish(&state, &actor, |policy| {
         let mut spec = spec.clone();
-        spec.tls_server_name = policy
-            .models
-            .models
-            .get(&ModelId(id.clone()))
-            .and_then(|m| m.tls_server_name.clone());
+        if let Some(existing) = policy.models.models.get(&ModelId(id.clone())) {
+            spec.tls_server_name = existing.tls_server_name.clone();
+            spec.max_context_size = existing.max_context_size;
+        }
         policy.models.models.insert(ModelId(id.clone()), spec);
         Ok(format!("Saved model '{id}'"))
     })

@@ -20,6 +20,7 @@ use crate::errors::AgentError;
 
 const MAX_WORKER_OUTPUT_IN_PLANNER_PROMPT: usize = 16 * 1024;
 const MAX_COLD_START_MESSAGES: usize = 30;
+const MAX_COLD_START_TASKS: usize = 40;
 
 /// Flat, proxy-compatible JSON Schema for Planner output:
 /// - No `oneOf` / `anyOf` / `allOf` / `const` / nullable type arrays (LiteLLM/Bedrock/Vertex safe)
@@ -204,8 +205,8 @@ pub fn planner_turn_prompt(
     let msg_start = view.messages.len().saturating_sub(MAX_COLD_START_MESSAGES);
     let messages_json =
         serde_json::to_string_pretty(&view.messages[msg_start..]).unwrap_or_default();
-    let capped_tasks: Vec<Value> = view
-        .tasks
+    let task_start = view.tasks.len().saturating_sub(MAX_COLD_START_TASKS);
+    let capped_tasks: Vec<Value> = view.tasks[task_start..]
         .iter()
         .map(|t| {
             json!({

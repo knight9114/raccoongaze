@@ -160,13 +160,8 @@ impl ControlPlaneClient {
             "{}/problems/{}/planner/turns/{turn}/complete",
             self.base_url, problem_id.0
         );
-        let resp = self
-            .http
-            .post(&url)
-            .json(&json!({ "output": output, "usage": usage }))
-            .send()
-            .await?;
-        parse_json_response(&url, resp).await
+        self.post_json_with_retry(&url, &json!({ "output": output, "usage": usage }))
+            .await
     }
 
     pub async fn fail_planner_turn(
@@ -180,13 +175,8 @@ impl ControlPlaneClient {
             "{}/problems/{}/planner/turns/{turn}/fail",
             self.base_url, problem_id.0
         );
-        let resp = self
-            .http
-            .post(&url)
-            .json(&json!({ "error": error.into(), "usage": usage }))
-            .send()
-            .await?;
-        parse_json_response(&url, resp).await
+        self.post_json_with_retry(&url, &json!({ "error": error.into(), "usage": usage }))
+            .await
     }
 
     /// Returns `Ok(None)` on `409 Conflict` (task already claimed, cancelled, or finished).
@@ -216,8 +206,7 @@ impl ControlPlaneClient {
             "{}/problems/{}/tasks/{}/complete",
             self.base_url, problem_id.0, task_id.0
         );
-        let resp = self.http.post(&url).json(completion).send().await?;
-        parse_json_response(&url, resp).await
+        self.post_json_with_retry(&url, completion).await
     }
 
     pub async fn record_audit_event(
@@ -228,8 +217,7 @@ impl ControlPlaneClient {
             "{}/problems/{}/tasks/{}/audit",
             self.base_url, event.problem_id.0, event.task_id.0
         );
-        let resp = self.http.post(&url).json(event).send().await?;
-        parse_json_response(&url, resp).await
+        self.post_json_with_retry(&url, event).await
     }
 
     pub async fn open_event_stream(
@@ -280,6 +268,55 @@ impl ControlPlaneClient {
             });
         }
         Ok(())
+    }
+
+    async fn post_json_with_retry<B, T>(&self, url: &str, body: &B) -> Result<T, AgentError>
+    where
+        B: serde::Serialize + ?Sized,
+        T: serde::de::DeserializeOwned,
+    {
+        const MAX_ATTEMPTS: usize = 4;
+        let mut backoff = Duration::from_millis(500);
+
+        for attempt in 1..=MAX_ATTEMPTS {
+            match self.http.post(url).json(body).send().await {
+                Ok(resp) => {
+                    let status = resp.status();
+                    if matches!(
+                        status,
+                        StatusCode::TOO_MANY_REQUESTS
+                            | StatusCode::INTERNAL_SERVER_ERROR
+                            | StatusCode::BAD_GATEWAY
+                            | StatusCode::SERVICE_UNAVAILABLE
+                            | StatusCode::GATEWAY_TIMEOUT
+                    ) && attempt < MAX_ATTEMPTS
+                    {
+                        tracing::warn!(
+                            endpoint = url,
+                            %status,
+                            attempt,
+                            "transient server error on POST; retrying"
+                        );
+                        tokio::time::sleep(backoff).await;
+                        backoff = (backoff * 2).min(Duration::from_secs(5));
+                        continue;
+                    }
+                    return parse_json_response(url, resp).await;
+                }
+                Err(err) if attempt < MAX_ATTEMPTS && (err.is_connect() || err.is_timeout()) => {
+                    tracing::warn!(
+                        endpoint = url,
+                        attempt,
+                        error = %err,
+                        "transient transport error on POST; retrying"
+                    );
+                    tokio::time::sleep(backoff).await;
+                    backoff = (backoff * 2).min(Duration::from_secs(5));
+                }
+                Err(err) => return Err(AgentError::Http(err)),
+            }
+        }
+        unreachable!("loop always returns on attempt == MAX_ATTEMPTS")
     }
 }
 

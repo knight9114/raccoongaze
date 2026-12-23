@@ -489,6 +489,19 @@ async fn publish_policy<S: SwarmStore>(
     Json(req): Json<PublishPolicyRequest>,
 ) -> Result<(StatusCode, Json<AdminPolicy>), ApiError> {
     let actor = ensure_admin_user(&state.store, &client).await?;
+    let next_admins = swarm_core::config::resolver::resolve_set(
+        "access.admin_users",
+        req.policy.version,
+        &req.policy.access.admin_users,
+        None,
+    )
+    .map_err(|err| ApiError::BadRequest(err.to_string()))?;
+    if next_admins.is_empty() {
+        return Err(ApiError::BadRequest(
+            "admin_users must contain at least one admin identity".into(),
+        ));
+    }
+
     let (policy, envelope) = state
         .store
         .publish_policy(req.policy, &actor, req.expected_version)

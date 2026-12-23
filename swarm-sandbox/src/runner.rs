@@ -81,7 +81,12 @@ impl Drop for RunningSandbox {
         if !dir.as_os_str().is_empty() {
             if let Ok(handle) = tokio::runtime::Handle::try_current() {
                 handle.spawn_blocking(move || {
-                    let _ = std::fs::remove_dir_all(&dir);
+                    for attempt in 0..4 {
+                        if std::fs::remove_dir_all(&dir).is_ok() || !dir.exists() {
+                            break;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(25 * (attempt + 1)));
+                    }
                 });
             } else {
                 let _ = std::fs::remove_dir_all(&dir);
@@ -330,7 +335,7 @@ where
     .await;
 
     if setup_and_spawn.is_err() {
-        let _ = std::fs::remove_dir_all(&run_dir);
+        let _ = tokio::fs::remove_dir_all(&run_dir).await;
     }
 
     setup_and_spawn
@@ -341,28 +346,96 @@ async fn write_staged_home_files(
     home_dir: &Path,
     files: &BTreeMap<PathBuf, String>,
 ) -> Result<(), SandboxError> {
-    use std::os::unix::fs::PermissionsExt;
-    use std::path::Component;
-
-    for (rel_path, content) in files {
-        if rel_path.is_absolute()
-            || rel_path
-                .components()
-                .any(|c| matches!(c, Component::ParentDir | Component::RootDir))
-        {
-            return Err(SandboxError::Io(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                format!("unsafe staged file path: {}", rel_path.display()),
-            )));
-        }
-        let dest = home_dir.join(rel_path);
-        if let Some(parent) = dest.parent() {
-            tokio::fs::create_dir_all(parent).await?;
-        }
-        tokio::fs::write(&dest, content.as_bytes()).await?;
-        tokio::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o600)).await?;
+    if files.is_empty() {
+        return Ok(());
     }
-    Ok(())
+
+    let home_dir = home_dir.to_path_buf();
+    let files = files.clone();
+
+    tokio::task::spawn_blocking(move || -> Result<(), SandboxError> {
+        use rustix::fs::{CWD, Mode, OFlags, fchmod, mkdirat, openat};
+        use rustix::io::Errno;
+        use std::io::Write;
+        use std::path::Component;
+
+        let dir_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let file_flags =
+            OFlags::WRONLY | OFlags::CREATE | OFlags::TRUNC | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let file_mode = Mode::RUSR | Mode::WUSR;
+
+        let map_open_err = |err: Errno, ctx: &Path| -> SandboxError {
+            if matches!(err, Errno::LOOP | Errno::NOTDIR) {
+                SandboxError::Io(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!(
+                        "refusing to traverse symlink or non-directory at {}",
+                        ctx.display()
+                    ),
+                ))
+            } else {
+                SandboxError::Io(std::io::Error::from_raw_os_error(err.raw_os_error()))
+            }
+        };
+
+        let root_fd = openat(CWD, &home_dir, dir_flags, Mode::empty())
+            .map_err(|e| map_open_err(e, &home_dir))?;
+
+        for (rel_path, content) in &files {
+            let mut segments = Vec::new();
+            for comp in rel_path.components() {
+                match comp {
+                    Component::Normal(seg) => segments.push(seg),
+                    _ => {
+                        return Err(SandboxError::Io(std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            format!("unsafe staged file path: {}", rel_path.display()),
+                        )));
+                    }
+                }
+            }
+            let Some((file_name, parent_segs)) = segments.split_last() else {
+                return Err(SandboxError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("empty staged file path: {}", rel_path.display()),
+                )));
+            };
+
+            let mut owned_dir = None;
+            for seg in parent_segs {
+                let parent_ref = owned_dir.as_ref().unwrap_or(&root_fd);
+                let next = match openat(parent_ref, *seg, dir_flags, Mode::empty()) {
+                    Ok(fd) => fd,
+                    Err(Errno::NOENT) => {
+                        if let Err(err) = mkdirat(parent_ref, *seg, Mode::RWXU)
+                            && err != Errno::EXIST
+                        {
+                            return Err(SandboxError::Io(std::io::Error::from_raw_os_error(
+                                err.raw_os_error(),
+                            )));
+                        }
+                        openat(parent_ref, *seg, dir_flags, Mode::empty())
+                            .map_err(|e| map_open_err(e, rel_path))?
+                    }
+                    Err(err) => return Err(map_open_err(err, rel_path)),
+                };
+                owned_dir = Some(next);
+            }
+
+            let leaf_dir = owned_dir.as_ref().unwrap_or(&root_fd);
+            let fd = openat(leaf_dir, *file_name, file_flags, file_mode)
+                .map_err(|e| map_open_err(e, rel_path))?;
+            fchmod(&fd, file_mode).map_err(|e| {
+                SandboxError::Io(std::io::Error::from_raw_os_error(e.raw_os_error()))
+            })?;
+
+            let mut file = std::fs::File::from(fd);
+            file.write_all(content.as_bytes())?;
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| SandboxError::Io(std::io::Error::other(e.to_string())))?
 }
 
 #[cfg(target_os = "linux")]
@@ -461,13 +534,19 @@ async fn canonicalize_and_validate_sandbox(
 
     // 3. Collect all canonicalized mTLS .pfx paths (LLM upstream + any HTTP MCP servers)
     let mut canon_pfx_paths = Vec::new();
-    if let Some(id) = params.upstream.identity.as_ref() {
+    if let Some(id) = params.upstream.identity.as_ref()
+        && (params.upstream.require_mtls
+            || tokio::fs::try_exists(&id.pfx_path).await.unwrap_or(false))
+    {
         canon_pfx_paths.push(tokio::fs::canonicalize(&id.pfx_path).await?);
     }
     for server in &canon_mcp_servers {
         if let ResolvedMcpTransport::Http {
-            identity: Some(id), ..
+            require_mtls,
+            identity: Some(id),
+            ..
         } = &server.transport
+            && (*require_mtls || tokio::fs::try_exists(&id.pfx_path).await.unwrap_or(false))
         {
             canon_pfx_paths.push(tokio::fs::canonicalize(&id.pfx_path).await?);
         }
@@ -546,6 +625,20 @@ fn validate_canonical_ro_dir(dir: &Path) -> Result<(), String> {
     if dir == Path::new("/") || dir == Path::new("/home") || dir.starts_with("/root") {
         return Err(format!(
             "canonicalized runtime_ro_dir '{}' is forbidden",
+            dir.display()
+        ));
+    }
+    if dir.components().any(|c| {
+        matches!(
+            c,
+            Component::Normal(sub)
+                if FORBIDDEN_HOME_SUBDIRS
+                    .iter()
+                    .any(|&f| sub == std::ffi::OsStr::new(f))
+        )
+    }) {
+        return Err(format!(
+            "canonicalized runtime_ro_dir '{}' exposes sensitive credential/config dir",
             dir.display()
         ));
     }

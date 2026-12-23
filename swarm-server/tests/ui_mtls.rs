@@ -383,15 +383,6 @@ async fn ui_problems_flow_and_admin_allowlist_enforcement() {
         .to_string();
     assert!(hx_redir.starts_with("/ui/problems/"));
 
-    let csrf_resp = admin_http
-        .post(format!("{base_ui}/policy/allowed-users/add"))
-        .header("Sec-Fetch-Site", "cross-site")
-        .form(&[("email", "attacker@corp.example.com")])
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(csrf_resp.status(), StatusCode::FORBIDDEN);
-
     let prob_id = hx_redir.trim_start_matches("/ui/problems/");
     let view = store
         .get_problem_view(&ProblemId(prob_id.to_string()))

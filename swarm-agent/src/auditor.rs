@@ -361,7 +361,7 @@ async fn run_direct_http_audit_with_budget(
 ) -> Result<AuditOutcome, AgentError> {
     let endpoint = chat_completions_url(&upstream.base_url);
     let api_key = resolve_audit_api_key(model, &upstream.api_key_source, secrets)?;
-    let client = http_cache.get_or_build(upstream, secrets)?;
+    let client = http_cache.get_or_build(upstream, secrets).await?;
     let deadline = Instant::now() + total_budget;
 
     let payload = json!({
@@ -725,7 +725,7 @@ pub struct AuditorClientCache {
 }
 
 impl AuditorClientCache {
-    pub fn get_or_build(
+    pub async fn get_or_build(
         &self,
         upstream: &ResolvedUpstream,
         secrets: &HostSecrets,
@@ -748,8 +748,14 @@ impl AuditorClientCache {
             return Ok(existing);
         }
 
-        // Build outside the lock (disk I/O + PBKDF2 PFX decryption)
-        let built = build_auditor_http_client(upstream, secrets)?;
+        let upstream_owned = upstream.clone();
+        let secrets_owned = secrets.clone();
+        let built = tokio::task::spawn_blocking(move || {
+            build_auditor_http_client(&upstream_owned, &secrets_owned)
+        })
+        .await
+        .map_err(|e| AgentError::Io(std::io::Error::other(e.to_string())))??;
+
         let mut map = self.clients.lock().unwrap_or_else(|e| e.into_inner());
         Ok(map.entry(key).or_insert(built).clone())
     }

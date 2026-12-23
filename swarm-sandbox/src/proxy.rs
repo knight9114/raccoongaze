@@ -13,7 +13,7 @@ use futures_util::TryStreamExt;
 use http_body_util::{BodyExt, Full, Limited, StreamBody};
 use hyper::{
     Method, Request, Response, StatusCode,
-    body::{Frame, Incoming},
+    body::{Body as _, Frame, Incoming},
     header::{
         AUTHORIZATION, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, HOST, HeaderName,
         HeaderValue,
@@ -25,7 +25,11 @@ use hyper_util::rt::TokioIo;
 use rand::RngCore;
 use serde_json::{Value, json};
 use subtle::ConstantTimeEq;
-use tokio::{net::TcpListener, sync::watch, task::JoinHandle};
+use tokio::{
+    net::TcpListener,
+    sync::{Semaphore, watch},
+    task::JoinHandle,
+};
 use tokio_rustls::TlsAcceptor;
 use url::{Host, Url};
 
@@ -44,6 +48,8 @@ type BoxBody = http_body_util::combinators::BoxBody<Bytes, std::io::Error>;
 
 /// Maximum buffered JSON-RPC request size when enforcing `allowed_tools` on MCP `POST`s.
 const MAX_MCP_RPC_BODY_BYTES: usize = 4 * 1024 * 1024;
+
+const MAX_CONCURRENT_PROXY_CONNS: usize = 64;
 
 #[derive(Debug, Clone)]
 pub struct AuditHookRequest {
@@ -168,7 +174,9 @@ pub async fn start_sandbox_proxy(
     secrets: &HostSecrets,
     audit_handler: Option<AuditHookHandler>,
 ) -> Result<(SandboxProxyBinding, ProxyHandle), SandboxError> {
-    let ephemeral_tls = generate_ephemeral_loopback_tls()?;
+    let ephemeral_tls = tokio::task::spawn_blocking(generate_ephemeral_loopback_tls)
+        .await
+        .map_err(|e| SandboxError::CertGen(e.to_string()))??;
     let acceptor = TlsAcceptor::from(ephemeral_tls.server_config);
     let llm_token = generate_random_token();
 
@@ -188,7 +196,8 @@ pub async fn start_sandbox_proxy(
         upstream.identity.as_ref(),
         secrets,
         upstream.tls_server_name.as_deref(),
-    )?;
+    )
+    .await?;
 
     let (loopback_addr, llm_task) = spawn_forwarder(
         acceptor.clone(),
@@ -222,7 +231,7 @@ pub async fn start_sandbox_proxy(
         let mcp_url = Url::parse(url).map_err(|_| SandboxError::InvalidBaseUrl(url.clone()))?;
         let mcp_token = resolve_mcp_token(&server.id, api_key_source, secrets)?;
         let mcp_client =
-            build_reqwest_client(&mcp_url, *require_mtls, identity.as_ref(), secrets, None)?;
+            build_reqwest_client(&mcp_url, *require_mtls, identity.as_ref(), secrets, None).await?;
         let mcp_listener_token = generate_random_token();
 
         let (mcp_addr, mcp_task) = spawn_forwarder(
@@ -285,6 +294,7 @@ async fn spawn_forwarder(
     };
 
     let handle = tokio::spawn(async move {
+        let conn_limit = Arc::new(Semaphore::new(MAX_CONCURRENT_PROXY_CONNS));
         loop {
             let accept_res = tokio::select! {
                 _ = shutdown.changed() => break,
@@ -299,11 +309,18 @@ async fn spawn_forwarder(
                 }
             };
 
+            let Ok(permit) = conn_limit.clone().try_acquire_owned() else {
+                tracing::warn!("sandbox proxy connection limit reached; rejecting connection");
+                drop(tcp);
+                continue;
+            };
+
             let acceptor = acceptor.clone();
             let state = state.clone();
             let mut conn_shutdown = shutdown.clone();
 
             tokio::spawn(async move {
+                let _permit = permit;
                 if *conn_shutdown.borrow() {
                     return;
                 }
@@ -347,6 +364,7 @@ async fn spawn_audit_listener(
     };
 
     let handle = tokio::spawn(async move {
+        let conn_limit = Arc::new(Semaphore::new(MAX_CONCURRENT_PROXY_CONNS));
         loop {
             let accept_res = tokio::select! {
                 _ = shutdown.changed() => break,
@@ -361,12 +379,19 @@ async fn spawn_audit_listener(
                 }
             };
 
+            let Ok(permit) = conn_limit.clone().try_acquire_owned() else {
+                tracing::warn!("sandbox proxy connection limit reached; rejecting connection");
+                drop(tcp);
+                continue;
+            };
+
             let acceptor = acceptor.clone();
             let token = ephemeral_token.clone();
             let handler = handler.clone();
             let mut conn_shutdown = shutdown.clone();
 
             tokio::spawn(async move {
+                let _permit = permit;
                 if *conn_shutdown.borrow() {
                     return;
                 }
@@ -513,7 +538,7 @@ fn format_audit_hook_response(path: &str, decision: AuditHookDecision) -> Respon
         .expect("static audit hook response")
 }
 
-fn build_reqwest_client(
+async fn build_reqwest_client(
     upstream_url: &Url,
     require_mtls: bool,
     identity: Option<&swarm_core::config::host::IdentityProfile>,
@@ -528,9 +553,21 @@ fn build_reqwest_client(
     if is_loopback_url(upstream_url) {
         builder = builder.no_proxy();
     }
-    if let Some(tls_cfg) =
-        build_upstream_client_tls(require_mtls, identity, secrets, tls_server_name)?
-    {
+    let identity_owned = identity.cloned();
+    let secrets_owned = secrets.clone();
+    let server_name_owned = tls_server_name.map(str::to_string);
+    let tls_cfg = tokio::task::spawn_blocking(move || {
+        build_upstream_client_tls(
+            require_mtls,
+            identity_owned.as_ref(),
+            &secrets_owned,
+            server_name_owned.as_deref(),
+        )
+    })
+    .await
+    .map_err(|e| SandboxError::Tls(e.to_string()))??;
+
+    if let Some(tls_cfg) = tls_cfg {
         builder = builder.tls_backend_preconfigured(tls_cfg);
     }
     Ok(builder.build()?)
@@ -559,7 +596,7 @@ async fn handle_request(req: Request<Incoming>, state: Arc<ProxyState>) -> Respo
     let (parts, incoming_body) = req.into_parts();
 
     // Fail-closed JSON-RPC `tools/call` inspection when MCP `allowed_tools` is configured.
-    let forward_body = if let ForwardTarget::Mcp {
+    let forward_body: Option<reqwest::Body> = if let ForwardTarget::Mcp {
         server_id,
         allowed_tools: Some(allowed_set),
         ..
@@ -595,18 +632,22 @@ async fn handle_request(req: Request<Incoming>, state: Arc<ProxyState>) -> Respo
                 Err(rejection) => return rejection,
             };
 
-            reqwest::Body::from(check)
+            Some(reqwest::Body::from(check))
+        } else if incoming_body.is_end_stream() {
+            None
         } else {
             let req_stream = incoming_body
                 .into_data_stream()
                 .map_err(|e| std::io::Error::other(e.to_string()));
-            reqwest::Body::wrap_stream(req_stream)
+            Some(reqwest::Body::wrap_stream(req_stream))
         }
+    } else if incoming_body.is_end_stream() {
+        None
     } else {
         let req_stream = incoming_body
             .into_data_stream()
             .map_err(|e| std::io::Error::other(e.to_string()));
-        reqwest::Body::wrap_stream(req_stream)
+        Some(reqwest::Body::wrap_stream(req_stream))
     };
 
     let method = match reqwest::Method::from_bytes(parts.method.as_str().as_bytes()) {
@@ -674,7 +715,11 @@ async fn handle_request(req: Request<Incoming>, state: Arc<ProxyState>) -> Respo
         }
     }
 
-    let upstream_resp = match out_req.body(forward_body).send().await {
+    if let Some(body) = forward_body {
+        out_req = out_req.body(body);
+    }
+
+    let upstream_resp = match out_req.send().await {
         Ok(r) => r,
         Err(e) => {
             tracing::warn!(error = %e, "upstream proxy request failed");
@@ -812,14 +857,10 @@ enum AuthStyle {
 fn verify_ephemeral_auth(req: &Request<Incoming>, expected: &SecretString) -> Option<AuthStyle> {
     let expected_bytes = expected.expose().as_bytes();
 
-    if let Some(raw) = req.headers().get("x-api-key") {
-        let Ok(val) = raw.to_str() else {
-            return None;
-        };
-        if bool::from(val.as_bytes().ct_eq(expected_bytes)) {
-            return Some(AuthStyle::XApiKey);
-        }
-        return None;
+    if let Some(val) = req.headers().get("x-api-key").and_then(|v| v.to_str().ok())
+        && bool::from(val.as_bytes().ct_eq(expected_bytes))
+    {
+        return Some(AuthStyle::XApiKey);
     }
 
     if let Some(val) = req
@@ -856,13 +897,17 @@ fn join_upstream_url(base: &Url, uri: &hyper::Uri) -> Result<Url, String> {
         base.path().to_string()
     } else {
         let base_path = base.path().trim_end_matches('/');
-        let merged = if req_path.starts_with('/') {
+        let mut merged = if req_path.starts_with('/') {
             format!("{base_path}{req_path}")
         } else {
             format!("{base_path}/{req_path}")
         };
 
-        merged.replace("/v1/v1", "/v1")
+        if base_path.ends_with("/v1") && req_path.starts_with("/v1/") {
+            merged = merged.replace("/v1/v1", "/v1")
+        }
+
+        merged
     };
     target.set_path(&combined);
     target.set_query(uri.query());

@@ -39,6 +39,7 @@ CREATE TABLE problems (
 );
 
 CREATE INDEX idx_problems_node_status ON problems(target_node_id, status, planner_status);
+CREATE INDEX idx_problems_updated ON problems(updated_at DESC, id DESC);
 
 -- 4. Planner turns: stores frozen EffectivePlannerConfig + structured output
 CREATE TABLE planner_turns (
@@ -80,6 +81,9 @@ CREATE TABLE task_runs (
     finished_at           TEXT
 );
 
+CREATE INDEX idx_task_runs_problem ON task_runs(problem_id);
+CREATE INDEX idx_task_runs_open_problem ON task_runs(problem_id) WHERE finished_at IS NULL;
+
 -- 7. Bidirectional User/Collaborator <-> Planner messages
 CREATE TABLE messages (
     id           TEXT PRIMARY KEY,
@@ -108,6 +112,7 @@ CREATE TABLE audit_events (
 );
 
 CREATE INDEX idx_audit_events_task ON audit_events(task_id, id);
+CREATE INDEX idx_audit_events_problem ON audit_events(problem_id, id);
 
 -- 9. Transactional Outbox (doubles as Last-Event-ID replay log for SSE)
 CREATE TABLE outbox_events (

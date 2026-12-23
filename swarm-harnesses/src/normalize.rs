@@ -4,6 +4,8 @@ use swarm_core::config::primitives::ToolCategory;
 
 use crate::types::ToolClassification;
 
+const MAX_SUMMARY_CHARS: usize = 512;
+
 pub fn classify_tool_name(raw_name: &str, input: &Value) -> ToolClassification {
     let lower = raw_name.to_ascii_lowercase();
 
@@ -87,7 +89,7 @@ fn is_file_delete_payload(input: &Value) -> bool {
         return true;
     }
     // Catch text-based `apply_patch` deletions (`*** Delete File: ...`)
-    for key in ["patch", "input", "diff"] {
+    for key in ["patch", "input", "diff", "content", "raw"] {
         if let Some(text) = input.get(key).and_then(Value::as_str)
             && text.contains("*** Delete File:")
         {
@@ -110,18 +112,24 @@ pub fn requires_runtime_audit(
 }
 
 pub fn summarize_tool_input(name: &str, input: &Value) -> String {
-    if let Some(cmd) = input.get("command").and_then(Value::as_str) {
-        return format!("{name}: {cmd}");
-    }
-    if let Some(path) = input
+    let raw = if let Some(cmd) = input.get("command").and_then(Value::as_str) {
+        format!("{name}: {cmd}")
+    } else if let Some(path) = input
         .get("file_path")
         .or_else(|| input.get("path"))
         .and_then(Value::as_str)
     {
-        return format!("{name}: {path}");
+        format!("{name}: {path}")
+    } else if let Some(pattern) = input.get("pattern").and_then(Value::as_str) {
+        format!("{name}: {pattern}")
+    } else {
+        return name.to_string();
+    };
+
+    if raw.chars().count() <= MAX_SUMMARY_CHARS {
+        raw
+    } else {
+        let truncated: String = raw.chars().take(MAX_SUMMARY_CHARS).collect();
+        format!("{truncated}…")
     }
-    if let Some(pattern) = input.get("pattern").and_then(Value::as_str) {
-        return format!("{name}: {pattern}");
-    }
-    name.to_string()
 }

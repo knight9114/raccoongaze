@@ -43,6 +43,7 @@ pub async fn node_events_sse<S: SwarmStore + Clone + 'static>(
         return Err(ApiError::BadRequest("node_id must not be empty".into()));
     }
     ensure_node_owner(&state.store, &client, &node_id).await?;
+    let client_for_stream = client.clone();
 
     // 1. Parse Last-Event-ID header (standard SSE reconnect), fallback to query param, default 0.
     let initial_last_seq = headers
@@ -80,6 +81,21 @@ pub async fn node_events_sse<S: SwarmStore + Clone + 'static>(
                                 }
                                 // Always advance cursor so an unserializable row cannot spin forever.
                                 high_water = env.seq;
+                                if matches!(env.event, SseEvent::PolicyUpdated { .. })
+                                    && (crate::tls::ensure_user_allowed(&store, &client_for_stream)
+                                        .await
+                                        .is_err()
+                                        || ensure_node_owner(&store, &client_for_stream, &node_id)
+                                            .await
+                                            .is_err())
+                                {
+                                    tracing::warn!(
+                                        node = %node_id,
+                                        user = %client_for_stream.email,
+                                        "closing SSE stream after policy revoked user access"
+                                    );
+                                    return;
+                                }
                                 if let Some(sse_ev) = to_axum_event(&env) {
                                     yield Ok::<Event, Infallible>(sse_ev);
                                 }
@@ -114,11 +130,16 @@ pub async fn node_events_sse<S: SwarmStore + Clone + 'static>(
                 recv = rx.recv() => {
                     match recv {
                         Ok(env) => {
-                            if env.seq <= high_water || !is_targeted_to_node(&query, &env.event, &node_id) {
+                            let target_matches = env
+                                .target_node_id
+                                .as_ref()
+                                .is_none_or(|t| t == &node_id);
+                            if env.seq <= high_water
+                                || !target_matches
+                                || !is_targeted_to_node(&query, &env.event, &node_id)
+                            {
                                 continue;
                             }
-                            // Drain from SQLite in strict `seq` order so out-of-order broadcast
-                            // scheduling between concurrent writers can never skip an event.
                             needs_replay = true;
                         }
                         Err(RecvError::Lagged(skipped)) => {

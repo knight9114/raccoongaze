@@ -30,6 +30,7 @@ use crate::{
 
 /// Upper bound on JSON request payloads (accommodates large worker outputs & audit traces).
 const MAX_REQUEST_BODY_BYTES: usize = 4 * 1024 * 1024;
+const MAX_CONCURRENT_MTLS_CONNS: usize = 1024;
 
 pub fn build_app<S: SwarmStore + Clone + 'static>(state: AppState<S>) -> Router {
     Router::new()
@@ -60,6 +61,7 @@ pub async fn serve_tls_with_shutdown<S: SwarmStore + Clone + 'static>(
     let tls_acceptor = TlsAcceptor::from(tls_config);
     let listener = TcpListener::bind(addr).await?;
     let bound_addr = listener.local_addr()?;
+    let conn_limit = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_MTLS_CONNS));
     tracing::info!(addr = %bound_addr, tls = true, mtls = true, "swarm-server listening");
 
     tokio::spawn(async move {
@@ -86,11 +88,19 @@ pub async fn serve_tls_with_shutdown<S: SwarmStore + Clone + 'static>(
             },
         };
 
+        let Ok(permit) = conn_limit.clone().try_acquire_owned() else {
+            tracing::warn!(%peer, "mTLS connection limit reached; dropping connection");
+            drop(tcp);
+            continue;
+        };
+        let _ = tcp.set_nodelay(true);
+
         let tls_acceptor = tls_acceptor.clone();
         let tower_service = app.clone();
         let mut conn_shutdown = shutdown_rx.clone();
 
         tokio::spawn(async move {
+            let _permit = permit;
             if *conn_shutdown.borrow_and_update() {
                 return;
             }
@@ -142,6 +152,13 @@ pub async fn serve_tls_with_shutdown<S: SwarmStore + Clone + 'static>(
             }
         });
     }
+
+    // Wait for in-flight connections to finish draining before returning from main().
+    let _ = tokio::time::timeout(
+        Duration::from_secs(6),
+        conn_limit.acquire_many(MAX_CONCURRENT_MTLS_CONNS as u32),
+    )
+    .await;
 
     Ok(())
 }

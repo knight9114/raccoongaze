@@ -22,6 +22,8 @@ use crate::errors::StoreError;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OutboxEnvelope {
     pub seq: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_node_id: Option<NodeId>,
     pub event: SseEvent,
 }
 
@@ -177,7 +179,7 @@ pub trait SwarmStore: Send + Sync {
         &self,
         policy: AdminPolicy,
         created_by: &str,
-        expected_revision: Option<u64>,
+        expected_version: Option<u64>,
     ) -> impl Future<Output = Result<(AdminPolicy, OutboxEnvelope), StoreError>> + Send;
 
     fn latest_policy(&self) -> impl Future<Output = Result<AdminPolicy, StoreError>> + Send;
@@ -353,6 +355,11 @@ pub trait SwarmStore: Send + Sync {
         &self,
         problem_id: &ProblemId,
     ) -> impl Future<Output = Result<ProblemAccessInfo, StoreError>> + Send;
+
+    fn problem_revision(
+        &self,
+        problem_id: &ProblemId,
+    ) -> impl Future<Output = Result<u64, StoreError>> + Send;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

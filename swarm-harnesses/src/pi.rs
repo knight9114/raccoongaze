@@ -14,7 +14,8 @@ use crate::{
     normalize::{classify_tool_name, summarize_tool_input},
     types::{
         HarnessAdapter, HarnessEvent, HarnessRunRequest, NormalizedToolCall, PreparedHarnessRun,
-        extend_ld_library_path_env, extend_path_env, render_prompt_schema_instructions,
+        extend_ld_library_path_env, extend_path_env, parse_json_object_tolerant,
+        render_prompt_schema_instructions,
     },
 };
 
@@ -37,8 +38,9 @@ const PI_AUDIT_EXTENSION: &str = r#"export default function (pi: any) {
   }
   pi.on("tool_call", async (event: any) => {
     try {
-      const resp = await fetch(`${auditUrl}/hook/pi`, {
+    const resp = await fetch(`${auditUrl}/hook/pi`, {
         method: "POST",
+        signal: AbortSignal.timeout(300_000),
         headers: {
           "Authorization": `Bearer ${token}`,
           "Content-Type": "application/json",
@@ -267,9 +269,7 @@ impl HarnessAdapter for PiAdapter {
                             events.push(HarnessEvent::AssistantText(text));
                         } else {
                             events.push(HarnessEvent::FinalOutput {
-                                structured: serde_json::from_str::<Value>(&text)
-                                    .ok()
-                                    .filter(Value::is_object),
+                                structured: parse_json_object_tolerant(&text),
                                 text,
                                 is_error: false,
                             });

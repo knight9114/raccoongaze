@@ -137,12 +137,14 @@ pub enum ProblemEvent {
         effective_max_parallel_workers: u64,
     },
     PlannerTurnFinished {
+        turn: u64,
         non_blocking_messages: Vec<MessageId>,
         cancel_tasks: Vec<TaskId>,
         outcome: PlannerTurnOutcome,
         audit_proposed_tasks: bool,
     },
     PlannerTurnFailed {
+        turn: u64,
         error: String,
     },
     TaskProposalApproved {
@@ -240,6 +242,9 @@ pub enum TransitionError {
 
     #[error("invalid transition for task '{task_id}' from state {state:?}")]
     InvalidTaskTransition { task_id: TaskId, state: TaskState },
+
+    #[error("stale planner turn {got} (currently running turn {expected})")]
+    StalePlannerTurn { expected: u64, got: u64 },
 }
 
 impl ProblemAggregate {
@@ -331,15 +336,22 @@ impl ProblemAggregate {
             }
 
             ProblemEvent::PlannerTurnFinished {
+                turn,
                 non_blocking_messages,
                 cancel_tasks,
                 outcome,
                 audit_proposed_tasks,
             } => {
-                let turn = match &self.planner {
+                let active_turn = match &self.planner {
                     PlannerStatus::Running { turn, .. } => *turn,
                     _ => return Err(TransitionError::PlannerNotRunning),
                 };
+                if turn != active_turn {
+                    return Err(TransitionError::StalePlannerTurn {
+                        expected: active_turn,
+                        got: turn,
+                    });
+                }
 
                 // Pre-validate all task references before mutating state so errors stay atomic.
                 if let PlannerTurnOutcome::Continue { ref new_tasks } = outcome {
@@ -442,15 +454,26 @@ impl ProblemAggregate {
                 }
             }
 
-            ProblemEvent::PlannerTurnFailed { error } => {
-                let in_flight = match std::mem::replace(&mut self.planner, PlannerStatus::Idle) {
+            ProblemEvent::PlannerTurnFailed { turn, error } => {
+                match &self.planner {
                     PlannerStatus::Running {
-                        in_flight_inbox, ..
-                    } => in_flight_inbox,
-                    other => {
-                        self.planner = other;
-                        return Err(TransitionError::PlannerNotRunning);
+                        turn: active_turn, ..
+                    } if *active_turn != turn => {
+                        return Err(TransitionError::StalePlannerTurn {
+                            expected: *active_turn,
+                            got: turn,
+                        });
                     }
+                    PlannerStatus::Running { .. } => {}
+                    _ => return Err(TransitionError::PlannerNotRunning),
+                }
+
+                let PlannerStatus::Running {
+                    in_flight_inbox: in_flight,
+                    ..
+                } = std::mem::replace(&mut self.planner, PlannerStatus::Idle)
+                else {
+                    return Err(TransitionError::PlannerNotRunning);
                 };
 
                 // Preserve unread batch ahead of any events that arrived during the failed turn.
@@ -502,7 +525,7 @@ impl ProblemAggregate {
                 match task.state {
                     TaskState::AuditingProposal | TaskState::Queued | TaskState::Dispatched => {
                         task.state = TaskState::Denied { reason };
-                        self.inbox.push(PlannerInboxItem::TaskOutcome { task_id });
+                        self.push_task_outcome_if_open(task_id);
                         self.dispatch_queued_tasks(&mut effects);
                         self.maybe_wake_planner(&mut effects);
                     }
@@ -543,7 +566,7 @@ impl ProblemAggregate {
                 match task.state {
                     TaskState::Dispatched | TaskState::Running | TaskState::Cancelling => {
                         task.state = TaskState::Completed;
-                        self.inbox.push(PlannerInboxItem::TaskOutcome { task_id });
+                        self.push_task_outcome_if_open(task_id);
                         self.dispatch_queued_tasks(&mut effects);
                         self.maybe_wake_planner(&mut effects);
                     }
@@ -566,7 +589,7 @@ impl ProblemAggregate {
                 match task.state {
                     TaskState::Dispatched | TaskState::Running | TaskState::Cancelling => {
                         task.state = TaskState::Failed { reason };
-                        self.inbox.push(PlannerInboxItem::TaskOutcome { task_id });
+                        self.push_task_outcome_if_open(task_id);
                         self.dispatch_queued_tasks(&mut effects);
                         self.maybe_wake_planner(&mut effects);
                     }
@@ -589,7 +612,7 @@ impl ProblemAggregate {
                 match task.state {
                     TaskState::Cancelling | TaskState::Dispatched | TaskState::Running => {
                         task.state = TaskState::Cancelled;
-                        self.inbox.push(PlannerInboxItem::TaskOutcome { task_id });
+                        self.push_task_outcome_if_open(task_id);
                         self.dispatch_queued_tasks(&mut effects);
                         self.maybe_wake_planner(&mut effects);
                     }
@@ -612,10 +635,11 @@ impl ProblemAggregate {
                 self.inbox
                     .push(PlannerInboxItem::UserMessage { message_id });
 
+                if self.turns_used >= self.turn_limit {
+                    self.turn_limit = self.turn_limit.saturating_add(turn_refill_amount);
+                }
+
                 if !matches!(self.status, ProblemStatus::Active) {
-                    if self.turns_used >= self.turn_limit {
-                        self.turn_limit = self.turn_limit.saturating_add(turn_refill_amount);
-                    }
                     self.set_status(ProblemStatus::Active, &mut effects);
                 }
 
@@ -680,7 +704,7 @@ impl ProblemAggregate {
                     | TaskState::Running => {
                         self.request_task_cancel(&task_id, "cancelled by user", &mut effects)?;
                         if matches!(prev_state, TaskState::AuditingProposal | TaskState::Queued) {
-                            self.inbox.push(PlannerInboxItem::TaskOutcome { task_id });
+                            self.push_task_outcome_if_open(task_id);
                             self.dispatch_queued_tasks(&mut effects);
                             self.maybe_wake_planner(&mut effects);
                         }
@@ -758,14 +782,15 @@ impl ProblemAggregate {
             return;
         }
 
-        let queued_ids: Vec<TaskId> = self
+        let mut queued: Vec<(u64, TaskId)> = self
             .tasks
             .values()
             .filter(|t| matches!(t.state, TaskState::Queued))
-            .map(|t| t.id.clone())
+            .map(|t| (t.created_on_turn, t.id.clone()))
             .collect();
+        queued.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
 
-        for task_id in queued_ids {
+        for (_, task_id) in queued {
             if active >= self.max_parallel_workers {
                 break;
             }
@@ -817,9 +842,38 @@ impl ProblemAggregate {
     }
 
     fn cancel_all_non_terminal_tasks(&mut self, reason: &str, effects: &mut Vec<Effect>) {
-        let ids: Vec<TaskId> = self.tasks.keys().cloned().collect();
-        for id in ids {
-            let _ = self.request_task_cancel(&id, reason, effects);
+        for task in self.tasks.values_mut() {
+            match task.state {
+                TaskState::AuditingProposal | TaskState::Queued => {
+                    task.state = TaskState::Cancelled;
+                }
+                TaskState::Dispatched | TaskState::Running => {
+                    task.state = TaskState::Cancelling;
+                    effects.push(Effect::KillWorker {
+                        problem_id: self.id.clone(),
+                        task_id: task.id.clone(),
+                        target_node_id: self.target_node_id.clone(),
+                        reason: reason.to_string(),
+                    });
+                }
+                TaskState::Cancelling
+                | TaskState::Completed
+                | TaskState::Denied { .. }
+                | TaskState::Failed { .. }
+                | TaskState::Cancelled => {}
+            }
+        }
+    }
+
+    fn push_task_outcome_if_open(&mut self, task_id: TaskId) {
+        if !matches!(
+            self.status,
+            ProblemStatus::Finished { .. }
+                | ProblemStatus::Failed {
+                    reason: ProblemFailureReason::CancelledByUser
+                }
+        ) {
+            self.inbox.push(PlannerInboxItem::TaskOutcome { task_id });
         }
     }
 }
@@ -863,6 +917,7 @@ mod tests {
 
         let eff = p
             .apply(ProblemEvent::PlannerTurnFinished {
+                turn: 1,
                 non_blocking_messages: vec![],
                 cancel_tasks: vec![],
                 outcome: PlannerTurnOutcome::Continue {
@@ -939,6 +994,7 @@ mod tests {
         // because inbox has the 2 coalesced items!
         let eff = p
             .apply(ProblemEvent::PlannerTurnFinished {
+                turn: 2,
                 non_blocking_messages: vec![],
                 cancel_tasks: vec![TaskId("t3".into())],
                 outcome: PlannerTurnOutcome::Continue { new_tasks: vec![] },
@@ -972,6 +1028,7 @@ mod tests {
         })
         .unwrap();
         p.apply(ProblemEvent::PlannerTurnFinished {
+            turn: 1,
             non_blocking_messages: vec![],
             cancel_tasks: vec![],
             outcome: PlannerTurnOutcome::Continue {
@@ -1026,6 +1083,7 @@ mod tests {
         })
         .unwrap();
         p.apply(ProblemEvent::PlannerTurnFinished {
+            turn: 1,
             non_blocking_messages: vec![],
             cancel_tasks: vec![],
             outcome: PlannerTurnOutcome::Continue {
@@ -1045,6 +1103,7 @@ mod tests {
         })
         .unwrap();
         p.apply(ProblemEvent::PlannerTurnFinished {
+            turn: 2,
             non_blocking_messages: vec![],
             cancel_tasks: vec![],
             outcome: PlannerTurnOutcome::Suspend {
@@ -1086,6 +1145,7 @@ mod tests {
 
         // Simulate planner sandbox crash on turn 1 -> ProblemSubmitted preserved in inbox
         p.apply(ProblemEvent::PlannerTurnFailed {
+            turn: 1,
             error: "bwrap OOM".into(),
         })
         .unwrap();
@@ -1108,6 +1168,7 @@ mod tests {
         })
         .unwrap();
         p.apply(ProblemEvent::PlannerTurnFinished {
+            turn: 2,
             non_blocking_messages: vec![],
             cancel_tasks: vec![],
             outcome: PlannerTurnOutcome::Continue {
@@ -1127,6 +1188,7 @@ mod tests {
 
         let eff = p
             .apply(ProblemEvent::PlannerTurnFinished {
+                turn: 3,
                 non_blocking_messages: vec![],
                 cancel_tasks: vec![],
                 outcome: PlannerTurnOutcome::Finish {

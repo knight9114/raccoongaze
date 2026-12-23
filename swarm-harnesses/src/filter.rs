@@ -25,6 +25,13 @@ pub fn classify_harness_error(kind: HarnessKind, message: &str) -> ErrorSeverity
         return ErrorSeverity::Fatal;
     }
 
+    // Check explicit retry/reconnection notices first so transient 502/503/429/ECONNRESET
+    // retries don't poison `OutputAccumulator.final_output`. If retries exhaust without
+    // valid output, `OutputAccumulator::finish()` still surfaces this message as fatal.
+    if is_transient_notice(kind, trimmed) {
+        return ErrorSeverity::Transient;
+    }
+
     if is_fatal_error_text(trimmed) {
         return ErrorSeverity::Fatal;
     }
@@ -36,10 +43,6 @@ pub fn classify_harness_error(kind: HarnessKind, message: &str) -> ErrorSeverity
         .collect();
     if !lines.is_empty() && lines.iter().all(|l| is_benign_line(kind, l)) {
         return ErrorSeverity::Benign;
-    }
-
-    if is_transient_notice(kind, trimmed) {
-        return ErrorSeverity::Transient;
     }
 
     ErrorSeverity::Fatal
@@ -140,8 +143,8 @@ fn contains_status_code(lower: &str, code: &str) -> bool {
     while let Some(rel) = lower[start..].find(code) {
         let idx = start + rel;
         let end = idx + needle.len();
-        let left_ok = idx == 0 || !bytes[idx - 1].is_ascii_digit();
-        let right_ok = end == bytes.len() || !bytes[end].is_ascii_digit();
+        let left_ok = idx == 0 || !bytes[idx - 1].is_ascii_alphanumeric();
+        let right_ok = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
         if left_ok && right_ok {
             return true;
         }

@@ -160,7 +160,7 @@ pub fn extract_client_email(peer_certs: &[CertificateDer<'_>]) -> Result<String,
                 && let Ok(val) = attr.as_str()
             {
                 let normalized = val.trim().to_ascii_lowercase();
-                if !normalized.is_empty() {
+                if is_plausible_email(&normalized) {
                     return Ok(normalized);
                 }
             }
@@ -259,15 +259,17 @@ pub async fn ensure_can_register_node<S: SwarmStore>(
     node_id: &NodeId,
 ) -> Result<String, ApiError> {
     let caller = client.email.trim().to_ascii_lowercase();
-    if let Some(existing_owner) = store.node_owner_email(node_id).await?
-        && !existing_owner.is_empty()
-        && !existing_owner.eq_ignore_ascii_case(&caller)
-        && ensure_admin_user(store, client).await.is_err()
-    {
-        return Err(ApiError::Forbidden(format!(
-            "node '{}' is already owned by another user",
-            node_id.0
-        )));
+    if let Some(existing_owner) = store.node_owner_email(node_id).await? {
+        let existing_norm = existing_owner.trim().to_ascii_lowercase();
+        if !existing_norm.is_empty() && existing_norm != caller {
+            if ensure_admin_user(store, client).await.is_ok() {
+                return Ok(existing_norm);
+            }
+            return Err(ApiError::Forbidden(format!(
+                "node '{}' is already owned by another user",
+                node_id.0
+            )));
+        }
     }
     Ok(caller)
 }
@@ -358,4 +360,14 @@ pub async fn ensure_problem_access<S: SwarmStore>(
         "user '{caller}' does not have access to problem '{}'",
         problem_id.0
     )))
+}
+
+fn is_plausible_email(s: &str) -> bool {
+    let Some((local, domain)) = s.split_once('@') else {
+        return false;
+    };
+    !local.is_empty()
+        && !domain.is_empty()
+        && !domain.contains('@')
+        && !s.chars().any(|c| c.is_whitespace() || c.is_control())
 }

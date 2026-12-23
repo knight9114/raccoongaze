@@ -458,8 +458,50 @@ pub async fn run_sandboxed_harness(
         Ok(None) => {}
     }
 
-    let status = running.wait().await?;
-    let stderr_tail = stderr_task.join().await.unwrap_or_default();
+    // Guard post-EOF exit wait against hung shutdowns while still honoring kill_rx.
+    let exit_deadline = tokio::time::sleep(Duration::from_secs(15));
+    tokio::pin!(exit_deadline);
+    let status = loop {
+        tokio::select! {
+            biased;
+            kill_res = recv_kill(&mut kill_rx) => {
+                if let Some(reason) = kill_res {
+                    running.terminate_gracefully().await;
+                    let usage = acc.usage();
+                    let partial = acc.clone().finish().map(|r| r.text);
+                    drop(stderr_task);
+                    return Ok(ExecOutcome::Cancelled {
+                        reason,
+                        partial_output: partial,
+                        usage,
+                    });
+                }
+                kill_rx = None;
+            }
+            _ = &mut exit_deadline => {
+                tracing::warn!(
+                    run_id = %params.run_id,
+                    "sandbox child did not exit within 15s after stdout EOF; terminating"
+                );
+                running.terminate_gracefully().await;
+                let usage = acc.usage();
+                let partial = acc.clone().finish().map(|r| r.text);
+                drop(stderr_task);
+                return Ok(ExecOutcome::TimedOut {
+                    timeout_secs: params.timeout_secs,
+                    partial_output: partial,
+                    usage,
+                });
+            }
+            res = running.wait() => break res?,
+        }
+    };
+
+    let stderr_tail = tokio::time::timeout(Duration::from_secs(2), stderr_task.join())
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .unwrap_or_default();
     let usage = acc.usage();
 
     Ok(ExecOutcome::Completed {
@@ -973,11 +1015,24 @@ fn is_sensitive_env_expansion(after_dollar: &str) -> bool {
 }
 
 fn is_sensitive_read_path(arg: &str) -> bool {
-    if arg == "/run/swarm" || arg.starts_with("/run/swarm/") {
+    let mut normalized = String::with_capacity(arg.len());
+    let mut prev_slash = false;
+    for ch in arg.chars() {
+        if ch == '/' {
+            if !prev_slash {
+                normalized.push('/');
+            }
+            prev_slash = true;
+        } else {
+            prev_slash = false;
+            normalized.push(ch);
+        }
+    }
+    if normalized == "/run/swarm" || normalized.starts_with("/run/swarm/") {
         return true;
     }
-    if let Some(rest) = arg.strip_prefix("/proc/") {
-        return rest.ends_with("/environ") || rest.contains("/environ/");
+    if let Some(rest) = normalized.strip_prefix("/proc/") {
+        return rest.split('/').any(|seg| seg == "environ");
     }
     false
 }
@@ -1097,12 +1152,7 @@ fn is_fast_allow_segment(seg: &[String]) -> bool {
     };
     let args = &seg[1..];
 
-    let is_search = matches!(base, "rg" | "grep" | "egrep" | "fgrep")
-        || (base == "git"
-            && git_subcommand_index(args)
-                .and_then(|i| args.get(i))
-                .is_some_and(|s| s == "grep"));
-    if !is_search && args.iter().any(|a| is_sensitive_read_path(a)) {
+    if args.iter().any(|a| is_sensitive_read_path(a)) {
         return false;
     }
 

@@ -12,16 +12,39 @@ pub async fn open_sqlite_pool(db_path: &Path) -> Result<SqlitePool, StoreError> 
     }
     reject_if_nfs(db_path)?;
 
+    if let Some(parent) = db_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)
+            .map_err(|_| StoreError::InvalidDbPath(db_path.to_path_buf()))?;
+    }
+
+    // Restrict database file permissions to owner-only on Unix before SQLite opens it.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        if !db_path.exists() {
+            let _ = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(db_path);
+        } else {
+            let _ = std::fs::set_permissions(db_path, std::fs::Permissions::from_mode(0o600));
+        }
+    }
+
     let opts = SqliteConnectOptions::new()
         .filename(db_path)
         .create_if_missing(true)
         .journal_mode(SqliteJournalMode::Wal)
         .synchronous(SqliteSynchronous::Normal)
         .foreign_keys(true)
-        .busy_timeout(Duration::from_secs(5));
+        .busy_timeout(Duration::from_secs(15))
+        .pragma("temp_store", "MEMORY")
+        .pragma("cache_size", "-16000");
 
     let pool = SqlitePoolOptions::new()
-        // WAL supports multiple concurrent readers alongside 1 serialized writer.
         .max_connections(8)
         .connect_with(opts)
         .await?;

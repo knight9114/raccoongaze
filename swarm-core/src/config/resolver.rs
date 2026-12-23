@@ -44,6 +44,7 @@ const RESERVED_ENV_KEYS: &[&str] = &[
     "SSL_CERT_FILE",
     "SSL_CERT_DIR",
     "NODE_EXTRA_CA_CERTS",
+    "NODE_TLS_REJECT_UNAUTHORIZED",
     "REQUESTS_CA_BUNDLE",
     "CURL_CA_BUNDLE",
     "HTTP_PROXY",
@@ -78,7 +79,9 @@ const RESERVED_ENV_KEYS: &[&str] = &[
 const RESERVED_ENV_PREFIXES: &[&str] = &["SWARM_", "LD_", "DYLD_"];
 
 /// Root/shared directories rejected only on exact match (problem subdirs underneath are allowed).
-const FORBIDDEN_EXACT_DIRS: &[&str] = &["/", "/home", "/opt", "/srv", "/tmp", "/var", "/var/tmp"];
+const FORBIDDEN_EXACT_DIRS: &[&str] = &[
+    "/", "/home", "/opt", "/srv", "/tmp", "/var", "/var/tmp", "/mnt",
+];
 
 /// OS/kernel directories rejected both on exact match AND for any nested subdirectory.
 const FORBIDDEN_SYSTEM_SUBTREES: &[&str] = &[
@@ -361,6 +364,16 @@ pub fn validate_admin_policy(policy: &AdminPolicy) -> Result<(), ConfigError> {
         &policy.access.admin_users,
         None,
     )?;
+    validate_access_identities(
+        "access.allowed_users",
+        policy.version,
+        &policy.access.allowed_users,
+    )?;
+    validate_access_identities(
+        "access.admin_users",
+        policy.version,
+        &policy.access.admin_users,
+    )?;
     worker_fs_ceiling(policy.version, &policy.models.unlisted_fs_access_mode, None)?;
 
     // 2. Upstream port ranges
@@ -416,6 +429,12 @@ pub fn validate_admin_policy(policy: &AdminPolicy) -> Result<(), ConfigError> {
         {
             validate_tls_server_name(model_id, name)?;
         }
+        if spec.max_context_size == 0 {
+            return Err(ConfigError::InvalidPolicyBounds {
+                field: "models.max_context_size",
+                policy_version: policy.version.0,
+            });
+        }
     }
 
     // 4. MCP raw header names
@@ -458,10 +477,7 @@ pub fn resolve_planner_config(
             role: AgentRole::Planner,
         })?;
 
-    let max_context_size = match policy.models.models.get(&model) {
-        Some(spec) => spec.max_context_size,
-        None => DEFAULT_MAX_CONTEXT_SIZE,
-    };
+    let max_context_size = resolve_max_context_size(policy, host, &model);
 
     let harness_kind = problem
         .planner
@@ -552,10 +568,7 @@ pub fn resolve_worker_config(
         });
     }
 
-    let max_context_size = match policy.models.models.get(&task.model) {
-        Some(spec) => spec.max_context_size,
-        None => DEFAULT_MAX_CONTEXT_SIZE,
-    };
+    let max_context_size = resolve_max_context_size(policy, host, &task.model);
 
     let harness_kind = problem
         .worker
@@ -649,10 +662,7 @@ pub fn resolve_auditor_config(
             role: AgentRole::Auditor,
         })?;
 
-    let max_context_size = match policy.models.models.get(&model) {
-        Some(spec) => spec.max_context_size,
-        None => DEFAULT_MAX_CONTEXT_SIZE,
-    };
+    let max_context_size = resolve_max_context_size(policy, host, &model);
 
     let harness_kind = problem
         .auditor
@@ -707,6 +717,15 @@ pub fn validate_mount_dir(path: &Path, username: &str) -> Result<(), ConfigError
         return Err(ConfigError::ForbiddenMountDir {
             path: path.to_path_buf(),
             reason: "path must be absolute",
+        });
+    }
+
+    if path.components().any(|c| {
+        matches!(c, Component::Normal(sub) if FORBIDDEN_HOME_SUBDIRS.iter().any(|&f| sub == std::ffi::OsStr::new(f)))
+    }) {
+        return Err(ConfigError::ForbiddenMountDir {
+            path: path.to_path_buf(),
+            reason: "mounting sensitive credential/config directories is forbidden",
         });
     }
 
@@ -1109,6 +1128,12 @@ fn resolve_sandbox(
         .clone()
         .unwrap_or_else(|| host.sandbox.default_scratch_dir.clone());
     validate_scratch_dir(&scratch_dir, &host.username)?;
+    if host.identity.pfx_path.starts_with(&scratch_dir) {
+        return Err(ConfigError::ForbiddenMountDir {
+            path: scratch_dir,
+            reason: "scratch_directory must not expose host mTLS identity file",
+        });
+    }
 
     let workspace_mounts: Vec<&Path> = std::iter::once(problem.problem_dir.as_path())
         .chain(problem.agent_root_directory.as_deref())
@@ -1307,11 +1332,12 @@ fn resolve_mcp_servers(
                 } else {
                     ApiKeySource::None
                 };
-                let identity = if policy.mcp.require_upstream_mtls {
-                    Some(host.identity.clone())
-                } else {
-                    None
-                };
+                let identity =
+                    if policy.mcp.require_upstream_mtls || validated_url.starts_with("https://") {
+                        Some(host.identity.clone())
+                    } else {
+                        None
+                    };
                 let resolved_auth = auth_scheme
                     .clone()
                     .or(policy_auth)
@@ -1338,16 +1364,21 @@ fn resolve_mcp_servers(
                     Some(key_ref) => ApiKeySource::AdminSecretRef { key_ref },
                     None => ApiKeySource::None,
                 };
-                let identity = if policy.mcp.require_upstream_mtls {
-                    Some(host.identity.clone())
-                } else {
-                    None
-                };
+                let identity =
+                    if policy.mcp.require_upstream_mtls || validated_url.starts_with("https://") {
+                        Some(host.identity.clone())
+                    } else {
+                        None
+                    };
+                let resolved_auth = policy_auth.unwrap_or(McpAuthScheme::Bearer);
+                if let McpAuthScheme::RawHeader { ref name } = resolved_auth {
+                    validate_header_name(name, policy.version)?;
+                }
                 ResolvedMcpTransport::Http {
                     url: validated_url,
                     require_mtls: policy.mcp.require_upstream_mtls,
                     identity,
-                    auth_scheme: policy_auth.unwrap_or(McpAuthScheme::Bearer),
+                    auth_scheme: resolved_auth,
                     api_key_source,
                 }
             }
@@ -1688,9 +1719,7 @@ fn resolve_model_for_role<'a>(
         ApiKeySource::None
     };
 
-    let identity = if policy.models.require_upstream_mtls
-        || (base_url.starts_with("https://") && tls_server_name.is_some())
-    {
+    let identity = if policy.models.require_upstream_mtls || base_url.starts_with("https://") {
         Some(host.identity.clone())
     } else {
         None
@@ -1893,6 +1922,53 @@ fn allowed_worker_model_pool(
             Ok(requested.clone())
         }
         None => Ok(host_pool),
+    }
+}
+
+fn validate_access_identities(
+    field: &'static str,
+    policy_version: PolicyVersion,
+    rule: &PolicySet<String>,
+) -> Result<(), ConfigError> {
+    let check = |set: &BTreeSet<String>| -> Result<(), ConfigError> {
+        for id in set {
+            if id.is_empty()
+                || id != id.trim()
+                || id.chars().any(|c| c.is_ascii_uppercase() || c.is_control())
+            {
+                return Err(ConfigError::InvalidPolicyBounds {
+                    field,
+                    policy_version: policy_version.0,
+                });
+            }
+        }
+        Ok(())
+    };
+
+    match rule {
+        PolicySet::Locked { values } => check(values),
+        PolicySet::SubsetOf { default, allowed } => {
+            check(default)?;
+            check(allowed)
+        }
+        PolicySet::SupersetOf { default, required } => {
+            check(default)?;
+            check(required)
+        }
+    }
+}
+
+fn resolve_max_context_size(policy: &AdminPolicy, host: &HostProfile, model: &ModelId) -> u64 {
+    let host_cap = host
+        .models
+        .get(model)
+        .and_then(|m| m.max_context_size)
+        .filter(|&n| n > 0);
+    match (policy.models.models.get(model), host_cap) {
+        (Some(spec), Some(cap)) => spec.max_context_size.min(cap),
+        (Some(spec), None) => spec.max_context_size,
+        (None, Some(cap)) => cap,
+        (None, None) => DEFAULT_MAX_CONTEXT_SIZE,
     }
 }
 

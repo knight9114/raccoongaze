@@ -28,6 +28,7 @@ fail_closed() {
   printf '{"continue":false,"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"%s"}}\n' "$1"
   exit 0
 }
+[ -n "${SWARM_AUDIT_URL:-}" ] && [ -n "${SWARM_AUDIT_TOKEN:-}" ] || fail_closed "swarm audit hook env vars missing (fail-closed)"
 if command -v curl >/dev/null 2>&1; then
   RESP=$(curl -sS -f --max-time 300 \
     -H "Authorization: Bearer ${SWARM_AUDIT_TOKEN}" \
@@ -71,7 +72,7 @@ impl HarnessAdapter for CodexAdapter {
         root.insert("model_provider".into(), toml::Value::String("swarm".into()));
         root.insert(
             "model_context_window".into(),
-            toml::Value::Integer(req.max_context_size.try_into().expect("u64 -> i64 failure")),
+            toml::Value::Integer(req.max_context_size.min(i64::MAX as u64) as i64),
         );
         root.insert(
             "approval_policy".into(),
@@ -84,10 +85,6 @@ impl HarnessAdapter for CodexAdapter {
         // isolation is enforced by `bwrap --ro-bind` + `pasta -4`, with the
         // 3-tier PreToolUse hook providing fast read-only shell hygiene.
         let sandbox_mode = "danger-full-access";
-        root.insert(
-            "sandbox_mode".into(),
-            toml::Value::String(sandbox_mode.into()),
-        );
         root.insert(
             "sandbox_mode".into(),
             toml::Value::String(sandbox_mode.into()),

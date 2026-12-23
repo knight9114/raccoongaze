@@ -71,13 +71,19 @@ pub async fn run_planner_turn(
     };
 
     let home_rel = std::path::PathBuf::from(&problem_id.0).join("planner");
+    // Stored outside the bind-mounted `planner/` directory so sandboxed code cannot symlink it.
     let session_marker = cfg
         .sandbox()
         .scratch_dir
         .join("sessions")
-        .join(&home_rel)
-        .join(".initialized");
-    let resuming_session = turn > 1 && session_marker.exists();
+        .join(&problem_id.0)
+        .join("planner.initialized");
+    let harness_tag = format!("{:?}", cfg.harness().kind);
+    let resuming_session = turn > 1
+        && tokio::fs::read_to_string(&session_marker)
+            .await
+            .ok()
+            .is_some_and(|s| s.trim() == harness_tag);
     let capabilities = cfg.capabilities();
     let sys_prompt = planner_system_prompt(&capabilities, cfg.available_worker_models());
     let turn_prompt = planner_turn_prompt(&view, &claimed, resuming_session);
@@ -202,6 +208,9 @@ pub async fn run_planner_turn(
                 }
             }
             if !resuming_session {
+                if let Some(parent) = session_marker.parent() {
+                    let _ = tokio::fs::create_dir_all(parent).await;
+                }
                 let _ = tokio::fs::write(&session_marker, b"1").await;
             }
             tracing::info!(

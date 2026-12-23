@@ -14,7 +14,7 @@ use crate::{
     normalize::{classify_tool_name, summarize_tool_input},
     types::{
         HarnessAdapter, HarnessEvent, HarnessRunRequest, NormalizedToolCall, PreparedHarnessRun,
-        extend_ld_library_path_env, extend_path_env,
+        extend_ld_library_path_env, extend_path_env, parse_json_object_tolerant,
     },
 };
 
@@ -234,19 +234,34 @@ impl HarnessAdapter for ClaudeAdapter {
                 if let Some(usage) = extract_claude_result_usage(&val) {
                     events.push(HarnessEvent::TotalUsage(usage));
                 }
-                let text = val
+                let mut text = val
                     .get("result")
                     .and_then(Value::as_str)
                     .unwrap_or_default()
                     .to_string();
-                let structured = val
-                    .get("structured_output")
-                    .filter(|v| !v.is_null())
-                    .cloned();
                 let is_error = val
                     .get("is_error")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
+                if text.is_empty()
+                    && is_error
+                    && let Some(errs) = val.get("errors").and_then(Value::as_array)
+                {
+                    text = errs
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .collect::<Vec<_>>()
+                        .join("; ");
+                }
+                let structured = val
+                    .get("structured_output")
+                    .filter(|v| !v.is_null())
+                    .cloned()
+                    .or_else(|| {
+                        (!is_error)
+                            .then(|| parse_json_object_tolerant(&text))
+                            .flatten()
+                    });
                 if is_error {
                     let severity = classify_harness_error(HarnessKind::Claude, &text);
                     if severity != ErrorSeverity::Fatal {

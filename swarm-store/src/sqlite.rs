@@ -1,6 +1,7 @@
-use std::collections::HashMap;
+use std::{collections::HashMap, sync::Arc};
 
 use sqlx::{AssertSqlSafe, Row, Sqlite, SqlitePool, Transaction};
+use tokio::sync::{Mutex, MutexGuard};
 use uuid::Uuid;
 
 use swarm_core::{
@@ -39,11 +40,23 @@ use crate::{
 #[derive(Clone)]
 pub struct SqliteStore {
     pool: SqlitePool,
+    write_gate: Arc<Mutex<()>>,
 }
 
 impl SqliteStore {
     pub fn new(pool: SqlitePool) -> Self {
-        Self { pool }
+        Self {
+            pool,
+            write_gate: Arc::new(Mutex::new(())),
+        }
+    }
+
+    async fn begin_write(
+        &self,
+    ) -> Result<(MutexGuard<'_, ()>, Transaction<'static, Sqlite>), StoreError> {
+        let guard = self.write_gate.lock().await;
+        let tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        Ok((guard, tx))
     }
 }
 
@@ -54,7 +67,8 @@ impl SwarmStore for SqliteStore {
         created_by: &str,
         expected_version: Option<u64>,
     ) -> Result<(AdminPolicy, OutboxEnvelope), StoreError> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let (_write_guard, mut tx) = self.begin_write().await?;
+        let created_by = created_by.trim().to_ascii_lowercase();
 
         let current_ver: i64 =
             sqlx::query_scalar("SELECT COALESCE(MAX(version), 0) FROM admin_policies")
@@ -147,7 +161,8 @@ impl SwarmStore for SqliteStore {
         created_by: &str,
         expected_version: Option<u64>,
     ) -> Result<(AdminPolicy, OutboxEnvelope), StoreError> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let (_write_guard, mut tx) = self.begin_write().await?;
+        let created_by = created_by.trim().to_ascii_lowercase();
 
         let current_ver: i64 =
             sqlx::query_scalar("SELECT COALESCE(MAX(version), 0) FROM admin_policies")
@@ -206,10 +221,25 @@ impl SwarmStore for SqliteStore {
         owner_email: &str,
         profile: &HostProfile,
     ) -> Result<HostProfileHash, StoreError> {
+        let owner_norm = owner_email.trim().to_ascii_lowercase();
         let profile_hash = hash_host_profile(profile)?;
         let profile_json = serde_json::to_string(profile)?;
 
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let (_write_guard, mut tx) = self.begin_write().await?;
+
+        if let Some(existing_owner) =
+            sqlx::query_scalar::<_, String>("SELECT owner_email FROM nodes WHERE node_id = ?1")
+                .bind(&node_id.0)
+                .fetch_optional(&mut *tx)
+                .await?
+        {
+            let existing_norm = existing_owner.trim().to_ascii_lowercase();
+            if !existing_norm.is_empty() && existing_norm != owner_norm {
+                return Err(StoreError::NodeOwnershipConflict {
+                    node_id: node_id.0.clone(),
+                });
+            }
+        }
 
         sqlx::query(
             "INSERT OR IGNORE INTO host_profiles (profile_hash, node_id, profile_json)
@@ -237,7 +267,7 @@ impl SwarmStore for SqliteStore {
         .bind(&node_id.0)
         .bind(&profile.username)
         .bind(&profile.hostname)
-        .bind(owner_email)
+        .bind(&owner_norm)
         .bind(&profile_hash.0)
         .execute(&mut *tx)
         .await?;
@@ -252,7 +282,7 @@ impl SwarmStore for SqliteStore {
         expected_revision: Option<u64>,
         event: ProblemEvent,
     ) -> Result<(ProblemAggregate, Vec<OutboxEnvelope>), StoreError> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let (_write_guard, mut tx) = self.begin_write().await?;
 
         let mut agg = load_problem_aggregate(&mut tx, problem_id).await?;
         let loaded_rev = agg.revision;
@@ -282,7 +312,7 @@ impl SwarmStore for SqliteStore {
         problem_id: &ProblemId,
         task_id: &TaskId,
     ) -> Result<WorkerClaimOutcome, StoreError> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let (_write_guard, mut tx) = self.begin_write().await?;
 
         let policy = load_latest_policy(&mut tx).await?;
         let (mut agg, problem_spec) = load_problem_with_spec(&mut tx, problem_id).await?;
@@ -368,7 +398,7 @@ impl SwarmStore for SqliteStore {
     ) -> Result<Vec<OutboxEnvelope>, StoreError> {
         let clamped = limit.clamp(1, 1000);
         let rows = sqlx::query(
-            "SELECT seq, payload_json
+            "SELECT seq, target_node_id, payload_json
              FROM outbox_events
              WHERE seq > ?1
                AND (target_node_id IS NULL OR target_node_id = ?2)
@@ -386,9 +416,13 @@ impl SwarmStore for SqliteStore {
         let mut out = Vec::with_capacity(rows.len());
         for row in rows {
             let seq: i64 = row.try_get("seq")?;
+            let target_node_id = row
+                .try_get::<Option<String>, _>("target_node_id")?
+                .map(NodeId);
             let json: String = row.try_get("payload_json")?;
             out.push(OutboxEnvelope {
                 seq,
+                target_node_id,
                 event: serde_json::from_str(&json)?,
             });
         }
@@ -401,7 +435,8 @@ impl SwarmStore for SqliteStore {
         created_by: &str,
         spec: ProblemSpec,
     ) -> Result<(ProblemAggregate, Vec<OutboxEnvelope>), StoreError> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let (_write_guard, mut tx) = self.begin_write().await?;
+        let created_by = created_by.trim().to_ascii_lowercase();
 
         let policy = load_latest_policy(&mut tx).await?;
         let (host_profile, host_hash) = load_current_node_profile(&mut tx, target_node_id).await?;
@@ -444,7 +479,7 @@ impl SwarmStore for SqliteStore {
         &self,
         problem_id: &ProblemId,
     ) -> Result<ClaimedPlannerTurn, StoreError> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let (_write_guard, mut tx) = self.begin_write().await?;
 
         let (mut agg, problem_spec) = load_problem_with_spec(&mut tx, problem_id).await?;
         let loaded_rev = agg.revision;
@@ -522,7 +557,7 @@ impl SwarmStore for SqliteStore {
         output: PlannerOutput,
         usage: Option<TokenUsage>,
     ) -> Result<PlannerTurnResult, StoreError> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let (_write_guard, mut tx) = self.begin_write().await?;
 
         let mut agg = load_problem_aggregate(&mut tx, problem_id).await?;
         let loaded_rev = agg.revision;
@@ -648,6 +683,7 @@ impl SwarmStore for SqliteStore {
         };
 
         let effects = agg.apply(ProblemEvent::PlannerTurnFinished {
+            turn: turn_number,
             non_blocking_messages,
             cancel_tasks: output.cancel_tasks,
             outcome,
@@ -671,7 +707,7 @@ impl SwarmStore for SqliteStore {
         task_id: &TaskId,
         completion: WorkerCompletion,
     ) -> Result<(ProblemAggregate, Vec<OutboxEnvelope>), StoreError> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let (_write_guard, mut tx) = self.begin_write().await?;
 
         let mut agg = load_problem_aggregate(&mut tx, problem_id).await?;
         let loaded_rev = agg.revision;
@@ -795,7 +831,7 @@ impl SwarmStore for SqliteStore {
         body: String,
         expected_revision: Option<u64>,
     ) -> Result<(MessageId, ProblemAggregate, Vec<OutboxEnvelope>), StoreError> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let (_write_guard, mut tx) = self.begin_write().await?;
 
         let policy = load_latest_policy(&mut tx).await?;
         let (mut agg, problem_spec) = load_problem_with_spec(&mut tx, problem_id).await?;
@@ -856,7 +892,7 @@ impl SwarmStore for SqliteStore {
         &self,
         event: NewAuditEvent,
     ) -> Result<AuditEventResult, StoreError> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let (_write_guard, mut tx) = self.begin_write().await?;
 
         // Ensure task_id actually belongs to problem_id (prevents cross-problem audit pollution).
         let task_exists: Option<i64> =
@@ -1317,7 +1353,7 @@ impl SwarmStore for SqliteStore {
         error: String,
         usage: Option<TokenUsage>,
     ) -> Result<(ProblemAggregate, Vec<OutboxEnvelope>), StoreError> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let (_write_guard, mut tx) = self.begin_write().await?;
 
         let mut agg = load_problem_aggregate(&mut tx, problem_id).await?;
         let loaded_rev = agg.revision;
@@ -1365,7 +1401,10 @@ impl SwarmStore for SqliteStore {
             .await?;
         }
 
-        let effects = agg.apply(ProblemEvent::PlannerTurnFailed { error })?;
+        let effects = agg.apply(ProblemEvent::PlannerTurnFailed {
+            error,
+            turn: turn_number,
+        })?;
         save_problem_aggregate(&mut tx, &agg, loaded_rev).await?;
         let outbox = persist_effects_to_outbox(&mut tx, &agg, &effects).await?;
         tx.commit().await?;
@@ -1458,6 +1497,7 @@ impl SwarmStore for SqliteStore {
     }
 
     async fn prune_outbox(&self, keep_latest_rows: i64) -> Result<u64, StoreError> {
+        let _write_guard = self.write_gate.lock().await;
         let keep = keep_latest_rows.max(100);
         let res = sqlx::query(
             "DELETE FROM outbox_events
@@ -1474,18 +1514,19 @@ impl SwarmStore for SqliteStore {
         &self,
         node_id: &NodeId,
     ) -> Result<Vec<OutboxEnvelope>, StoreError> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let (_write_guard, mut tx) = self.begin_write().await?;
 
         let rows = sqlx::query(
             "SELECT aggregate_json
-             FROM problems
-             WHERE target_node_id = ?1
+             FROM problems p
+             WHERE p.target_node_id = ?1
                AND (
-                   status IN ('active', 'suspended')
-                   OR planner_status = 'running'
-                   OR aggregate_json LIKE '%\"state\":\"running\"%'
-                   OR aggregate_json LIKE '%\"state\":\"cancelling\"%'
-                   OR aggregate_json LIKE '%\"state\":\"dispatched\"%'
+                   p.status IN ('active', 'suspended')
+                   OR p.planner_status = 'running'
+                   OR EXISTS (
+                       SELECT 1 FROM task_runs tr
+                       WHERE tr.problem_id = p.id AND tr.finished_at IS NULL
+                   )
                )",
         )
         .bind(&node_id.0)
@@ -1504,6 +1545,7 @@ impl SwarmStore for SqliteStore {
             if let PlannerStatus::Running { turn, .. } = agg.planner {
                 let err_msg = "swarm-agent restarted while planner turn was running".to_string();
                 let effects = agg.apply(ProblemEvent::PlannerTurnFailed {
+                    turn,
                     error: err_msg.clone(),
                 })?;
                 combined_effects.extend(effects);
@@ -1751,7 +1793,7 @@ impl SwarmStore for SqliteStore {
     ) -> Result<Vec<CollaboratorRecord>, StoreError> {
         let normalized = user_email.trim().to_ascii_lowercase();
         let added_by_norm = added_by.trim().to_ascii_lowercase();
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let (_write_guard, mut tx) = self.begin_write().await?;
         ensure_problem_exists(&mut tx, problem_id).await?;
 
         sqlx::query(
@@ -1775,7 +1817,7 @@ impl SwarmStore for SqliteStore {
         user_email: &str,
     ) -> Result<Vec<CollaboratorRecord>, StoreError> {
         let normalized = user_email.trim().to_ascii_lowercase();
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let (_write_guard, mut tx) = self.begin_write().await?;
         ensure_problem_exists(&mut tx, problem_id).await?;
 
         sqlx::query(
@@ -1790,6 +1832,15 @@ impl SwarmStore for SqliteStore {
         let list = load_collaborators(&mut tx, problem_id).await?;
         tx.commit().await?;
         Ok(list)
+    }
+
+    async fn problem_revision(&self, problem_id: &ProblemId) -> Result<u64, StoreError> {
+        let rev: Option<i64> = sqlx::query_scalar("SELECT revision FROM problems WHERE id = ?1")
+            .bind(&problem_id.0)
+            .fetch_optional(&self.pool)
+            .await?;
+        rev.map(|r| r as u64)
+            .ok_or_else(|| StoreError::NotFound(format!("problem '{}'", problem_id.0)))
     }
 }
 
@@ -1970,7 +2021,11 @@ async fn insert_outbox(
     .fetch_one(&mut **tx)
     .await?;
 
-    Ok(OutboxEnvelope { seq, event })
+    Ok(OutboxEnvelope {
+        seq,
+        target_node_id: target_node_id.cloned(),
+        event,
+    })
 }
 
 async fn load_latest_policy(conn: &mut sqlx::SqliteConnection) -> Result<AdminPolicy, StoreError> {

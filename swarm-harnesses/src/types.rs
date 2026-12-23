@@ -167,9 +167,7 @@ impl OutputAccumulator {
             return Some(final_out);
         }
         if let Some(text) = self.latest_assistant_text {
-            let structured = serde_json::from_str::<Value>(&text)
-                .ok()
-                .filter(Value::is_object);
+            let structured = parse_json_object_tolerant(&text);
             return Some(FinalHarnessResult {
                 text,
                 structured,
@@ -306,6 +304,24 @@ fn schema_to_example_value(schema: &Value, path: &str, notes: &mut Vec<String>) 
         return c.clone();
     }
 
+    if let Some(variants) = obj
+        .get("oneOf")
+        .or_else(|| obj.get("anyOf"))
+        .and_then(Value::as_array)
+        .filter(|arr| !arr.is_empty())
+    {
+        let mut rendered = Vec::with_capacity(variants.len());
+        for (idx, variant) in variants.iter().enumerate() {
+            let v_example = schema_to_example_value(variant, path, notes);
+            if idx == 0 {
+                rendered.push(v_example);
+            } else if !path.is_empty() {
+                notes.push(format!("`{path}` alternative {}: {}", idx + 1, v_example));
+            }
+        }
+        return rendered.into_iter().next().unwrap_or(Value::Null);
+    }
+
     match obj.get("type").and_then(Value::as_str) {
         Some("object") => {
             let mut map = serde_json::Map::new();
@@ -336,4 +352,22 @@ fn schema_to_example_value(schema: &Value, path: &str, notes: &mut Vec<String>) 
         Some("boolean") => Value::Bool(false),
         _ => Value::Null,
     }
+}
+
+/// Parses a JSON object from model output, tolerating whitespace or a single
+/// surrounding markdown code fence (```json ... ```).
+pub(crate) fn parse_json_object_tolerant(raw: &str) -> Option<Value> {
+    let trimmed = raw.trim();
+    if let Ok(v) = serde_json::from_str::<Value>(trimmed)
+        && v.is_object()
+    {
+        return Some(v);
+    }
+
+    let rest = trimmed.strip_prefix("```")?;
+    let after_lang = rest.split_once('\n')?.1;
+    let body = after_lang.trim_end().strip_suffix("```")?.trim();
+    serde_json::from_str::<Value>(body)
+        .ok()
+        .filter(Value::is_object)
 }

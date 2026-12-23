@@ -99,7 +99,8 @@ impl NodeRuntime {
         profile: HostProfile,
         secrets: HostSecrets,
     ) -> Result<Self, AgentError> {
-        let identity = (server_mtls || server_tls_server_name.is_some())
+        let is_https = server_url.starts_with("https://");
+        let identity = (server_mtls || is_https || server_tls_server_name.is_some())
             .then_some((&profile.identity, &secrets));
         let client = ControlPlaneClient::new(
             server_url,

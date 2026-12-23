@@ -75,6 +75,11 @@ impl IntoResponse for ApiError {
                     "policy_version_conflict",
                     err.to_string(),
                 ),
+                StoreError::NodeOwnershipConflict { .. } => (
+                    StatusCode::FORBIDDEN,
+                    "node_ownership_conflict",
+                    err.to_string(),
+                ),
             },
         };
 

@@ -55,4 +55,7 @@ pub enum StoreError {
         expected_version: u64,
         current_version: u64,
     },
+
+    #[error("node '{node_id}' is already owned by a different user")]
+    NodeOwnershipConflict { node_id: String },
 }

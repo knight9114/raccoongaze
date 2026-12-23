@@ -30,6 +30,9 @@ use crate::{
 };
 
 const INITIAL_MESSAGE_WINDOW: usize = 50;
+const LIVE_TASK_WINDOW: usize = 100;
+const LIVE_AUDIT_WINDOW: usize = 100;
+const MAX_TASK_PREVIEW_CHARS: usize = 8 * 1024;
 
 #[derive(Deserialize)]
 pub struct ProblemsQuery {
@@ -444,12 +447,14 @@ pub async fn problem_detail_partial<S: SwarmStore>(
 ) -> Result<Response, UiError> {
     let _ = ensure_user_allowed(&state.store, &client).await?;
     let _ = ensure_problem_access(&state.store, &client, &problem_id).await?;
-    let view = state.store.get_problem_view(&problem_id).await?;
 
-    if query.rev == Some(view.aggregate.revision) {
+    if let Some(client_rev) = query.rev
+        && state.store.problem_revision(&problem_id).await? == client_rev
+    {
         return Ok(StatusCode::NO_CONTENT.into_response());
     }
 
+    let view = state.store.get_problem_view(&problem_id).await?;
     Ok(render_html(ProblemLiveTemplate {
         live: build_problem_live_data(&view, None),
     })?
@@ -697,8 +702,8 @@ fn build_problem_live_data(view: &ProblemDetailView, banner: Option<Banner>) -> 
         })
         .collect();
 
-    let tasks = view
-        .tasks
+    let task_start = view.tasks.len().saturating_sub(LIVE_TASK_WINDOW);
+    let tasks = view.tasks[task_start..]
         .iter()
         .map(|t| {
             let worker_tot = t.worker_usage.total_tokens();
@@ -720,6 +725,13 @@ fn build_problem_live_data(view: &ProblemDetailView, banner: Option<Banner>) -> 
                 (false, true) => format!("audit {} tok", format_tokens(audit_tot)),
                 (false, false) => String::new(),
             };
+            let raw_body = t.output.as_deref().unwrap_or(t.spec.instructions.as_str());
+            let body = if raw_body.chars().count() <= MAX_TASK_PREVIEW_CHARS {
+                raw_body.to_string()
+            } else {
+                let prefix: String = raw_body.chars().take(MAX_TASK_PREVIEW_CHARS).collect();
+                format!("{prefix}\n… [truncated in live view]")
+            };
             TaskItemView {
                 task_id: t.task_id.0.clone(),
                 role: t.spec.role.clone(),
@@ -730,16 +742,13 @@ fn build_problem_live_data(view: &ProblemDetailView, banner: Option<Banner>) -> 
                 ),
                 state: t.state.clone(),
                 usage_label,
-                body: t
-                    .output
-                    .clone()
-                    .unwrap_or_else(|| t.spec.instructions.clone()),
+                body,
             }
         })
         .collect();
 
-    let audit_events = view
-        .audit_events
+    let audit_start = view.audit_events.len().saturating_sub(LIVE_AUDIT_WINDOW);
+    let audit_events = view.audit_events[audit_start..]
         .iter()
         .map(|a| AuditItemView {
             id: a.id,
