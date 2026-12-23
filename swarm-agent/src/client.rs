@@ -18,8 +18,7 @@ use swarm_core::{
 };
 use swarm_sandbox::tls::build_upstream_client_tls;
 use swarm_store::{
-    NewAuditEvent, ProblemDetailView, WorkerClaimOutcome, WorkerCompletion,
-    store::{AuditEventResult, ClaimedPlannerTurn, PendingNodeWork, PlannerTurnResult},
+    NewAuditEvent, PlannerTurnContext, ProblemDetailView, TaskExecutionContext, WorkerClaimOutcome, WorkerCompletion, store::{AuditEventResult, ClaimedPlannerTurn, PendingNodeWork, PlannerTurnResult},
 };
 
 use crate::errors::AgentError;
@@ -317,6 +316,33 @@ impl ControlPlaneClient {
             }
         }
         unreachable!("loop always returns on attempt == MAX_ATTEMPTS")
+    }
+
+    pub async fn get_planner_turn_context(
+        &self,
+        problem_id: &ProblemId,
+        turn: u64,
+        cold_start: bool,
+    ) -> Result<PlannerTurnContext, AgentError> {
+        let url = format!(
+            "{}/problems/{}/planner/turns/{turn}/context?cold_start={cold_start}",
+            self.base_url, problem_id.0
+        );
+        let resp = self.http.get(&url).send().await?;
+        parse_json_response(&url, resp).await
+    }
+
+    pub async fn get_task_context(
+        &self,
+        problem_id: &ProblemId,
+        task_id: &TaskId,
+    ) -> Result<TaskExecutionContext, AgentError> {
+        let url = format!(
+            "{}/problems/{}/tasks/{}/context",
+            self.base_url, problem_id.0, task_id.0
+        );
+        let resp = self.http.get(&url).send().await?;
+        parse_json_response(&url, resp).await
     }
 }
 

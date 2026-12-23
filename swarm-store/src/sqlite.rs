@@ -1,4 +1,4 @@
-use std::{collections::HashMap, sync::Arc};
+use std::{collections::{BTreeSet, HashMap}, sync::Arc};
 
 use sqlx::{AssertSqlSafe, Row, Sqlite, SqlitePool, Transaction};
 use tokio::sync::{Mutex, MutexGuard};
@@ -14,24 +14,16 @@ use swarm_core::{
             resolve_planner_config, resolve_scalar, resolve_worker_config, validate_admin_policy,
         },
         turns::{ProblemSpec, TaskSpec},
-    },
-    hash::hash_host_profile,
-    protocol::{
+    }, hash::hash_host_profile, protocol::{
         AuditDecision, MessageId, NodeId, PlannerDecision, PlannerOutput, ProblemId, SseEvent,
         TaskId, TokenUsage,
-    },
-    state::{
-        Effect, PlannerStatus, PlannerTurnOutcome, ProblemAggregate, ProblemEvent, ProblemStatus,
-        ProposedTask, TaskDenialReason, TaskFailureReason, TaskState, TransitionError,
+    }, state::{
+        Effect, PlannerInboxItem, PlannerStatus, PlannerTurnOutcome, ProblemAggregate, ProblemEvent, ProblemStatus, ProposedTask, TaskDenialReason, TaskFailureReason, TaskState, TransitionError,
     },
 };
 
 use crate::{
-    AuditEventRecord, CollaboratorRecord, NodeSummary, PolicyVersionSummary, ProblemAccessInfo,
-    ProblemDetailView, ProblemMessageRecord, ProblemSummary, TaskView, UsageBreakdownRow,
-    UsageQuery, UsageReport,
-    errors::StoreError,
-    store::{
+    AuditEventRecord, CollaboratorRecord, NodeSummary, PlannerTurnContext, PolicyVersionSummary, ProblemAccessInfo, ProblemDetailView, ProblemMessageRecord, ProblemSummary, TaskExecutionContext, TaskView, UsageBreakdownRow, UsageQuery, UsageReport, errors::StoreError, store::{
         AuditEventResult, AuditPhase, ClaimedPlannerTurn, NewAuditEvent, OutboxEnvelope,
         PendingNodeWork, PlannerTurnResult, SwarmStore, WorkerClaimOutcome, WorkerCompletion,
     },
@@ -1171,36 +1163,7 @@ impl SwarmStore for SqliteStore {
             let task_id = TaskId(row.try_get("id")?);
             let task_spec: TaskSpec =
                 serde_json::from_str(&row.try_get::<String, _>("spec_json")?)?;
-            let state = match aggregate.tasks.get(&task_id).map(|t| &t.state) {
-                Some(TaskState::AuditingProposal) => "auditing_proposal".to_string(),
-                Some(TaskState::Queued) => "queued".to_string(),
-                Some(TaskState::Dispatched) => "dispatched".to_string(),
-                Some(TaskState::Running) => "running".to_string(),
-                Some(TaskState::Cancelling) => "cancelling".to_string(),
-                Some(TaskState::Completed) => "completed".to_string(),
-                Some(TaskState::Cancelled) => "cancelled".to_string(),
-                Some(TaskState::Denied { reason }) => match reason {
-                    TaskDenialReason::PreAuditDenied { reason } => {
-                        format!("denied (pre_audit): {reason}")
-                    }
-                    TaskDenialReason::PolicyConfigRejected { error } => {
-                        format!("denied (policy): {error}")
-                    }
-                },
-                Some(TaskState::Failed { reason }) => match reason {
-                    TaskFailureReason::RuntimeAuditKilled { reason } => {
-                        format!("failed (runtime_audit_killed): {reason}")
-                    }
-                    TaskFailureReason::AuditorErrorFailClosed { error } => {
-                        format!("failed (auditor_error): {error}")
-                    }
-                    TaskFailureReason::TimedOut => "failed (timed_out)".to_string(),
-                    TaskFailureReason::ExecutionFailed { error } => {
-                        format!("failed (execution): {error}")
-                    }
-                },
-                None => "unknown".to_string(),
-            };
+            let state = format_task_state(aggregate.tasks.get(&task_id).map(|t| &t.state));
 
             let worker_usage = worker_usage_map
                 .get(&task_id.0)
@@ -1842,6 +1805,194 @@ impl SwarmStore for SqliteStore {
         rev.map(|r| r as u64)
             .ok_or_else(|| StoreError::NotFound(format!("problem '{}'", problem_id.0)))
     }
+
+    async fn get_task_context(
+        &self,
+        problem_id: &ProblemId,
+        task_id: &TaskId,
+    ) -> Result<TaskExecutionContext, StoreError> {
+        let mut tx = self.pool.begin().await?;
+        let (agg, problem_spec) = load_problem_with_spec(&mut tx, problem_id).await?;
+        let task_spec = load_task_spec(&mut tx, problem_id, task_id).await?;
+        let task_state = agg
+            .tasks
+            .get(task_id)
+            .map(|t| t.state.clone())
+            .ok_or_else(|| StoreError::NotFound(format!("task '{}'", task_id.0)))?;
+
+        Ok(TaskExecutionContext {
+            problem_spec,
+            task_spec,
+            task_state,
+        })
+    }
+
+    async fn get_planner_turn_context(
+        &self,
+        problem_id: &ProblemId,
+        turn_number: u64,
+        cold_start: bool,
+        message_limit: usize,
+        task_limit: usize,
+    ) -> Result<PlannerTurnContext, StoreError> {
+        const SQLITE_IN_CHUNK: usize = 200;
+
+        let mut tx = self.pool.begin().await?;
+        let (agg, spec) = load_problem_with_spec(&mut tx, problem_id).await?;
+
+        let (msg_rows, task_rows) = if cold_start {
+            let msg_lim = message_limit.clamp(1, 200) as i64;
+            let task_lim = task_limit.clamp(1, 200) as i64;
+
+            let m_rows = sqlx::query(
+                r#"
+                SELECT id, sender, sender_email, blocking, body, created_at
+                FROM (
+                    SELECT rowid AS row_ord, id, sender, sender_email, blocking, body, created_at
+                    FROM messages
+                    WHERE problem_id = ?1
+                    ORDER BY rowid DESC
+                    LIMIT ?2
+                )
+                ORDER BY row_ord ASC
+                "#,
+            )
+            .bind(&problem_id.0)
+            .bind(msg_lim)
+            .fetch_all(&mut *tx)
+            .await?;
+
+            let t_rows = sqlx::query(
+                r#"
+                SELECT id, spec_json, output_text, created_at, updated_at
+                FROM (
+                    SELECT t.rowid AS row_ord, t.id, t.spec_json, tr.output_text, t.created_at,
+                           COALESCE(tr.finished_at, tr.started_at, t.created_at) AS updated_at
+                    FROM tasks t
+                    LEFT JOIN task_runs tr ON tr.task_id = t.id
+                    WHERE t.problem_id = ?1
+                    ORDER BY t.rowid DESC
+                    LIMIT ?2
+                )
+                ORDER BY row_ord ASC
+                "#,
+            )
+            .bind(&problem_id.0)
+            .bind(task_lim)
+            .fetch_all(&mut *tx)
+            .await?;
+
+            (m_rows, t_rows)
+        } else {
+            let batch_json: String = sqlx::query_scalar(
+                "SELECT inbox_batch_json
+                 FROM planner_turns
+                 WHERE problem_id = ?1 AND turn_number = ?2",
+            )
+            .bind(&problem_id.0)
+            .bind(turn_number as i64)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or_else(|| {
+                StoreError::NotFound(format!("planner_turn ({}, {})", problem_id.0, turn_number))
+            })?;
+
+            let batch: Vec<PlannerInboxItem> = serde_json::from_str(&batch_json)?;
+            let mut msg_ids = BTreeSet::new();
+            let mut task_ids = BTreeSet::new();
+            for item in &batch {
+                match item {
+                    PlannerInboxItem::UserMessage { message_id } => {
+                        msg_ids.insert(message_id.0.as_str());
+                    }
+                    PlannerInboxItem::TaskOutcome { task_id } => {
+                        task_ids.insert(task_id.0.as_str());
+                    }
+                    PlannerInboxItem::ProblemSubmitted => {}
+                }
+            }
+
+            let msg_id_vec: Vec<&str> = msg_ids.into_iter().collect();
+            let mut m_rows = Vec::with_capacity(msg_id_vec.len());
+            for chunk in msg_id_vec.chunks(SQLITE_IN_CHUNK) {
+                let placeholders = vec!["?"; chunk.len()].join(", ");
+                let sql = format!(
+                    "SELECT rowid AS row_ord, id, sender, sender_email, blocking, body, created_at
+                     FROM messages
+                     WHERE problem_id = ? AND id IN ({placeholders})
+                     ORDER BY rowid ASC"
+                );
+                let mut q = sqlx::query(AssertSqlSafe(sql)).bind(&problem_id.0);
+                for id in chunk {
+                    q = q.bind(*id);
+                }
+                m_rows.extend(q.fetch_all(&mut *tx).await?);
+            }
+            if msg_id_vec.len() > SQLITE_IN_CHUNK {
+                m_rows.sort_by_key(|r| r.try_get::<i64, _>("row_ord").unwrap_or(0));
+            }
+
+            let task_id_vec: Vec<&str> = task_ids.into_iter().collect();
+            let mut t_rows = Vec::with_capacity(task_id_vec.len());
+            for chunk in task_id_vec.chunks(SQLITE_IN_CHUNK) {
+                let placeholders = vec!["?"; chunk.len()].join(", ");
+                let sql = format!(
+                    "SELECT t.rowid AS row_ord, t.id, t.spec_json, tr.output_text, t.created_at,
+                            COALESCE(tr.finished_at, tr.started_at, t.created_at) AS updated_at
+                     FROM tasks t
+                     LEFT JOIN task_runs tr ON tr.task_id = t.id
+                     WHERE t.problem_id = ? AND t.id IN ({placeholders})
+                     ORDER BY t.rowid ASC"
+                );
+                let mut q = sqlx::query(AssertSqlSafe(sql)).bind(&problem_id.0);
+                for id in chunk {
+                    q = q.bind(*id);
+                }
+                t_rows.extend(q.fetch_all(&mut *tx).await?);
+            }
+            if task_id_vec.len() > SQLITE_IN_CHUNK {
+                t_rows.sort_by_key(|r| r.try_get::<i64, _>("row_ord").unwrap_or(0));
+            }
+
+            (m_rows, t_rows)
+        };
+
+        let mut messages = Vec::with_capacity(msg_rows.len());
+        for row in msg_rows {
+            messages.push(ProblemMessageRecord {
+                message_id: MessageId(row.try_get("id")?),
+                sender: row.try_get("sender")?,
+                sender_email: row.try_get("sender_email")?,
+                blocking: row.try_get::<i64, _>("blocking")? != 0,
+                body: row.try_get("body")?,
+                created_at: row.try_get("created_at")?,
+            });
+        }
+
+        let mut tasks = Vec::with_capacity(task_rows.len());
+        for row in task_rows {
+            let task_id = TaskId(row.try_get("id")?);
+            let task_spec: TaskSpec =
+                serde_json::from_str(&row.try_get::<String, _>("spec_json")?)?;
+            let state = format_task_state(agg.tasks.get(&task_id).map(|t| &t.state));
+            tasks.push(TaskView {
+                task_id,
+                spec: task_spec,
+                state,
+                output: row.try_get("output_text")?,
+                worker_usage: TokenUsage::default(),
+                audit_usage: TokenUsage::default(),
+                created_at: row.try_get("created_at")?,
+                updated_at: row.try_get("updated_at")?,
+            });
+        }
+
+        Ok(PlannerTurnContext {
+            spec,
+            messages,
+            tasks,
+        })
+    }
 }
 
 async fn persist_effects_to_outbox(
@@ -2369,5 +2520,38 @@ fn normalize_until_bound(raw: &str) -> String {
         format!("{s}T23:59:59.999Z")
     } else {
         s.to_string()
+    }
+}
+
+fn format_task_state(state: Option<&TaskState>) -> String {
+    match state {
+        Some(TaskState::AuditingProposal) => "auditing_proposal".to_string(),
+        Some(TaskState::Queued) => "queued".to_string(),
+        Some(TaskState::Dispatched) => "dispatched".to_string(),
+        Some(TaskState::Running) => "running".to_string(),
+        Some(TaskState::Cancelling) => "cancelling".to_string(),
+        Some(TaskState::Completed) => "completed".to_string(),
+        Some(TaskState::Cancelled) => "cancelled".to_string(),
+        Some(TaskState::Denied { reason }) => match reason {
+            TaskDenialReason::PreAuditDenied { reason } => {
+                format!("denied (pre_audit): {reason}")
+            }
+            TaskDenialReason::PolicyConfigRejected { error } => {
+                format!("denied (policy): {error}")
+            }
+        },
+        Some(TaskState::Failed { reason }) => match reason {
+            TaskFailureReason::RuntimeAuditKilled { reason } => {
+                format!("failed (runtime_audit_killed): {reason}")
+            }
+            TaskFailureReason::AuditorErrorFailClosed { error } => {
+                format!("failed (auditor_error): {error}")
+            }
+            TaskFailureReason::TimedOut => "failed (timed_out)".to_string(),
+            TaskFailureReason::ExecutionFailed { error } => {
+                format!("failed (execution): {error}")
+            }
+        },
+        None => "unknown".to_string(),
     }
 }

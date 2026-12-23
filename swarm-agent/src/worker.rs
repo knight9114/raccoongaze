@@ -85,19 +85,18 @@ pub async fn run_worker_task(
 
     // Resolve the Auditor config upfront if runtime tool auditing is active for this worker.
     let setup: Result<_, AgentError> = async {
-        let view = client.get_problem_view(problem_id).await?;
-        let task_spec = client.get_task_spec(problem_id, task_id).await?;
+        let ctx = client.get_task_context(problem_id, task_id).await?;
         let audit_cfg = cfg.runtime_audit();
         let auditor_cfg = if audit_cfg.enabled {
-            Some(Arc::new(resolve_auditor(&view.spec)?))
+            Some(Arc::new(resolve_auditor(&ctx.problem_spec)?))
         } else {
             None
         };
-        Ok((view, task_spec, auditor_cfg))
+        Ok((ctx.problem_spec, ctx.task_spec, auditor_cfg))
     }
     .await;
 
-    let (view, task_spec, auditor_cfg) = match setup {
+    let (problem_spec_val, task_spec, auditor_cfg) = match setup {
         Ok(v) => v,
         Err(err) => {
             let _ = client
@@ -127,11 +126,11 @@ pub async fn run_worker_task(
     let audit_cfg = cfg.runtime_audit();
     let reviewed_tools = Arc::new(audit_cfg.reviewed_tools.clone());
     let fail_closed = audit_cfg.fail_closed_on_error;
-    let problem_spec = Arc::new(view.spec.clone());
+    let problem_spec = Arc::new(problem_spec_val);
     let task_spec_arc = Arc::new(task_spec.clone());
     let secrets_arc = Arc::new(secrets.clone());
     let sys_prompt = worker_system_prompt(&task_spec);
-    let task_prompt = worker_task_prompt(&view.spec, &task_spec);
+    let task_prompt = worker_task_prompt(&problem_spec, &task_spec);
     let run_uuid = Uuid::now_v7().to_string();
     let run_id = format!("work-{}-{run_uuid}", task_id.0);
 

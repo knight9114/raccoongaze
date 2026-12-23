@@ -385,6 +385,50 @@ async fn rest_read_and_write_endpoints_round_trip() {
         .unwrap();
     assert_eq!(fetched_spec, task_spec);
 
+    let task_ctx: swarm_store::TaskExecutionContext = client
+        .get(format!(
+            "{}/problems/{}/tasks/{}/context",
+            server.base_url, problem_id.0, task_id.0
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(task_ctx.task_spec, task_spec);
+    assert_eq!(
+        task_ctx.task_state,
+        swarm_core::state::TaskState::AuditingProposal
+    );
+
+    let planner_ctx: swarm_store::PlannerTurnContext = client
+        .get(format!(
+            "{}/problems/{}/planner/turns/{turn}/context?cold_start=true",
+            server.base_url, problem_id.0
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(planner_ctx.tasks.len(), 1);
+    assert_eq!(planner_ctx.tasks[0].task_id, task_id);
+
+    let resumed_ctx: swarm_store::PlannerTurnContext = client
+        .get(format!(
+            "{}/problems/{}/planner/turns/{turn}/context?cold_start=false",
+            server.base_url, problem_id.0
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(resumed_ctx.tasks.is_empty()); // Turn 1 inbox only had ProblemSubmitted
+
     let usage_resp = client
         .get(format!(
             "{}/usage?problem_id={}",

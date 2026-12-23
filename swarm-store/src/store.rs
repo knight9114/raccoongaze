@@ -14,7 +14,7 @@ use swarm_core::{
     protocol::{
         AuditDecision, MessageId, NodeId, PlannerOutput, ProblemId, SseEvent, TaskId, TokenUsage,
     },
-    state::{PlannerInboxItem, ProblemAggregate, ProblemEvent, TaskFailureReason},
+    state::{PlannerInboxItem, ProblemAggregate, ProblemEvent, TaskFailureReason, TaskState},
 };
 
 use crate::errors::StoreError;
@@ -360,6 +360,21 @@ pub trait SwarmStore: Send + Sync {
         &self,
         problem_id: &ProblemId,
     ) -> impl Future<Output = Result<u64, StoreError>> + Send;
+
+    fn get_task_context(
+        &self,
+        problem_id: &ProblemId,
+        task_id: &TaskId,
+    ) -> impl Future<Output = Result<TaskExecutionContext, StoreError>> + Send;
+
+    fn get_planner_turn_context(
+        &self,
+        problem_id: &ProblemId,
+        turn_number: u64,
+        cold_start: bool,
+        message_limit: usize,
+        task_limit: usize,
+    ) -> impl Future<Output = Result<PlannerTurnContext, StoreError>> + Send;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -441,4 +456,18 @@ pub struct ProblemDetailView {
     pub usage_by_model: Vec<UsageBreakdownRow>,
     pub created_at: String,
     pub updated_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskExecutionContext {
+    pub problem_spec: ProblemSpec,
+    pub task_spec: TaskSpec,
+    pub task_state: TaskState,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlannerTurnContext {
+    pub spec: ProblemSpec,
+    pub messages: Vec<ProblemMessageRecord>,
+    pub tasks: Vec<TaskView>,
 }

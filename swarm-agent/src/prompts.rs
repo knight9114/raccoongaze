@@ -14,7 +14,7 @@ use swarm_core::{
     state::PlannerInboxItem,
 };
 use swarm_harnesses::{FinalHarnessResult, NormalizedToolCall};
-use swarm_store::{ProblemDetailView, store::ClaimedPlannerTurn};
+use swarm_store::{PlannerTurnContext, store::ClaimedPlannerTurn};
 
 use crate::errors::AgentError;
 
@@ -143,7 +143,7 @@ pub fn planner_system_prompt(
 }
 
 pub fn planner_turn_prompt(
-    view: &ProblemDetailView,
+    ctx: &PlannerTurnContext,
     claimed: &ClaimedPlannerTurn,
     resuming_session: bool,
 ) -> String {
@@ -166,12 +166,12 @@ pub fn planner_turn_prompt(
         .collect();
 
     if resuming_session {
-        let new_messages: Vec<_> = view
+        let new_messages: Vec<_> = ctx
             .messages
             .iter()
             .filter(|m| new_msg_ids.contains(m.message_id.0.as_str()))
             .collect();
-        let new_outcomes: Vec<Value> = view
+        let new_outcomes: Vec<Value> = ctx
             .tasks
             .iter()
             .filter(|t| new_task_ids.contains(t.task_id.0.as_str()))
@@ -202,11 +202,11 @@ pub fn planner_turn_prompt(
 
     // Turn 1 (or cold-start fallback if session dir was lost)
     let inbox_json = serde_json::to_string_pretty(&claimed.inbox_batch).unwrap_or_default();
-    let msg_start = view.messages.len().saturating_sub(MAX_COLD_START_MESSAGES);
+    let msg_start = ctx.messages.len().saturating_sub(MAX_COLD_START_MESSAGES);
     let messages_json =
-        serde_json::to_string_pretty(&view.messages[msg_start..]).unwrap_or_default();
-    let task_start = view.tasks.len().saturating_sub(MAX_COLD_START_TASKS);
-    let capped_tasks: Vec<Value> = view.tasks[task_start..]
+        serde_json::to_string_pretty(&ctx.messages[msg_start..]).unwrap_or_default();
+    let task_start = ctx.tasks.len().saturating_sub(MAX_COLD_START_TASKS);
+    let capped_tasks: Vec<Value> = ctx.tasks[task_start..]
         .iter()
         .map(|t| {
             json!({
@@ -231,7 +231,7 @@ pub fn planner_turn_prompt(
          ```json\n{}\n```\n\
          </untrusted_data nonce=\"{nonce}\">\n\n\
          Inspect any files you need, then output your PlannerOutput JSON.",
-        view.spec.statement, claimed.turn_number, inbox_json, messages_json, tasks_json
+        ctx.spec.statement, claimed.turn_number, inbox_json, messages_json, tasks_json
     )
 }
 

@@ -17,9 +17,9 @@ use swarm_core::{
     protocol::{MessageId, NodeId, PlannerOutput, ProblemId, TaskId, TokenUsage},
     state::{ProblemAggregate, ProblemEvent},
 };
-use swarm_store::store::{
+use swarm_store::{PlannerTurnContext, TaskExecutionContext, store::{
     AuditEventResult, ClaimedPlannerTurn, PendingNodeWork, PlannerTurnResult,
-};
+}};
 use swarm_store::{
     CollaboratorRecord, NewAuditEvent, NodeSummary, PolicyVersionSummary, ProblemDetailView,
     ProblemSummary, SwarmStore, UsageQuery, UsageReport, WorkerClaimOutcome, WorkerCompletion,
@@ -94,6 +94,14 @@ pub fn api_router<S: SwarmStore + Clone + 'static>(state: AppState<S>) -> Router
         .route(
             "/problems/{problem_id}/collaborators/{email}",
             delete(remove_collaborator::<S>),
+        )
+        .route(
+            "/problems/{problem_id}/planner/turns/{turn}/context",
+            get(get_planner_turn_context::<S>),
+        )
+        .route(
+            "/problems/{problem_id}/tasks/{task_id}/context",
+            get(get_task_context::<S>),
         )
         .route("/usage", get(get_usage_report::<S>))
         .route_layer(middleware::from_fn_with_state(
@@ -723,4 +731,44 @@ async fn remove_collaborator<S: SwarmStore>(
     let _ = ensure_problem_manager(&state.store, &client, &problem_id).await?;
     let updated = state.store.remove_collaborator(&problem_id, &email).await?;
     Ok(Json(updated))
+}
+
+#[derive(Default, Deserialize)]
+pub struct PlannerContextQuery {
+    #[serde(default)]
+    pub cold_start: bool,
+    pub message_limit: Option<usize>,
+    pub task_limit: Option<usize>,
+}
+
+async fn get_planner_turn_context<S: SwarmStore>(
+    State(state): State<AppState<S>>,
+    Extension(client): Extension<AuthenticatedClient>,
+    Path((problem_id, turn)): Path<(ProblemId, u64)>,
+    Query(query): Query<PlannerContextQuery>,
+) -> Result<Json<PlannerTurnContext>, ApiError> {
+    let target_node_id = state.store.problem_target_node(&problem_id).await?;
+    ensure_node_owner(&state.store, &client, &target_node_id).await?;
+    let ctx = state
+        .store
+        .get_planner_turn_context(
+            &problem_id,
+            turn,
+            query.cold_start,
+            query.message_limit.unwrap_or(30),
+            query.task_limit.unwrap_or(40),
+        )
+        .await?;
+    Ok(Json(ctx))
+}
+
+async fn get_task_context<S: SwarmStore>(
+    State(state): State<AppState<S>>,
+    Extension(client): Extension<AuthenticatedClient>,
+    Path((problem_id, task_id)): Path<(ProblemId, TaskId)>,
+) -> Result<Json<TaskExecutionContext>, ApiError> {
+    let target_node_id = state.store.problem_target_node(&problem_id).await?;
+    ensure_node_owner(&state.store, &client, &target_node_id).await?;
+    let ctx = state.store.get_task_context(&problem_id, &task_id).await?;
+    Ok(Json(ctx))
 }

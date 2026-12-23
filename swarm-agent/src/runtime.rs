@@ -547,12 +547,8 @@ impl NodeRuntime {
         task_id: &TaskId,
         kill_rx: oneshot::Receiver<String>,
     ) -> Result<(), AgentError> {
-        let view = self.client.get_problem_view(problem_id).await?;
-        let needs_audit = matches!(
-            view.aggregate.tasks.get(task_id).map(|t| &t.state),
-            Some(swarm_core::state::TaskState::AuditingProposal)
-        );
-        if !needs_audit {
+        let ctx = self.client.get_task_context(problem_id, task_id).await?;
+        if !matches!(ctx.task_state, swarm_core::state::TaskState::AuditingProposal) {
             tracing::debug!(
                 problem = %problem_id.0,
                 task = %task_id.0,
@@ -560,14 +556,13 @@ impl NodeRuntime {
             );
             return Ok(());
         }
-        let task_spec = self.client.get_task_spec(problem_id, task_id).await?;
         let policy = self.policy.read().await.clone();
 
         let auditor_cfg = match resolve_auditor_config(
             &policy,
             &self.profile,
             self.profile_hash.clone(),
-            &view.spec,
+            &ctx.problem_spec,
         ) {
             Ok(cfg) => cfg,
             Err(err) => {
@@ -604,8 +599,8 @@ impl NodeRuntime {
                 secrets: &self.secrets,
                 problem_id,
                 task_id,
-                problem_spec: &view.spec,
-                task_spec: &task_spec,
+                problem_spec: &ctx.problem_spec,
+                task_spec: &ctx.task_spec,
             },
             Some(kill_rx),
         )

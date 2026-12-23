@@ -55,21 +55,6 @@ pub async fn run_planner_turn(
         "starting planner turn"
     );
 
-    let view = match client.get_problem_view(problem_id).await {
-        Ok(v) => v,
-        Err(err) => {
-            let _ = report_planner_failure(
-                client,
-                problem_id,
-                turn,
-                format!("failed to fetch problem view: {err}"),
-                None,
-            )
-            .await;
-            return Err(err);
-        }
-    };
-
     let home_rel = std::path::PathBuf::from(&problem_id.0).join("planner");
     // Stored outside the bind-mounted `planner/` directory so sandboxed code cannot symlink it.
     let session_marker = cfg
@@ -84,9 +69,28 @@ pub async fn run_planner_turn(
             .await
             .ok()
             .is_some_and(|s| s.trim() == harness_tag);
+
+    let ctx = match client
+        .get_planner_turn_context(problem_id, turn, !resuming_session)
+        .await
+    {
+        Ok(c) => c,
+        Err(err) => {
+            let _ = report_planner_failure(
+                client,
+                problem_id,
+                turn,
+                format!("failed to fetch planner turn context: {err}"),
+                None,
+            )
+            .await;
+            return Err(err);
+        }
+    };
+
     let capabilities = cfg.capabilities();
     let sys_prompt = planner_system_prompt(&capabilities, cfg.available_worker_models());
-    let turn_prompt = planner_turn_prompt(&view, &claimed, resuming_session);
+    let turn_prompt = planner_turn_prompt(&ctx, &claimed, resuming_session);
     let schema = planner_output_schema();
     let run_id = format!("plan-{}-t{turn}-{}", problem_id.0, Uuid::now_v7());
     let tool_audit_hook = (cfg.harness().kind == HarnessKind::Codex).then(|| {
