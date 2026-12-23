@@ -1,28 +1,33 @@
-use std::collections::BTreeSet;
-use std::path::PathBuf;
+use std::{collections::BTreeSet, path::PathBuf};
 
 use askama::Template;
-use axum::Extension;
-use axum::extract::{Form, Path, Query, RawForm, State};
-use axum::http::{HeaderMap, HeaderValue, StatusCode};
-use axum::response::{Html, IntoResponse, Response};
+use axum::{
+    Extension,
+    extract::{Form, Path, Query, RawForm, State},
+    http::{HeaderMap, HeaderValue, StatusCode},
+    response::{Html, IntoResponse, Response},
+};
 use serde::Deserialize;
 
-use swarm_core::config::turns::{PlannerSpec, ProblemSpec, WorkerSpec};
-use swarm_core::config::policy::AdminPolicy;
-use swarm_core::config::primitives::{
-    AgentRole, ModelId, RLimitOverride, PolicyScalar, PolicySet,
+use swarm_core::{
+    config::{
+        policy::AdminPolicy,
+        primitives::{AgentRole, ModelId, PolicyScalar, PolicySet, RLimitOverride},
+        turns::{PlannerSpec, ProblemSpec, WorkerSpec},
+    },
+    protocol::{NodeId, ProblemId, TaskId},
+    state::{PlannerStatus, ProblemEvent, ProblemStatus},
 };
-use swarm_core::protocol::{NodeId, ProblemId, TaskId};
-use swarm_core::state::{PlannerStatus, ProblemEvent, ProblemStatus};
 use swarm_store::{CollaboratorRecord, NodeSummary, ProblemDetailView, ProblemSummary, SwarmStore};
 
-use crate::state::AppState;
-use crate::tls::{
-    AuthenticatedClient, ProblemAccessLevel, ensure_email_allowed_by_policy, ensure_node_owner,
-    ensure_problem_access, ensure_problem_manager, ensure_user_allowed,
+use crate::{
+    state::AppState,
+    tls::{
+        AuthenticatedClient, ProblemAccessLevel, ensure_email_allowed_by_policy, ensure_node_owner,
+        ensure_problem_access, ensure_problem_manager, ensure_user_allowed,
+    },
+    ui::{Banner, UiError, format_tokens, is_admin_client, render_html},
 };
-use crate::ui::{Banner, UiError, format_tokens, is_admin_client, render_html};
 
 const INITIAL_MESSAGE_WINDOW: usize = 50;
 
@@ -215,7 +220,10 @@ pub async fn problems_page<S: SwarmStore>(
     let is_admin = is_admin_client(&state.store, &client).await;
     let owner_filter = (!is_admin).then_some(actor.as_str());
     let nodes = state.store.list_nodes(owner_filter).await?;
-    let problems = state.store.list_problems(query.limit.unwrap_or(50), owner_filter).await?;
+    let problems = state
+        .store
+        .list_problems(query.limit.unwrap_or(50), owner_filter)
+        .await?;
     let policy = state.store.latest_policy().await?;
 
     let selected_node = nodes.first();
@@ -329,10 +337,16 @@ pub async fn create_problem_ui<S: SwarmStore>(
         );
     }
     if statement.trim().is_empty() {
-        return inline_alert(StatusCode::BAD_REQUEST, "Problem statement must not be empty.");
+        return inline_alert(
+            StatusCode::BAD_REQUEST,
+            "Problem statement must not be empty.",
+        );
     }
     if problem_directory.trim().is_empty() {
-        return inline_alert(StatusCode::BAD_REQUEST, "Project directory must not be empty.");
+        return inline_alert(
+            StatusCode::BAD_REQUEST,
+            "Project directory must not be empty.",
+        );
     }
 
     let max_planner_turns = match parse_optional_u64(max_planner_turns_raw.as_deref()) {
@@ -575,43 +589,43 @@ pub async fn add_collaborator_ui<S: SwarmStore>(
     let info = state.store.problem_access_info(&problem_id).await?;
     let email = form.email.trim().to_ascii_lowercase();
 
-    let (collaborators, banner) = if email.is_empty()
-        || !email.contains('@')
-        || email.chars().any(char::is_whitespace)
-    {
-        (
-            state.store.list_collaborators(&problem_id).await?,
-            Some(Banner::error("Enter a valid email address.")),
-        )
-    } else if info.created_by.eq_ignore_ascii_case(&email)
-        || info.node_owner_email.eq_ignore_ascii_case(&email)
-    {
-        (
-            state.store.list_collaborators(&problem_id).await?,
-            Some(Banner::notice(format!("{email} already owns this problem."))),
-        )
-    } else if ensure_email_allowed_by_policy(&state.store, &email)
-        .await
-        .is_err()
-    {
-        (
-            state.store.list_collaborators(&problem_id).await?,
-            Some(Banner::error(format!(
-                "'{email}' is not in AdminPolicy allowed_users."
-            ))),
-        )
-    } else {
-        let updated = state
-            .store
-            .add_collaborator(&problem_id, &email, &actor)
-            .await?;
-        (
-            updated,
-            Some(Banner::notice(format!(
-                "Added collaborator {email} (can view, message, and cancel)."
-            ))),
-        )
-    };
+    let (collaborators, banner) =
+        if email.is_empty() || !email.contains('@') || email.chars().any(char::is_whitespace) {
+            (
+                state.store.list_collaborators(&problem_id).await?,
+                Some(Banner::error("Enter a valid email address.")),
+            )
+        } else if info.created_by.eq_ignore_ascii_case(&email)
+            || info.node_owner_email.eq_ignore_ascii_case(&email)
+        {
+            (
+                state.store.list_collaborators(&problem_id).await?,
+                Some(Banner::notice(format!(
+                    "{email} already owns this problem."
+                ))),
+            )
+        } else if ensure_email_allowed_by_policy(&state.store, &email)
+            .await
+            .is_err()
+        {
+            (
+                state.store.list_collaborators(&problem_id).await?,
+                Some(Banner::error(format!(
+                    "'{email}' is not in AdminPolicy allowed_users."
+                ))),
+            )
+        } else {
+            let updated = state
+                .store
+                .add_collaborator(&problem_id, &email, &actor)
+                .await?;
+            (
+                updated,
+                Some(Banner::notice(format!(
+                    "Added collaborator {email} (can view, message, and cancel)."
+                ))),
+            )
+        };
 
     render_html(ProblemCollaboratorsTemplate {
         collab: CollaboratorsData {
@@ -635,10 +649,7 @@ pub async fn remove_collaborator_ui<S: SwarmStore>(
     let info = state.store.problem_access_info(&problem_id).await?;
     let email = form.email.trim().to_ascii_lowercase();
 
-    let updated = state
-        .store
-        .remove_collaborator(&problem_id, &email)
-        .await?;
+    let updated = state.store.remove_collaborator(&problem_id, &email).await?;
 
     render_html(ProblemCollaboratorsTemplate {
         collab: CollaboratorsData {
@@ -792,13 +803,8 @@ fn compute_node_model_options(
 ) -> NodeModelOptions {
     let planner_models = legal_models_for_role(policy, AgentRole::Planner);
     let policy_workers = legal_models_for_role(policy, AgentRole::Worker);
-    let planner_default_model = node.and_then(|n| {
-        n.profile
-            .planner
-            .model
-            .as_ref()
-            .map(|m| m.0.clone())
-    });
+    let planner_default_model =
+        node.and_then(|n| n.profile.planner.model.as_ref().map(|m| m.0.clone()));
 
     let worker_models = match node {
         Some(n) if !n.profile.worker.inherit_policy_models => policy_workers

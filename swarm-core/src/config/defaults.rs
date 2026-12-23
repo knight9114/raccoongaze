@@ -6,8 +6,8 @@ use crate::config::{
         RLimitPolicy,
     },
     primitives::{
-        AgentRole, AllowedScheme, AllowedUpstream, FsAccessMode, McpAccessMode, PolicyVersion,
-        PortRule, PolicyScalar, PolicySet, PolicyToggle, ToolCategory,
+        AgentRole, AllowedScheme, AllowedUpstream, FsAccessMode, McpAccessMode, PolicyScalar,
+        PolicySet, PolicyToggle, PolicyVersion, PortRule, ToolCategory,
     },
 };
 
@@ -45,11 +45,11 @@ pub const MIN_MAX_PARALLEL_WORKERS: u64 = 1;
 pub const MAX_MAX_PARALLEL_WORKERS: u64 = 8;
 
 pub const DEFAULT_TASK_TIMEOUT_SECS: u64 = 2 * HOUR;
-pub const MIN_TASK_TIMEOUT_SECS: u64 = 1 * MINUTE;
+pub const MIN_TASK_TIMEOUT_SECS: u64 = MINUTE;
 pub const MAX_TASK_TIMEOUT_SECS: u64 = 12 * HOUR;
 
 pub const DEFAULT_PLANNER_TIMEOUT_SECS: u64 = 2 * HOUR;
-pub const MIN_PLANNER_TIMEOUT_SECS: u64 = 1 * MINUTE;
+pub const MIN_PLANNER_TIMEOUT_SECS: u64 = MINUTE;
 pub const MAX_PLANNER_TIMEOUT_SECS: u64 = 12 * HOUR;
 
 pub const DEFAULT_MAX_CONTEXT_SIZE: u64 = 128_000;

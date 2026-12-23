@@ -1,13 +1,17 @@
-use std::collections::{BTreeMap, BTreeSet};
-use std::net::{Ipv4Addr, SocketAddrV4};
-use std::path::{Path, PathBuf};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    net::{Ipv4Addr, SocketAddrV4},
+    path::{Path, PathBuf},
+};
 
 use serde_json::{Value, json};
 
-use swarm_core::config::effective::{ApiKeySource, ResolvedMcpServer, ResolvedMcpTransport};
-use swarm_core::config::primitives::{
-    AgentRole, ExtraMount, FsAccessMode, HarnessKind, McpAccessMode, McpAuthScheme, McpServerId,
-    ModelId, SecretString, ToolCategory,
+use swarm_core::config::{
+    effective::{ApiKeySource, ResolvedMcpServer, ResolvedMcpTransport},
+    primitives::{
+        AgentRole, ExtraMount, FsAccessMode, HarnessKind, McpAccessMode, McpAuthScheme,
+        McpServerId, ModelId, SecretString, ToolCategory,
+    },
 };
 use swarm_harnesses::{
     FinalHarnessResult, HarnessError, HarnessEvent, HarnessRunRequest, OutputAccumulator,

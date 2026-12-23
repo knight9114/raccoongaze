@@ -1,28 +1,39 @@
-use axum::extract::{Path, Query, State};
-use axum::http::{Method, StatusCode};
-use axum::routing::{delete, get, post, put};
-use axum::{Extension, Json, Router, middleware};
+use axum::{
+    Extension, Json, Router,
+    extract::{Path, Query, State},
+    http::{Method, StatusCode},
+    middleware,
+    routing::{delete, get, post, put},
+};
 use serde::{Deserialize, Serialize};
 
-use swarm_core::config::host::HostProfile;
-use swarm_core::config::turns::{ProblemSpec, TaskSpec};
-use swarm_core::config::policy::AdminPolicy;
-use swarm_core::state::{ProblemAggregate, ProblemEvent};
-use swarm_core::config::primitives::{AgentRole, HostProfileHash, PolicyVersion};
-use swarm_core::protocol::{MessageId, NodeId, PlannerOutput, ProblemId, TaskId, TokenUsage};
-use swarm_store::store::{AuditEventResult, ClaimedPlannerTurn, PendingNodeWork, PlannerTurnResult};
+use swarm_core::{
+    config::{
+        host::HostProfile,
+        policy::AdminPolicy,
+        primitives::{AgentRole, HostProfileHash, PolicyVersion},
+        turns::{ProblemSpec, TaskSpec},
+    },
+    protocol::{MessageId, NodeId, PlannerOutput, ProblemId, TaskId, TokenUsage},
+    state::{ProblemAggregate, ProblemEvent},
+};
+use swarm_store::store::{
+    AuditEventResult, ClaimedPlannerTurn, PendingNodeWork, PlannerTurnResult,
+};
 use swarm_store::{
     CollaboratorRecord, NewAuditEvent, NodeSummary, PolicyVersionSummary, ProblemDetailView,
     ProblemSummary, SwarmStore, UsageQuery, UsageReport, WorkerClaimOutcome, WorkerCompletion,
 };
 
-use crate::errors::ApiError;
-use crate::sse::node_events_sse;
-use crate::state::AppState;
-use crate::tls::{
-    AuthenticatedClient, ensure_admin_user, ensure_can_register_node,
-    ensure_email_allowed_by_policy, ensure_node_owner, ensure_problem_access,
-    ensure_problem_manager, ensure_user_allowed,
+use crate::{
+    errors::ApiError,
+    sse::node_events_sse,
+    state::AppState,
+    tls::{
+        AuthenticatedClient, ensure_admin_user, ensure_can_register_node,
+        ensure_email_allowed_by_policy, ensure_node_owner, ensure_problem_access,
+        ensure_problem_manager, ensure_user_allowed,
+    },
 };
 
 pub fn api_router<S: SwarmStore + Clone + 'static>(state: AppState<S>) -> Router<AppState<S>> {
@@ -187,9 +198,7 @@ async fn list_nodes<S: SwarmStore>(
     } else {
         Some(client.email.trim().to_ascii_lowercase())
     };
-    Ok(Json(
-        state.store.list_nodes(owner_filter.as_deref()).await?,
-    ))
+    Ok(Json(state.store.list_nodes(owner_filter.as_deref()).await?))
 }
 
 async fn register_node<S: SwarmStore>(
@@ -449,9 +458,7 @@ async fn node_pending_work<S: SwarmStore>(
     Path(node_id): Path<NodeId>,
 ) -> Result<Json<PendingNodeWork>, ApiError> {
     ensure_node_owner(&state.store, &client, &node_id).await?;
-    Ok(Json(
-        state.store.pending_work_for_node(&node_id).await?
-    ))
+    Ok(Json(state.store.pending_work_for_node(&node_id).await?))
 }
 
 #[derive(Deserialize)]
@@ -701,9 +708,6 @@ async fn remove_collaborator<S: SwarmStore>(
     Path((problem_id, email)): Path<(ProblemId, String)>,
 ) -> Result<Json<Vec<CollaboratorRecord>>, ApiError> {
     let _ = ensure_problem_manager(&state.store, &client, &problem_id).await?;
-    let updated = state
-        .store
-        .remove_collaborator(&problem_id, &email)
-        .await?;
+    let updated = state.store.remove_collaborator(&problem_id, &email).await?;
     Ok(Json(updated))
 }

@@ -1,21 +1,27 @@
 use std::collections::BTreeSet;
 
 use askama::Template;
-use axum::Extension;
-use axum::extract::{Form, Path, State};
-use axum::response::Html;
+use axum::{
+    Extension,
+    extract::{Form, Path, State},
+    response::Html,
+};
 use serde::Deserialize;
 
-use swarm_core::config::policy::{AdminPolicy, ModelSpec};
-use swarm_core::config::primitives::{
-    AgentRole, AllowedScheme, AllowedUpstream, FsAccessMode, ModelId, PolicyVersion, PortRule,
-    PolicyScalar, SecretReference, PolicySet,
+use swarm_core::config::{
+    policy::{AdminPolicy, ModelSpec},
+    primitives::{
+        AgentRole, AllowedScheme, AllowedUpstream, FsAccessMode, ModelId, PolicyScalar, PolicySet,
+        PolicyVersion, PortRule, SecretReference,
+    },
 };
 use swarm_store::{PolicyVersionSummary, SwarmStore};
 
-use crate::state::AppState;
-use crate::tls::{AuthenticatedClient, ensure_admin_user};
-use crate::ui::{Banner, UiError, render_html};
+use crate::{
+    state::AppState,
+    tls::{AuthenticatedClient, ensure_admin_user},
+    ui::{Banner, UiError, render_html},
+};
 
 // ---------------------------------------------------------------------------
 // Forms
@@ -511,7 +517,10 @@ async fn mutate_and_publish<S: SwarmStore>(
     {
         Ok((published, env)) => {
             state.hub.publish(env);
-            Banner::notice(format!("{msg} (published policy v{}).", published.version.0))
+            Banner::notice(format!(
+                "{msg} (published policy v{}).",
+                published.version.0
+            ))
         }
         Err(err) => Banner::error(format!("Failed to publish policy: {err}")),
     };
@@ -558,10 +567,20 @@ async fn load_policy_live<S: SwarmStore>(
             }
             .to_string();
             let (port_mode, port_exact, port_min, port_max, port_disp) = match u.port {
-                PortRule::Any => ("any", String::new(), String::new(), String::new(), "*".into()),
-                PortRule::Exact { port } => {
-                    ("exact", port.to_string(), String::new(), String::new(), port.to_string())
-                }
+                PortRule::Any => (
+                    "any",
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                    "*".into(),
+                ),
+                PortRule::Exact { port } => (
+                    "exact",
+                    port.to_string(),
+                    String::new(),
+                    String::new(),
+                    port.to_string(),
+                ),
                 PortRule::Range { min, max } => (
                     "range",
                     String::new(),
@@ -650,7 +669,10 @@ async fn load_policy_live<S: SwarmStore>(
 
 fn parse_upstream_form(form: &UpstreamForm) -> Result<AllowedUpstream, String> {
     let host = form.host.trim().to_ascii_lowercase();
-    if host.is_empty() || host.contains('/') || host.contains(':') || host.contains(char::is_whitespace)
+    if host.is_empty()
+        || host.contains('/')
+        || host.contains(':')
+        || host.contains(char::is_whitespace)
     {
         return Err("Host must be a bare hostname or IPv4 address (no scheme or port).".into());
     }
@@ -670,7 +692,7 @@ fn parse_upstream_form(form: &UpstreamForm) -> Result<AllowedUpstream, String> {
                 .parse::<u16>()
                 .map_err(|_| "Exact port must be a number between 1 and 65535.".to_string())?;
             if p == 0 {
-                return Err("Exact port must be nonzero".into())
+                return Err("Exact port must be nonzero".into());
             }
             PortRule::Exact { port: p }
         }
@@ -721,14 +743,16 @@ fn mutate_set_add(rule: &mut PolicySet<String>, email: &str, field: &str) -> Res
         }
         PolicySet::SubsetOf { default, allowed } => {
             if !allowed.contains(email) {
-                return Err(format!("'{email}' is outside policy allowed set for {field}."));
+                return Err(format!(
+                    "'{email}' is outside policy allowed set for {field}."
+                ));
             }
             default.insert(email.to_string());
             Ok(())
         }
-        PolicySet::Locked { .. } => {
-            Err(format!("access.{field} is locked by policy; publish via API to modify."))
-        }
+        PolicySet::Locked { .. } => Err(format!(
+            "access.{field} is locked by policy; publish via API to modify."
+        )),
     }
 }
 
@@ -736,7 +760,9 @@ fn mutate_set_remove(rule: &mut PolicySet<String>, email: &str, field: &str) -> 
     match rule {
         PolicySet::SupersetOf { default, required } => {
             if required.contains(email) {
-                return Err(format!("'{email}' is in required {field} and cannot be removed."));
+                return Err(format!(
+                    "'{email}' is in required {field} and cannot be removed."
+                ));
             }
             default.remove(email);
             Ok(())
@@ -745,8 +771,8 @@ fn mutate_set_remove(rule: &mut PolicySet<String>, email: &str, field: &str) -> 
             default.remove(email);
             Ok(())
         }
-        PolicySet::Locked { .. } => {
-            Err(format!("access.{field} is locked by policy; publish via API to modify."))
-        }
+        PolicySet::Locked { .. } => Err(format!(
+            "access.{field} is locked by policy; publish via API to modify."
+        )),
     }
 }

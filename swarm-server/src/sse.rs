@@ -1,21 +1,26 @@
-use std::convert::Infallible;
-use std::time::Duration;
+use std::{convert::Infallible, time::Duration};
 
 use async_stream::stream;
-use axum::Extension;
-use axum::extract::{Path, Query, State};
-use axum::http::{HeaderMap, HeaderValue};
-use axum::response::sse::{Event, KeepAlive, Sse};
-use axum::response::{IntoResponse, Response};
+use axum::{
+    Extension,
+    extract::{Path, Query, State},
+    http::{HeaderMap, HeaderValue},
+    response::{
+        IntoResponse, Response,
+        sse::{Event, KeepAlive, Sse},
+    },
+};
 use serde::Deserialize;
 use tokio::sync::broadcast::error::RecvError;
 
 use swarm_core::protocol::{NodeId, SseEvent};
 use swarm_store::{OutboxEnvelope, SwarmStore};
 
-use crate::errors::ApiError;
-use crate::state::AppState;
-use crate::tls::{AuthenticatedClient, ensure_node_owner};
+use crate::{
+    errors::ApiError,
+    state::AppState,
+    tls::{AuthenticatedClient, ensure_node_owner},
+};
 
 const REPLAY_PAGE_SIZE: i64 = 500;
 

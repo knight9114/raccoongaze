@@ -1,31 +1,36 @@
-use std::collections::VecDeque;
-use std::ffi::OsStr;
-use std::future::Future;
-use std::path::{Path, PathBuf};
-use std::pin::Pin;
-use std::sync::{Arc, Mutex as StdMutex};
-use std::time::{Duration, Instant};
+use std::{
+    collections::VecDeque,
+    ffi::OsStr,
+    future::Future,
+    path::{Path, PathBuf},
+    pin::Pin,
+    sync::{Arc, Mutex as StdMutex},
+    time::{Duration, Instant},
+};
 
 use serde_json::Value;
-use tokio::io::{AsyncBufReadExt, BufReader};
-use tokio::sync::{mpsc, oneshot};
-use tokio::task::JoinHandle;
+use tokio::{
+    io::{AsyncBufReadExt, BufReader},
+    sync::{mpsc, oneshot},
+    task::JoinHandle,
+};
 
-use swarm_core::config::effective::{
-    PlannerCapabilities, ResolvedHarness, ResolvedSandbox, ResolvedUpstream,
+use swarm_core::{
+    config::{
+        effective::{PlannerCapabilities, ResolvedHarness, ResolvedSandbox, ResolvedUpstream},
+        host::HostSecrets,
+        primitives::{AgentRole, FsAccessMode, ModelId, ToolCategory},
+    },
+    protocol::TokenUsage,
 };
-use swarm_core::config::host::HostSecrets;
-use swarm_core::config::primitives::ToolCategory;
-use swarm_core::config::primitives::{AgentRole, FsAccessMode, ModelId};
-use swarm_core::protocol::TokenUsage;
-use swarm_harnesses::{ErrorSeverity, HarnessEvent, ToolClassification, filter_harness_stderr};
 use swarm_harnesses::{
-    FinalHarnessResult, HarnessRunRequest, NormalizedToolCall, OutputAccumulator, adapter_for,
-    classify_tool_name, summarize_tool_input,
+    ErrorSeverity, FinalHarnessResult, HarnessEvent, HarnessRunRequest, NormalizedToolCall,
+    OutputAccumulator, ToolClassification, adapter_for, classify_tool_name, filter_harness_stderr,
+    summarize_tool_input,
 };
-use swarm_sandbox::runner::{HarnessPlan, SpawnSandboxParams, spawn_sandbox};
 use swarm_sandbox::{
     AuditHookDecision, AuditHookHandler, AuditHookRequest, SANDBOX_HOME_PATH, SandboxError,
+    runner::{HarnessPlan, SpawnSandboxParams, spawn_sandbox},
 };
 
 use crate::errors::AgentError;
@@ -190,11 +195,7 @@ struct AuditPauseGuard {
 
 impl Drop for AuditPauseGuard {
     fn drop(&mut self) {
-        let mut s = self
-            .tracker
-            .state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut s = self.tracker.state.lock().unwrap_or_else(|e| e.into_inner());
         s.active_hooks = s.active_hooks.saturating_sub(1);
         if s.active_hooks == 0 && s.active_since.is_none() {
             s.active_since = Some(Instant::now());
@@ -636,10 +637,8 @@ fn extract_shell_command(raw_input: &Value) -> Option<ExtractedCommand> {
         match cmd_val {
             Value::String(s) => return Some(ExtractedCommand::Shell(s.clone())),
             Value::Array(items) => {
-                let argv: Option<Vec<String>> = items
-                    .iter()
-                    .map(|v| v.as_str().map(String::from))
-                    .collect();
+                let argv: Option<Vec<String>> =
+                    items.iter().map(|v| v.as_str().map(String::from)).collect();
                 let argv = argv?;
                 if argv.is_empty() {
                     return None;
@@ -1359,12 +1358,7 @@ fn is_safe_git_args(args: &[String]) -> bool {
         }
         if matches!(
             arg.as_str(),
-            "--ext-diff"
-                | "--textconv"
-                | "--output"
-                | "-O"
-                | "--open-files-in-pager"
-                | "--exec"
+            "--ext-diff" | "--textconv" | "--output" | "-O" | "--open-files-in-pager" | "--exec"
         ) || arg.starts_with("--output=")
             || arg.starts_with("--open-files-in-pager=")
             || arg.starts_with("--exec=")
@@ -1522,7 +1516,10 @@ mod tests {
             serde_json::json!({ "command": "rg SWARM_AUDIT_TOKEN src/" }),
         ] {
             assert!(
-                matches!(codex_guard(sample_shell_call(allowed.clone())).await, ToolHookAction::Continue),
+                matches!(
+                    codex_guard(sample_shell_call(allowed.clone())).await,
+                    ToolHookAction::Continue
+                ),
                 "expected Tier 1 fast-allow for {allowed}"
             );
         }
@@ -1590,11 +1587,17 @@ mod tests {
             Some(inner),
         );
         assert!(matches!(
-            wrapped(sample_shell_call(serde_json::json!({ "command": "ls -la" }))).await,
+            wrapped(sample_shell_call(
+                serde_json::json!({ "command": "ls -la" })
+            ))
+            .await,
             ToolHookAction::Continue
         ));
         assert!(matches!(
-            wrapped(sample_shell_call(serde_json::json!({ "command": "rm foo" }))).await,
+            wrapped(sample_shell_call(
+                serde_json::json!({ "command": "rm foo" })
+            ))
+            .await,
             ToolHookAction::DenyTool { .. }
         ));
         assert_eq!(calls.load(Ordering::SeqCst), 0);
@@ -1616,8 +1619,7 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 4);
 
         // Tier 3 (SoftDeny policy): rejects ambiguous commands non-fatally.
-        let strict_amb =
-            read_only_guard_hook(false, true, ShellFilterAmbiguousPolicy::SoftDeny);
+        let strict_amb = read_only_guard_hook(false, true, ShellFilterAmbiguousPolicy::SoftDeny);
         assert!(matches!(
             strict_amb(sample_shell_call(
                 serde_json::json!({ "command": "rg foo src/ | head -n 40" })

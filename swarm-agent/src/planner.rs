@@ -3,15 +3,24 @@ use std::time::Instant;
 use tokio::sync::oneshot;
 use uuid::Uuid;
 
-use swarm_core::config::host::HostSecrets;
-use swarm_core::config::primitives::{AgentRole, FsAccessMode, HarnessKind};
-use swarm_core::protocol::{PlannerOutput, ProblemId, TokenUsage};
+use swarm_core::{
+    config::{
+        host::HostSecrets,
+        primitives::{AgentRole, FsAccessMode, HarnessKind},
+    },
+    protocol::{PlannerOutput, ProblemId, TokenUsage},
+};
 
-use crate::client::ControlPlaneClient;
-use crate::errors::AgentError;
-use crate::exec::{ExecOutcome, SandboxRunParams, read_only_guard_hook, run_sandboxed_harness, ShellFilterAmbiguousPolicy};
-use crate::prompts::{
-    parse_planner_output, planner_output_schema, planner_system_prompt, planner_turn_prompt,
+use crate::{
+    client::ControlPlaneClient,
+    errors::AgentError,
+    exec::{
+        ExecOutcome, SandboxRunParams, ShellFilterAmbiguousPolicy, read_only_guard_hook,
+        run_sandboxed_harness,
+    },
+    prompts::{
+        parse_planner_output, planner_output_schema, planner_system_prompt, planner_turn_prompt,
+    },
 };
 
 /// Handles `SseEvent::WakePlanner`: claims the next turn atomically, runs the Planner
@@ -141,7 +150,10 @@ pub async fn run_planner_turn(
                 timeout_secs,
                 usage,
                 ..
-            }) => (Err(format!("planner timed out after {timeout_secs}s")), usage),
+            }) => (
+                Err(format!("planner timed out after {timeout_secs}s")),
+                usage,
+            ),
             Ok(
                 ExecOutcome::Cancelled { reason, usage, .. }
                 | ExecOutcome::AbortedByToolHook { reason, usage, .. },
@@ -223,7 +235,10 @@ async fn report_planner_failure(
     error: String,
     usage: Option<TokenUsage>,
 ) -> Result<(), AgentError> {
-    match client.fail_planner_turn(problem_id, turn, error, usage).await {
+    match client
+        .fail_planner_turn(problem_id, turn, error, usage)
+        .await
+    {
         Ok(_) => Ok(()),
         Err(AgentError::ServerStatus { status, .. }) if status == reqwest::StatusCode::CONFLICT => {
             tracing::info!(

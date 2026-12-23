@@ -1,17 +1,21 @@
-use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::{collections::BTreeMap, path::PathBuf};
 
 use serde_json::{Value, json};
 
-use swarm_core::config::primitives::{FsAccessMode, HarnessKind};
-use swarm_core::protocol::TokenUsage;
+use swarm_core::{
+    config::primitives::{FsAccessMode, HarnessKind},
+    protocol::TokenUsage,
+};
 
-use crate::{ErrorSeverity, classify_harness_error};
-use crate::errors::HarnessError;
-use crate::mcp::render_mcp_servers_json;
-use crate::normalize::{classify_tool_name, summarize_tool_input};
-use crate::types::{
-    HarnessAdapter, HarnessEvent, HarnessRunRequest, NormalizedToolCall, PreparedHarnessRun, extend_ld_library_path_env, extend_path_env,
+use crate::{
+    ErrorSeverity, classify_harness_error,
+    errors::HarnessError,
+    mcp::render_mcp_servers_json,
+    normalize::{classify_tool_name, summarize_tool_input},
+    types::{
+        HarnessAdapter, HarnessEvent, HarnessRunRequest, NormalizedToolCall, PreparedHarnessRun,
+        extend_ld_library_path_env, extend_path_env,
+    },
 };
 
 const CLAUDE_AUDIT_TOKEN_ENV: &str = "SWARM_AUDIT_TOKEN";
@@ -155,7 +159,7 @@ impl HarnessAdapter for ClaudeAdapter {
             "1".into(),
         );
         env.insert(
-            "CLAUDE_CODE_MAX_CONTEXT_TOKENS".into(), 
+            "CLAUDE_CODE_MAX_CONTEXT_TOKENS".into(),
             format!("{}", req.max_context_size),
         );
         if let Some(tok) = req.proxy.audit_token() {
@@ -195,8 +199,7 @@ impl HarnessAdapter for ClaudeAdapter {
                                         .and_then(Value::as_str)
                                         .unwrap_or("unknown")
                                         .to_string();
-                                    let input =
-                                        block.get("input").cloned().unwrap_or(Value::Null);
+                                    let input = block.get("input").cloned().unwrap_or(Value::Null);
                                     let call_id =
                                         block.get("id").and_then(Value::as_str).map(String::from);
                                     let classification = classify_tool_name(&name, &input);

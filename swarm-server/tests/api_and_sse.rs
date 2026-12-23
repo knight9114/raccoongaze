@@ -1,33 +1,36 @@
-use std::collections::{BTreeMap, BTreeSet};
-use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
-use std::path::PathBuf;
-use std::time::Duration;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    net::{Ipv4Addr, SocketAddr, SocketAddrV4},
+    path::PathBuf,
+    time::Duration,
+};
 
-use axum::extract::Request;
-use axum::middleware::{self, Next};
+use axum::{
+    extract::Request,
+    middleware::{self, Next},
+};
 use futures_util::StreamExt;
 use reqwest::StatusCode;
 use serde_json::{Value, json};
-use swarm_server::tls::AuthenticatedClient;
-use tokio::net::TcpListener;
-use tokio::sync::watch;
-use tokio::task::JoinHandle;
-use tokio::time::timeout;
+use tokio::{net::TcpListener, sync::watch, task::JoinHandle, time::timeout};
 
-use swarm_core::config::defaults::bootstrap_admin_policy;
-use swarm_core::config::host::{
-    HarnessHostConfig, HostProfile, IdentityProfile, MultiModelAgentConfig, SandboxCapabilities,
-    SandboxProfile, SingleModelAgentConfig,
+use swarm_core::{
+    config::{
+        defaults::bootstrap_admin_policy,
+        host::{
+            HarnessHostConfig, HostProfile, IdentityProfile, MultiModelAgentConfig,
+            SandboxCapabilities, SandboxProfile, SingleModelAgentConfig,
+        },
+        policy::ModelSpec,
+        primitives::{
+            AgentRole, FsAccessMode, HarnessKind, ModelId, PolicyScalar, PolicySet, RLimitOverride,
+        },
+        turns::{ProblemSpec, TaskSpec},
+    },
+    protocol::{NodeId, PlannerDecision, PlannerOutput, SseEvent},
+    state::ProblemAggregate,
 };
-use swarm_core::config::policy::ModelSpec;
-use swarm_core::config::primitives::{
-    AgentRole, FsAccessMode, HarnessKind, ModelId, PolicyScalar, PolicySet, RLimitOverride,
-};
-use swarm_core::config::turns::{ProblemSpec, TaskSpec};
-use swarm_core::protocol::{NodeId, PlannerDecision, PlannerOutput, SseEvent};
-use swarm_core::state::ProblemAggregate;
-use swarm_server::build_api_app;
-use swarm_server::state::AppState;
+use swarm_server::{build_api_app, state::AppState, tls::AuthenticatedClient};
 use swarm_store::{
     NodeSummary, ProblemDetailView, ProblemSummary, SqliteStore, SwarmStore,
     open_sqlite_in_memory_pool,

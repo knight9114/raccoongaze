@@ -9,6 +9,7 @@ pub mod runtime;
 pub mod worker;
 
 use std::path::Path;
+
 use tokio::sync::watch;
 
 use swarm_sandbox::probe_host_sandbox;
@@ -152,9 +153,7 @@ struct EchoOffGuard {
 
 #[cfg(unix)]
 impl EchoOffGuard {
-    fn restore_now(
-        state: &std::sync::Mutex<Option<(std::fs::File, rustix::termios::Termios)>>,
-    ) {
+    fn restore_now(state: &std::sync::Mutex<Option<(std::fs::File, rustix::termios::Termios)>>) {
         if let Some((tty, orig)) = state.lock().unwrap_or_else(|e| e.into_inner()).take() {
             let _ = rustix::termios::tcsetattr(&tty, rustix::termios::OptionalActions::Now, &orig);
         }

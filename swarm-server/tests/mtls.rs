@@ -1,6 +1,4 @@
-use std::net::SocketAddr;
-use std::path::Path;
-use std::time::Duration;
+use std::{net::SocketAddr, path::Path, time::Duration};
 
 use rcgen::{
     BasicConstraints, Certificate, CertificateParams, DistinguishedName, DnType,
@@ -16,11 +14,11 @@ use swarm_core::{
             HarnessHostConfig, HostProfile, IdentityProfile, MultiModelAgentConfig,
             SandboxCapabilities, SandboxProfile, SingleModelAgentConfig,
         },
-        turns::ProblemSpec,
         policy::ModelSpec,
         primitives::{
-            AgentRole, FsAccessMode, HarnessKind, ModelId, RLimitOverride, PolicyScalar, PolicySet,
+            AgentRole, FsAccessMode, HarnessKind, ModelId, PolicyScalar, PolicySet, RLimitOverride,
         },
+        turns::ProblemSpec,
     },
     protocol::NodeId,
 };
@@ -270,7 +268,10 @@ async fn mtls_enforces_user_allowlist_and_derives_created_by_from_cert_email() {
             api_key_ref: None,
         },
     );
-    store.publish_policy(policy, "bootstrap", None).await.unwrap();
+    store
+        .publish_policy(policy, "bootstrap", None)
+        .await
+        .unwrap();
 
     let node_id = NodeId("analyst@localhost".into());
     let profile = HostProfile {

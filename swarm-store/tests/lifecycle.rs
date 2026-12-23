@@ -12,13 +12,13 @@ use swarm_core::{
             HarnessHostConfig, HostModelConfig, HostProfile, IdentityProfile,
             MultiModelAgentConfig, SandboxCapabilities, SandboxProfile, SingleModelAgentConfig,
         },
-        turns::{ProblemSpec, TaskSpec},
         policy::{AdminPolicy, ModelSpec},
         primitives::{
-            AgentRole, FsAccessMode, HarnessKind, ModelId, PolicyVersion, RLimitOverride,
-            PolicyScalar, PolicySet, ToolCategory,
+            AgentRole, FsAccessMode, HarnessKind, ModelId, PolicyScalar, PolicySet, PolicyVersion,
+            RLimitOverride, ToolCategory,
         },
         resolver::ConfigError,
+        turns::{ProblemSpec, TaskSpec},
     },
     protocol::{AuditDecision, NodeId, PlannerDecision, PlannerOutput, SseEvent, TokenUsage},
     state::{
@@ -357,7 +357,12 @@ async fn full_swarm_lifecycle_policy_tightening_and_outbox_replay() {
 
     // 10. Optimistic lock check: stale revision is rejected
     let stale_err = store
-        .submit_user_message(&problem_id, Some("analyst".into()), "stale tab".into(), Some(0))
+        .submit_user_message(
+            &problem_id,
+            Some("analyst".into()),
+            "stale tab".into(),
+            Some(0),
+        )
         .await
         .unwrap_err();
     assert!(matches!(

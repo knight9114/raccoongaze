@@ -5,15 +5,15 @@ pub mod state;
 pub mod tls;
 pub mod ui;
 
-use std::net::SocketAddr;
-use std::sync::Arc;
-use std::time::Duration;
+use std::{net::SocketAddr, sync::Arc, time::Duration};
 
-use axum::Router;
-use axum::extract::{DefaultBodyLimit, Request};
-use axum::middleware::{self, Next};
-use axum::response::Redirect;
-use axum::routing::get;
+use axum::{
+    Router,
+    extract::{DefaultBodyLimit, Request},
+    middleware::{self, Next},
+    response::Redirect,
+    routing::get,
+};
 use hyper::body::Incoming;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use tokio::net::TcpListener;
@@ -23,8 +23,10 @@ use tower_service::Service;
 
 use swarm_store::SwarmStore;
 
-use crate::state::AppState;
-use crate::tls::{AuthenticatedClient, extract_client_email};
+use crate::{
+    state::AppState,
+    tls::{AuthenticatedClient, extract_client_email},
+};
 
 /// Upper bound on JSON request payloads (accommodates large worker outputs & audit traces).
 const MAX_REQUEST_BODY_BYTES: usize = 4 * 1024 * 1024;

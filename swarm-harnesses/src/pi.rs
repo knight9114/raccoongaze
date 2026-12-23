@@ -1,19 +1,22 @@
-use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::{collections::BTreeMap, path::PathBuf};
 
 use serde_json::{Value, json};
 
-use swarm_core::config::primitives::{AgentRole, FsAccessMode, HarnessKind};
-use swarm_core::protocol::TokenUsage;
-
-use crate::errors::HarnessError;
-use crate::mcp::render_mcp_servers_json;
-use crate::normalize::{classify_tool_name, summarize_tool_input};
-use crate::types::{
-    HarnessAdapter, HarnessEvent, HarnessRunRequest, NormalizedToolCall, PreparedHarnessRun,
-    extend_ld_library_path_env, extend_path_env, render_prompt_schema_instructions,
+use swarm_core::{
+    config::primitives::{AgentRole, FsAccessMode, HarnessKind},
+    protocol::TokenUsage,
 };
-use crate::{ErrorSeverity, classify_harness_error};
+
+use crate::{
+    ErrorSeverity, classify_harness_error,
+    errors::HarnessError,
+    mcp::render_mcp_servers_json,
+    normalize::{classify_tool_name, summarize_tool_input},
+    types::{
+        HarnessAdapter, HarnessEvent, HarnessRunRequest, NormalizedToolCall, PreparedHarnessRun,
+        extend_ld_library_path_env, extend_path_env, render_prompt_schema_instructions,
+    },
+};
 
 pub struct PiAdapter;
 

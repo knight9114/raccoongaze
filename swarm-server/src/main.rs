@@ -1,15 +1,19 @@
-use std::collections::BTreeSet;
-use std::net::SocketAddr;
-use std::path::{Path, PathBuf};
+use std::{
+    collections::BTreeSet,
+    net::SocketAddr,
+    path::{Path, PathBuf},
+};
 
 use tracing_subscriber::EnvFilter;
 
-use swarm_core::config::defaults::bootstrap_admin_policy;
-use swarm_core::config::policy::AdminPolicy;
-use swarm_core::config::primitives::PolicySet;
-use swarm_server::state::AppState;
-use swarm_server::tls::{ServerMtlsPaths, build_mtls_server_config};
-use swarm_server::{serve_dev_with_shutdown, serve_tls_with_shutdown};
+use swarm_core::config::{
+    defaults::bootstrap_admin_policy, policy::AdminPolicy, primitives::PolicySet,
+};
+use swarm_server::{
+    serve_dev_with_shutdown, serve_tls_with_shutdown,
+    state::AppState,
+    tls::{ServerMtlsPaths, build_mtls_server_config},
+};
 use swarm_store::{SqliteStore, StoreError, SwarmStore, open_sqlite_pool};
 
 const DEFAULT_BIND_ADDR: &str = "127.0.0.1:8090";
@@ -222,7 +226,9 @@ async fn sync_bootstrap_policy<S: SwarmStore>(
         Err(StoreError::NotFound(_)) => {
             let mut seed = bootstrap_admin_policy(default_upstream);
             apply_fresh_bootstrap_admins(&mut seed, bootstrap_admins);
-            let (published, _) = store.publish_policy(seed, "system-bootstrap", Some(0)).await?;
+            let (published, _) = store
+                .publish_policy(seed, "system-bootstrap", Some(0))
+                .await?;
             tracing::info!(
                 policy_version = %published.version,
                 bootstrap_admins = ?bootstrap_admins,
@@ -255,8 +261,11 @@ fn merge_bootstrap_admins_into_policy(
 ) -> Result<bool, String> {
     let admin_changed =
         merge_admins_into_set("access.admin_users", &mut policy.access.admin_users, admins)?;
-    let allowed_changed =
-        merge_admins_into_set("access.allowed_users", &mut policy.access.allowed_users, admins)?;
+    let allowed_changed = merge_admins_into_set(
+        "access.allowed_users",
+        &mut policy.access.allowed_users,
+        admins,
+    )?;
     Ok(admin_changed || allowed_changed)
 }
 
@@ -319,7 +328,11 @@ mod tests {
         assert!(resolve_bootstrap_admin_users(Some("   , ,  "), true).is_err());
 
         // Optional in dev mode
-        assert!(resolve_bootstrap_admin_users(None, false).unwrap().is_empty());
+        assert!(
+            resolve_bootstrap_admin_users(None, false)
+                .unwrap()
+                .is_empty()
+        );
         assert!(
             resolve_bootstrap_admin_users(Some("  ,  "), false)
                 .unwrap()
@@ -399,7 +412,10 @@ mod tests {
         sync_bootstrap_policy(&store, db_path, upstream, &initial_admins)
             .await
             .unwrap();
-        assert_eq!(store.latest_policy().await.unwrap().version, PolicyVersion(1));
+        assert_eq!(
+            store.latest_policy().await.unwrap().version,
+            PolicyVersion(1)
+        );
 
         // 3. Restart adding a third admin merges into both sets and publishes v2
         let expanded_admins = BTreeSet::from([

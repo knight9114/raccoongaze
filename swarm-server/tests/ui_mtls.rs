@@ -1,7 +1,9 @@
-use std::collections::{BTreeMap, BTreeSet};
-use std::net::SocketAddr;
-use std::path::PathBuf;
-use std::time::Duration;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    net::SocketAddr,
+    path::PathBuf,
+    time::Duration,
+};
 
 use rcgen::{
     BasicConstraints, Certificate, CertificateParams, DistinguishedName, DnType,
@@ -11,19 +13,23 @@ use reqwest::StatusCode;
 use tempfile::TempDir;
 use tokio::net::TcpListener;
 
-use swarm_core::config::defaults::bootstrap_admin_policy;
-use swarm_core::config::host::{
-    HarnessHostConfig, HostProfile, IdentityProfile, MultiModelAgentConfig, SandboxCapabilities,
-    SandboxProfile, SingleModelAgentConfig,
+use swarm_core::{
+    config::{
+        defaults::bootstrap_admin_policy,
+        host::{
+            HarnessHostConfig, HostProfile, IdentityProfile, MultiModelAgentConfig,
+            SandboxCapabilities, SandboxProfile, SingleModelAgentConfig,
+        },
+        policy::ModelSpec,
+        primitives::{AgentRole, FsAccessMode, HarnessKind, ModelId, PolicyScalar, PolicySet},
+    },
+    protocol::{NodeId, ProblemId},
 };
-use swarm_core::config::policy::ModelSpec;
-use swarm_core::config::primitives::{
-    AgentRole, FsAccessMode, HarnessKind, ModelId, PolicyScalar, PolicySet,
+use swarm_server::{
+    build_app,
+    state::AppState,
+    tls::{ServerMtlsPaths, build_mtls_server_config},
 };
-use swarm_core::protocol::{NodeId, ProblemId};
-use swarm_server::build_app;
-use swarm_server::state::AppState;
-use swarm_server::tls::{ServerMtlsPaths, build_mtls_server_config};
 use swarm_store::{SqliteStore, SwarmStore, open_sqlite_in_memory_pool};
 
 struct UiTestPki {
@@ -141,7 +147,10 @@ async fn seed_store_and_node(store: &SqliteStore, ca_path: PathBuf, key_path: Pa
             api_key_ref: None,
         },
     );
-    store.publish_policy(policy, "bootstrap", None).await.unwrap();
+    store
+        .publish_policy(policy, "bootstrap", None)
+        .await
+        .unwrap();
 
     let profile = HostProfile {
         username: "analyst".into(),
@@ -519,7 +528,13 @@ async fn ui_problems_flow_and_admin_allowlist_enforcement() {
         .await
         .unwrap();
     assert_eq!(cancel_resp.status(), StatusCode::OK);
-    assert!(cancel_resp.text().await.unwrap().contains("CancelledByUser"));
+    assert!(
+        cancel_resp
+            .text()
+            .await
+            .unwrap()
+            .contains("CancelledByUser")
+    );
 
     // Owner removes collaborator -> access is immediately revoked
     let unshare_resp = analyst_http

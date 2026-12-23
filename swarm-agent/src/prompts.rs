@@ -1,16 +1,18 @@
-use std::collections::HashSet;
-use std::fmt::Write as _;
+use std::{collections::HashSet, fmt::Write as _};
 
 use rand::RngCore;
-use serde::Deserialize;
-use serde::de::DeserializeOwned;
+use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 
-use swarm_core::config::effective::{AvailableWorkerModel, PlannerCapabilities};
-use swarm_core::config::turns::{ProblemSpec, TaskSpec};
-use swarm_core::config::primitives::{FsAccessMode, McpServerId, ModelId};
-use swarm_core::protocol::{AuditDecision, PlannerDecision, PlannerOutput, TaskId};
-use swarm_core::state::PlannerInboxItem;
+use swarm_core::{
+    config::{
+        effective::{AvailableWorkerModel, PlannerCapabilities},
+        primitives::{FsAccessMode, McpServerId, ModelId},
+        turns::{ProblemSpec, TaskSpec},
+    },
+    protocol::{AuditDecision, PlannerDecision, PlannerOutput, TaskId},
+    state::PlannerInboxItem,
+};
 use swarm_harnesses::{FinalHarnessResult, NormalizedToolCall};
 use swarm_store::{ProblemDetailView, store::ClaimedPlannerTurn};
 

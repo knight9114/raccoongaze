@@ -2,8 +2,9 @@ use std::path::{Path, PathBuf};
 
 use tokio::process::Command;
 
-use crate::errors::SandboxError;
 use swarm_core::config::host::{SandboxCapabilities, SandboxProfile};
+
+use crate::errors::SandboxError;
 
 /// Runs on `swarm node` startup: captures raw `bwrap`/`pasta` versions and executes
 /// a 100ms live smoke test with our exact UID-mapped `pasta -4` + `bwrap` flags.

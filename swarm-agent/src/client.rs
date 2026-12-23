@@ -1,24 +1,26 @@
-use std::pin::Pin;
-use std::time::Duration;
+use std::{pin::Pin, time::Duration};
 
 use bytes::Bytes;
 use futures_util::{Stream, StreamExt};
 use reqwest::{Client, Response, StatusCode};
-use serde::Deserialize;
-use serde::de::DeserializeOwned;
+use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::json;
 
-use swarm_core::config::host::{HostProfile, HostSecrets, IdentityProfile};
-use swarm_core::config::turns::TaskSpec;
-use swarm_core::config::policy::AdminPolicy;
-use swarm_core::config::primitives::HostProfileHash;
-use swarm_core::protocol::{NodeId, PlannerOutput, ProblemId, SseEvent, TaskId, TokenUsage};
-use swarm_core::state::ProblemAggregate;
-use swarm_sandbox::tls::build_upstream_client_tls;
-use swarm_store::store::{
-    AuditEventResult, ClaimedPlannerTurn, PendingNodeWork, PlannerTurnResult,
+use swarm_core::{
+    config::{
+        host::{HostProfile, HostSecrets, IdentityProfile},
+        policy::AdminPolicy,
+        primitives::HostProfileHash,
+        turns::TaskSpec,
+    },
+    protocol::{NodeId, PlannerOutput, ProblemId, SseEvent, TaskId, TokenUsage},
+    state::ProblemAggregate,
 };
-use swarm_store::{NewAuditEvent, ProblemDetailView, WorkerClaimOutcome, WorkerCompletion};
+use swarm_sandbox::tls::build_upstream_client_tls;
+use swarm_store::{
+    NewAuditEvent, ProblemDetailView, WorkerClaimOutcome, WorkerCompletion,
+    store::{AuditEventResult, ClaimedPlannerTurn, PendingNodeWork, PlannerTurnResult},
+};
 
 use crate::errors::AgentError;
 
@@ -438,9 +440,10 @@ mod tests {
         let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let mut roots = RootCertStore::empty();
         roots.add(ca_cert.der().clone()).unwrap();
-        let verifier = WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider.clone())
-            .build()
-            .unwrap();
+        let verifier =
+            WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider.clone())
+                .build()
+                .unwrap();
         let srv_cfg = rustls::ServerConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
             .expect("failed `with_safe_default_protocol_versions`")

@@ -3,18 +3,24 @@ pub mod problems;
 pub mod usage;
 
 use askama::Template;
-use axum::Router;
-use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE, HeaderName, HeaderValue};
-use axum::http::{HeaderMap, StatusCode};
-use axum::middleware::{self, Next};
-use axum::response::{Html, IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::{
+    Router,
+    http::{
+        HeaderMap, StatusCode,
+        header::{CACHE_CONTROL, CONTENT_TYPE, HeaderName, HeaderValue},
+    },
+    middleware::{self, Next},
+    response::{Html, IntoResponse, Response},
+    routing::{get, post},
+};
 
 use swarm_store::SwarmStore;
 
-use crate::errors::ApiError;
-use crate::state::AppState;
-use crate::tls::{AuthenticatedClient, ensure_admin_user};
+use crate::{
+    errors::ApiError,
+    state::AppState,
+    tls::{AuthenticatedClient, ensure_admin_user},
+};
 
 const HTMX_JS: &str = include_str!("../../assets/htmx.min.js");
 const APP_JS: &str = include_str!("../../assets/app.js");
@@ -34,7 +40,10 @@ pub fn ui_router<S: SwarmStore + Clone + 'static>() -> Router<AppState<S>> {
             "/partials/node-options",
             get(problems::node_options_partial::<S>),
         )
-        .route("/problems/{problem_id}", get(problems::problem_detail_page::<S>))
+        .route(
+            "/problems/{problem_id}",
+            get(problems::problem_detail_page::<S>),
+        )
         .route(
             "/partials/problems/{problem_id}",
             get(problems::problem_detail_partial::<S>),
@@ -65,25 +74,40 @@ pub fn ui_router<S: SwarmStore + Clone + 'static>() -> Router<AppState<S>> {
         )
         // Admin Policy
         .route("/policy", get(policy::policy_page::<S>))
-        .route("/partials/policy-live", get(policy::policy_live_partial::<S>))
-        .route("/policy/allowed-users/add", post(policy::add_allowed_user_ui::<S>))
+        .route(
+            "/partials/policy-live",
+            get(policy::policy_live_partial::<S>),
+        )
+        .route(
+            "/policy/allowed-users/add",
+            post(policy::add_allowed_user_ui::<S>),
+        )
         .route(
             "/policy/allowed-users/remove",
             post(policy::remove_allowed_user_ui::<S>),
         )
-        .route("/policy/admin-users/add", post(policy::add_admin_user_ui::<S>))
+        .route(
+            "/policy/admin-users/add",
+            post(policy::add_admin_user_ui::<S>),
+        )
         .route(
             "/policy/admin-users/remove",
             post(policy::remove_admin_user_ui::<S>),
         )
-        .route("/policy/models-config", post(policy::update_models_config_ui::<S>))
+        .route(
+            "/policy/models-config",
+            post(policy::update_models_config_ui::<S>),
+        )
         .route("/policy/upstreams/add", post(policy::add_upstream_ui::<S>))
         .route(
             "/policy/upstreams/remove",
             post(policy::remove_upstream_ui::<S>),
         )
         .route("/policy/models/upsert", post(policy::upsert_model_ui::<S>))
-        .route("/policy/models/toggle", post(policy::toggle_model_enabled_ui::<S>))
+        .route(
+            "/policy/models/toggle",
+            post(policy::toggle_model_enabled_ui::<S>),
+        )
         .route("/policy/models/delete", post(policy::delete_model_ui::<S>))
         .route("/policy/limits", post(policy::update_limits_ui::<S>))
         .route(
@@ -137,10 +161,7 @@ async fn security_headers_mw(req: axum::extract::Request, next: Next) -> Respons
     resp
 }
 
-async fn csrf_guard_mw(
-    req: axum::extract::Request,
-    next: Next,
-) -> Result<Response, StatusCode> {
+async fn csrf_guard_mw(req: axum::extract::Request, next: Next) -> Result<Response, StatusCode> {
     if matches!(
         *req.method(),
         axum::http::Method::GET | axum::http::Method::HEAD | axum::http::Method::OPTIONS

@@ -59,9 +59,13 @@ pub enum AuditHookDecision {
     Allow,
     /// Denies only this single tool call so the harness can self-correct
     /// without aborting the turn (omits `"continue": false` for Claude/Codex).
-    DenyTool { reason: String },
+    DenyTool {
+        reason: String,
+    },
     /// Denies the tool call and halts the entire turn (`"continue": false`).
-    Deny { reason: String },
+    Deny {
+        reason: String,
+    },
 }
 
 pub type AuditHookHandler = Arc<
@@ -217,13 +221,8 @@ pub async fn start_sandbox_proxy(
 
         let mcp_url = Url::parse(url).map_err(|_| SandboxError::InvalidBaseUrl(url.clone()))?;
         let mcp_token = resolve_mcp_token(&server.id, api_key_source, secrets)?;
-        let mcp_client = build_reqwest_client(
-            &mcp_url,
-            *require_mtls,
-            identity.as_ref(),
-            secrets,
-            None,
-        )?;
+        let mcp_client =
+            build_reqwest_client(&mcp_url, *require_mtls, identity.as_ref(), secrets, None)?;
         let mcp_listener_token = generate_random_token();
 
         let (mcp_addr, mcp_task) = spawn_forwarder(

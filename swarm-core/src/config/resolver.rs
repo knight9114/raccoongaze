@@ -8,16 +8,21 @@ use thiserror::Error;
 use url::{Host, Url};
 
 use crate::config::{
-    defaults::DEFAULT_MAX_CONTEXT_SIZE, effective::{
+    defaults::DEFAULT_MAX_CONTEXT_SIZE,
+    effective::{
         ApiKeySource, AvailableWorkerModel, ConfigProvenance, EffectiveAuditorConfig,
         EffectivePlannerConfig, EffectiveWorkerConfig, PlannerCapabilities, ResolvedHarness,
         ResolvedMcpServer, ResolvedMcpTransport, ResolvedRLimits, ResolvedSandbox,
         ResolvedUpstream, ResolvedWorkerAudit,
-    }, host::{HarnessHostConfig, HostMcpServerConfig, HostModelConfig, HostProfile}, policy::{AdminPolicy, ModelSpec, RLimitPolicy}, primitives::{
+    },
+    host::{HarnessHostConfig, HostMcpServerConfig, HostModelConfig, HostProfile},
+    policy::{AdminPolicy, ModelSpec, RLimitPolicy},
+    primitives::{
         AgentRole, AllowedScheme, AllowedUpstream, ExtraMount, FsAccessMode, HarnessKind,
         HostProfileHash, McpAccessMode, McpAuthScheme, McpServerId, ModelId, PolicyScalar,
         PolicySet, PolicyToggle, PolicyVersion, PortRule, RLimitOverride,
-    }, turns::{ProblemSpec, TaskSpec},
+    },
+    turns::{ProblemSpec, TaskSpec},
 };
 
 /// Environment variable names blocked from `ProblemSpec.env` so user jobs cannot

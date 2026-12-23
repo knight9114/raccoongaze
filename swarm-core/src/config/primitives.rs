@@ -87,15 +87,11 @@ impl fmt::Display for HostProfileHash {
 /// `ReadOnly < ReadWrite` enables direct ceiling checks (`requested <= max`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[derive(Default)]
 pub enum FsAccessMode {
+    #[default]
     ReadOnly,
     ReadWrite,
-}
-
-impl Default for FsAccessMode {
-    fn default() -> Self {
-        Self::ReadOnly
-    }
 }
 
 /// Optional resource-limit overrides or local host caps, applied via `setrlimit`/`prlimit`.

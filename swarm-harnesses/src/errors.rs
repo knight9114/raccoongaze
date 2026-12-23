@@ -1,5 +1,6 @@
-use swarm_core::config::primitives::{HarnessKind, McpServerId};
 use thiserror::Error;
+
+use swarm_core::config::primitives::{HarnessKind, McpServerId};
 
 #[derive(Debug, Error)]
 pub enum HarnessError {

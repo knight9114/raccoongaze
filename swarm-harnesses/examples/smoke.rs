@@ -1,13 +1,15 @@
-use std::collections::BTreeMap;
-use std::path::PathBuf;
-use std::process::Stdio;
+use std::{collections::BTreeMap, path::PathBuf, process::Stdio};
 
-use tokio::io::{AsyncBufReadExt, BufReader};
-use tokio::process::Command;
+use tokio::{
+    io::{AsyncBufReadExt, BufReader},
+    process::Command,
+};
 
-use swarm_core::config::effective::{ApiKeySource, ResolvedUpstream};
-use swarm_core::config::host::HostSecrets;
-use swarm_core::config::primitives::{AgentRole, FsAccessMode, HarnessKind, ModelId};
+use swarm_core::config::{
+    effective::{ApiKeySource, ResolvedUpstream},
+    host::HostSecrets,
+    primitives::{AgentRole, FsAccessMode, HarnessKind, ModelId},
+};
 use swarm_harnesses::{HarnessEvent, HarnessRunRequest, OutputAccumulator, adapter_for};
 use swarm_sandbox::start_sandbox_proxy;
 
@@ -165,7 +167,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 HarnessEvent::TurnComplete => println!("[EVENT TurnComplete]"),
                 HarnessEvent::Diagnostic { severity, message } => {
                     println!("[EVENT Diagnostic:{severity:?}] {message}");
-                },
+                }
             }
         }
     }

@@ -51,10 +51,7 @@ pub fn filter_harness_stderr(kind: HarnessKind, raw_stderr: &str) -> String {
     let mut kept = Vec::new();
     for line in raw_stderr.lines() {
         let trimmed = line.trim();
-        if !trimmed.is_empty()
-            && !is_fatal_error_text(trimmed)
-            && is_benign_line(kind, trimmed)
-        {
+        if !trimmed.is_empty() && !is_fatal_error_text(trimmed) && is_benign_line(kind, trimmed) {
             continue;
         }
         kept.push(line);
@@ -100,7 +97,9 @@ fn is_claude_optional_probe_line(lower: &str) -> bool {
 fn is_fatal_error_text(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
 
-    for code in ["400", "401", "403", "422", "429", "500", "502", "503", "504"] {
+    for code in [
+        "400", "401", "403", "422", "429", "500", "502", "503", "504",
+    ] {
         if contains_status_code(&lower, code) {
             return true;
         }

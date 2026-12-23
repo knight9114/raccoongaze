@@ -2,9 +2,12 @@ use std::time::Duration;
 
 use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue};
 use serde_json::{Value, json};
-use swarm_core::config::effective::{ApiKeySource, ResolvedUpstream};
-use swarm_core::config::host::HostSecrets;
-use swarm_core::config::primitives::ModelId;
+
+use swarm_core::config::{
+    effective::{ApiKeySource, ResolvedUpstream},
+    host::HostSecrets,
+    primitives::ModelId,
+};
 use swarm_sandbox::{
     AuditHookDecision, AuditHookHandler, ProxyHandle, SandboxProxyBinding, start_sandbox_proxy,
 };

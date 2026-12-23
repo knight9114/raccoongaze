@@ -1,16 +1,23 @@
-use std::collections::BTreeMap;
-use std::path::{Component, Path, PathBuf};
+use std::{
+    collections::BTreeMap,
+    path::{Component, Path, PathBuf},
+};
 
 use serde::Deserialize;
 
-use swarm_core::config::host::{
-    HarnessHostConfig, HostMcpServerConfig, HostModelConfig, HostProfile, HostSecrets,
-    IdentityProfile, MultiModelAgentConfig, SandboxProfile, SingleModelAgentConfig,
+use swarm_core::{
+    config::{
+        host::{
+            HarnessHostConfig, HostMcpServerConfig, HostModelConfig, HostProfile, HostSecrets,
+            IdentityProfile, MultiModelAgentConfig, SandboxProfile, SingleModelAgentConfig,
+        },
+        primitives::{
+            FsAccessMode, HarnessKind, McpAuthScheme, McpServerId, ModelId, RLimitOverride,
+            SecretString,
+        },
+    },
+    protocol::NodeId,
 };
-use swarm_core::config::primitives::{
-    FsAccessMode, HarnessKind, McpAuthScheme, McpServerId, ModelId, RLimitOverride, SecretString,
-};
-use swarm_core::protocol::NodeId;
 
 use crate::errors::AgentError;
 
@@ -523,8 +530,11 @@ mod tests {
             )
         };
 
-        let ok: HostConfigFile =
-            toml::from_str(&make_toml("https://127.0.0.1:8090", " Swarm.Official.Corp ")).unwrap();
+        let ok: HostConfigFile = toml::from_str(&make_toml(
+            "https://127.0.0.1:8090",
+            " Swarm.Official.Corp ",
+        ))
+        .unwrap();
         let loaded = ok.into_parts(probed.clone()).unwrap();
         assert_eq!(
             loaded.server_tls_server_name.as_deref(),
@@ -535,9 +545,11 @@ mod tests {
             toml::from_str(&make_toml("http://127.0.0.1:8090", "swarm.official.corp")).unwrap();
         assert!(http_err.into_parts(probed.clone()).is_err());
 
-        let with_port: HostConfigFile =
-            toml::from_str(&make_toml("https://127.0.0.1:8090", "swarm.official.corp:8090"))
-                .unwrap();
+        let with_port: HostConfigFile = toml::from_str(&make_toml(
+            "https://127.0.0.1:8090",
+            "swarm.official.corp:8090",
+        ))
+        .unwrap();
         assert!(with_port.into_parts(probed).is_err());
     }
 }

@@ -1,30 +1,39 @@
-use std::collections::HashMap;
-use std::path::PathBuf;
-use std::sync::Mutex as StdMutex;
-use std::time::{Duration, Instant, SystemTime};
+use std::{
+    collections::HashMap,
+    path::PathBuf,
+    sync::Mutex as StdMutex,
+    time::{Duration, Instant, SystemTime},
+};
 
 use rand::Rng;
-use reqwest::header::{HeaderMap, RETRY_AFTER};
-use reqwest::{Client, StatusCode};
+use reqwest::{
+    Client, StatusCode,
+    header::{HeaderMap, RETRY_AFTER},
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::oneshot;
 
-use swarm_core::config::effective::{ApiKeySource, EffectiveAuditorConfig, ResolvedUpstream};
-use swarm_core::config::host::HostSecrets;
-use swarm_core::config::turns::{ProblemSpec, TaskSpec};
-use swarm_core::config::primitives::{ModelId, SecretString};
-use swarm_core::protocol::{AuditDecision, ProblemId, TaskId, TokenUsage};
+use swarm_core::{
+    config::{
+        effective::{ApiKeySource, EffectiveAuditorConfig, ResolvedUpstream},
+        host::HostSecrets,
+        primitives::{ModelId, SecretString},
+        turns::{ProblemSpec, TaskSpec},
+    },
+    protocol::{AuditDecision, ProblemId, TaskId, TokenUsage},
+};
 use swarm_harnesses::{FinalHarnessResult, NormalizedToolCall, ToolClassification};
-use swarm_sandbox::ensure_rustls_provider;
-use swarm_sandbox::tls::build_upstream_client_tls;
+use swarm_sandbox::{ensure_rustls_provider, tls::build_upstream_client_tls};
 use swarm_store::{AuditPhase, NewAuditEvent};
 
-use crate::client::ControlPlaneClient;
-use crate::errors::AgentError;
-use crate::prompts::{
-    audit_decision_schema, auditor_system_prompt, parse_audit_decision, pre_task_audit_prompt,
-    runtime_tool_audit_prompt,
+use crate::{
+    client::ControlPlaneClient,
+    errors::AgentError,
+    prompts::{
+        audit_decision_schema, auditor_system_prompt, parse_audit_decision, pre_task_audit_prompt,
+        runtime_tool_audit_prompt,
+    },
 };
 
 /// Upper bound on total wall-clock time for a pre-task audit (including retries).
@@ -1146,9 +1155,10 @@ mod tests {
         let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let mut roots = RootCertStore::empty();
         roots.add(ca_cert.der().clone()).unwrap();
-        let verifier = WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider.clone())
-            .build()
-            .unwrap();
+        let verifier =
+            WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider.clone())
+                .build()
+                .unwrap();
         let srv_cfg = rustls::ServerConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
             .expect("failed `with_safe_default_protocol_versions`")
@@ -1262,9 +1272,10 @@ mod tests {
         let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let mut roots = RootCertStore::empty();
         roots.add(ca_cert.der().clone()).unwrap();
-        let verifier = WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider.clone())
-            .build()
-            .unwrap();
+        let verifier =
+            WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider.clone())
+                .build()
+                .unwrap();
         let srv_cfg = rustls::ServerConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
             .expect("failed `with_safe_default_protocol_versions`")

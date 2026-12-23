@@ -1,25 +1,33 @@
-use std::collections::HashMap;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::time::Duration;
+use std::{
+    collections::HashMap,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
 
 use serde_json::json;
 use tokio::sync::{Mutex, Notify, RwLock, Semaphore, oneshot, watch};
 
-use swarm_core::config::host::{HostProfile, HostSecrets};
-use swarm_core::config::policy::AdminPolicy;
-use swarm_core::config::primitives::HostProfileHash;
-use swarm_core::config::resolver::resolve_auditor_config;
-use swarm_core::protocol::{NodeId, ProblemId, SseEvent, TaskId};
+use swarm_core::{
+    config::{
+        host::{HostProfile, HostSecrets},
+        policy::AdminPolicy,
+        primitives::HostProfileHash,
+        resolver::resolve_auditor_config,
+    },
+    protocol::{NodeId, ProblemId, SseEvent, TaskId},
+};
 use swarm_store::{AuditPhase, NewAuditEvent};
 
-use crate::auditor::{
-    AuditorClientCache, PreTaskAuditParams, fail_closed_denial, handle_pre_task_audit,
+use crate::{
+    auditor::{AuditorClientCache, PreTaskAuditParams, fail_closed_denial, handle_pre_task_audit},
+    client::ControlPlaneClient,
+    errors::AgentError,
+    planner::run_planner_turn,
+    worker::run_worker_task,
 };
-use crate::client::ControlPlaneClient;
-use crate::errors::AgentError;
-use crate::planner::run_planner_turn;
-use crate::worker::run_worker_task;
 
 const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_CONCURRENT_AUDITS: usize = 8;
@@ -481,7 +489,10 @@ impl NodeRuntime {
                             .complete_worker_task(
                                 &problem_id,
                                 &task_id,
-                                &swarm_store::WorkerCompletion::Cancelled { output_text: None, usage: None },
+                                &swarm_store::WorkerCompletion::Cancelled {
+                                    output_text: None,
+                                    usage: None,
+                                },
                             )
                             .await;
                     });

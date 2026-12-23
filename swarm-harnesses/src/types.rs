@@ -1,17 +1,20 @@
-use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+};
 
 use serde_json::Value;
 
-use swarm_core::config::effective::{PlannerCapabilities, ResolvedMcpServer};
-use swarm_core::config::primitives::{
-    AgentRole, ExtraMount, FsAccessMode, HarnessKind, ModelId, ToolCategory,
+use swarm_core::{
+    config::{
+        effective::{PlannerCapabilities, ResolvedMcpServer},
+        primitives::{AgentRole, ExtraMount, FsAccessMode, HarnessKind, ModelId, ToolCategory},
+    },
+    protocol::TokenUsage,
 };
-use swarm_core::protocol::TokenUsage;
 use swarm_sandbox::SandboxProxyBinding;
 
-use crate::ErrorSeverity;
-use crate::errors::HarnessError;
+use crate::{ErrorSeverity, errors::HarnessError};
 
 /// Everything a `HarnessAdapter` needs to synthesize a sandboxed run.
 pub struct HarnessRunRequest<'a> {
@@ -321,7 +324,9 @@ fn schema_to_example_value(schema: &Value, path: &str, notes: &mut Vec<String>) 
         Some("array") => {
             let item_path = format!("{path}[]");
             match obj.get("items") {
-                Some(items) => Value::Array(vec![schema_to_example_value(items, &item_path, notes)]),
+                Some(items) => {
+                    Value::Array(vec![schema_to_example_value(items, &item_path, notes)])
+                }
                 None => Value::Array(Vec::new()),
             }
         }

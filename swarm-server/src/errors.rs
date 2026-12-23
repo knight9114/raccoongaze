@@ -1,6 +1,8 @@
-use axum::Json;
-use axum::http::StatusCode;
-use axum::response::{IntoResponse, Response};
+use axum::{
+    Json,
+    http::StatusCode,
+    response::{IntoResponse, Response},
+};
 use serde_json::json;
 
 use swarm_core::state::TransitionError;
@@ -72,7 +74,7 @@ impl IntoResponse for ApiError {
                     StatusCode::CONFLICT,
                     "policy_version_conflict",
                     err.to_string(),
-                )
+                ),
             },
         };
 

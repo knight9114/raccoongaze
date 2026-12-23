@@ -1,26 +1,30 @@
-use std::future::Future;
-use std::pin::Pin;
-use std::sync::Arc;
-use std::time::Instant;
+use std::{future::Future, pin::Pin, sync::Arc, time::Instant};
 
 use tokio::sync::oneshot;
 use uuid::Uuid;
 
-use swarm_core::config::effective::EffectiveAuditorConfig;
-use swarm_core::config::host::HostSecrets;
-use swarm_core::config::primitives::{AgentRole, FsAccessMode, HarnessKind};
-use swarm_core::protocol::{AuditDecision, ProblemId, TaskId};
-use swarm_core::state::TaskFailureReason;
+use swarm_core::{
+    config::{
+        effective::EffectiveAuditorConfig,
+        host::HostSecrets,
+        primitives::{AgentRole, FsAccessMode, HarnessKind},
+    },
+    protocol::{AuditDecision, ProblemId, TaskId},
+    state::TaskFailureReason,
+};
 use swarm_harnesses::{NormalizedToolCall, requires_runtime_audit};
 use swarm_store::{WorkerClaimOutcome, WorkerCompletion};
 
-use crate::auditor::{AuditorClientCache, RuntimeAuditParams, audit_runtime_tool_call};
-use crate::client::ControlPlaneClient;
-use crate::errors::AgentError;
-use crate::exec::{
-    ExecOutcome, SandboxRunParams, ShellFilterAmbiguousPolicy, ToolAuditHook, ToolHookAction, run_sandboxed_harness, wrap_with_read_only_guard,
+use crate::{
+    auditor::{AuditorClientCache, RuntimeAuditParams, audit_runtime_tool_call},
+    client::ControlPlaneClient,
+    errors::AgentError,
+    exec::{
+        ExecOutcome, SandboxRunParams, ShellFilterAmbiguousPolicy, ToolAuditHook, ToolHookAction,
+        run_sandboxed_harness, wrap_with_read_only_guard,
+    },
+    prompts::{worker_system_prompt, worker_task_prompt},
 };
-use crate::prompts::{worker_system_prompt, worker_task_prompt};
 
 /// Handles `SseEvent::DispatchWorker`: claims the task (receiving frozen `EffectiveWorkerConfig`),
 /// executes the harness with synchronous pre-tool-use auditing, handles external `KillWorker`

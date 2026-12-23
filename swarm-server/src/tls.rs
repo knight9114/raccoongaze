@@ -1,17 +1,22 @@
-use std::fs::File;
-use std::io::{self, BufReader};
-use std::path::PathBuf;
-use std::sync::{Arc, Once};
+use std::{
+    fs::File,
+    io::{self, BufReader},
+    path::PathBuf,
+    sync::{Arc, Once},
+};
 
-use rustls::server::WebPkiClientVerifier;
-use rustls::{RootCertStore, ServerConfig};
+use rustls::{RootCertStore, ServerConfig, server::WebPkiClientVerifier};
 use rustls_pki_types::{CertificateDer, PrivateKeyDer};
-use swarm_core::protocol::{NodeId, ProblemId};
-use x509_parser::extensions::{GeneralName, ParsedExtension};
-use x509_parser::oid_registry::Oid;
-use x509_parser::prelude::*;
+use x509_parser::{
+    extensions::{GeneralName, ParsedExtension},
+    oid_registry::Oid,
+    prelude::*,
+};
 
-use swarm_core::config::resolver::resolve_set;
+use swarm_core::{
+    config::resolver::resolve_set,
+    protocol::{NodeId, ProblemId},
+};
 use swarm_store::SwarmStore;
 
 use crate::errors::ApiError;

@@ -1,16 +1,22 @@
 use askama::Template;
-use axum::Extension;
-use axum::extract::{Query, State};
-use axum::response::Html;
+use axum::{
+    Extension,
+    extract::{Query, State},
+    response::Html,
+};
 use serde::Deserialize;
 
-use swarm_core::config::primitives::AgentRole;
-use swarm_core::protocol::{ProblemId, TaskId};
+use swarm_core::{
+    config::primitives::AgentRole,
+    protocol::{ProblemId, TaskId},
+};
 use swarm_store::{SwarmStore, UsageBreakdownRow, UsageQuery, UsageReport};
 
-use crate::state::AppState;
-use crate::tls::{AuthenticatedClient, ensure_user_allowed};
-use crate::ui::{UiError, format_tokens, is_admin_client, render_html};
+use crate::{
+    state::AppState,
+    tls::{AuthenticatedClient, ensure_user_allowed},
+    ui::{UiError, format_tokens, is_admin_client, render_html},
+};
 
 #[derive(Default, Deserialize)]
 pub struct UsageFilterForm {

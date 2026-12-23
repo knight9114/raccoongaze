@@ -206,12 +206,10 @@ pub fn build_upstream_client_tls(
         .map(|s| s.expose())
         .unwrap_or("");
 
-    let keystore =
-        KeyStore::from_pkcs12(&pfx_bytes, password, Pkcs12ImportPolicy::Strict).map_err(|e| {
-            SandboxError::PfxLoad {
-                path: identity.pfx_path.clone(),
-                reason: e.to_string(),
-            }
+    let keystore = KeyStore::from_pkcs12(&pfx_bytes, password, Pkcs12ImportPolicy::Strict)
+        .map_err(|e| SandboxError::PfxLoad {
+            path: identity.pfx_path.clone(),
+            reason: e.to_string(),
         })?;
 
     let (_, key_chain) = keystore
