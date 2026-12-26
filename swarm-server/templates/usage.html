@@ -49,9 +49,21 @@
         </label>
       </div>
     </div>
-    <div class="actions">
-      <button type="submit">Apply Filters</button>
-      <a href="/ui/usage" class="muted">Reset</a>
+    <div class="actions" style="justify-content: space-between;">
+      <div class="actions">
+        <button type="submit">Apply Filters</button>
+        <a href="/ui/usage" class="muted">Reset</a>
+      </div>
+      <label style="flex-direction: row; align-items: center; margin-bottom: 0;">
+        Rows per table
+        <select name="limit">
+          <option value="25" {% if filters.limit == 25 %}selected{% endif %}>25</option>
+          <option value="50" {% if filters.limit == 50 %}selected{% endif %}>50</option>
+          <option value="100" {% if filters.limit == 100 %}selected{% endif %}>100</option>
+          <option value="250" {% if filters.limit == 250 %}selected{% endif %}>250</option>
+          <option value="500" {% if filters.limit == 500 %}selected{% endif %}>500</option>
+        </select>
+      </label>
     </div>
   </form>
 </article>

@@ -1,3 +1,4 @@
+pub mod nodes;
 pub mod policy;
 pub mod problems;
 pub mod usage;
@@ -53,6 +54,18 @@ pub fn ui_router<S: SwarmStore + Clone + 'static>() -> Router<AppState<S>> {
             get(problems::problem_messages_partial::<S>),
         )
         .route(
+            "/partials/problems/{problem_id}/tasks",
+            get(problems::problem_tasks_partial::<S>),
+        )
+        .route(
+            "/partials/problems/{problem_id}/tasks/{task_id}",
+            get(problems::task_detail_partial::<S>),
+        )
+        .route(
+            "/partials/problems/{problem_id}/audits",
+            get(problems::problem_audits_partial::<S>),
+        )
+        .route(
             "/problems/{problem_id}/messages",
             post(problems::submit_message_ui::<S>),
         )
@@ -71,6 +84,13 @@ pub fn ui_router<S: SwarmStore + Clone + 'static>() -> Router<AppState<S>> {
         .route(
             "/problems/{problem_id}/collaborators/remove",
             post(problems::remove_collaborator_ui::<S>),
+        )
+        // Nodes
+        .route("/nodes", get(nodes::nodes_page::<S>))
+        .route("/partials/nodes", get(nodes::nodes_partial::<S>))
+        .route(
+            "/nodes/{node_id}/reconcile",
+            post(nodes::reconcile_node_ui::<S>),
         )
         // Admin Policy
         .route("/policy", get(policy::policy_page::<S>))
@@ -114,6 +134,46 @@ pub fn ui_router<S: SwarmStore + Clone + 'static>() -> Router<AppState<S>> {
             "/policy/rollback/{version}",
             post(policy::rollback_policy_ui::<S>),
         )
+        .route(
+            "/partials/policy/model-form",
+            get(policy::model_form_partial::<S>),
+        )
+        .route("/policy/audit", post(policy::update_audit_ui::<S>))
+        .route("/policy/rlimits", post(policy::update_rlimits_ui::<S>))
+        .route("/policy/mcp-config", post(policy::update_mcp_config_ui::<S>))
+        .route(
+            "/policy/mcp-upstreams/add",
+            post(policy::add_mcp_upstream_ui::<S>),
+        )
+        .route(
+            "/policy/mcp-upstreams/remove",
+            post(policy::remove_mcp_upstream_ui::<S>),
+        )
+        .route(
+            "/partials/policy/mcp-server-form",
+            get(policy::mcp_server_form_partial::<S>),
+        )
+        .route(
+            "/policy/mcp-servers/upsert",
+            post(policy::upsert_mcp_server_ui::<S>),
+        )
+        .route(
+            "/policy/mcp-servers/toggle",
+            post(policy::toggle_mcp_server_enabled_ui::<S>),
+        )
+        .route(
+            "/policy/mcp-servers/delete",
+            post(policy::delete_mcp_server_ui::<S>),
+        )
+        .route(
+            "/partials/policy/version/{version}",
+            get(policy::policy_version_partial::<S>),
+        )
+        .route(
+            "/partials/policy/raw-form",
+            get(policy::raw_policy_form_partial::<S>),
+        )
+        .route("/policy/raw", post(policy::publish_raw_policy_ui::<S>))
         .route("/usage", get(usage::usage_page::<S>))
         .route("/partials/usage", get(usage::usage_partial::<S>))
         .layer(middleware::from_fn(csrf_guard_mw))

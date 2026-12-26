@@ -1,0 +1,76 @@
+<div class="card-header" style="margin-bottom: 0.5rem;">
+  <h3 style="margin: 0;">{% if mcp_form.is_edit %}Edit MCP Server: <code>{{ mcp_form.server_id }}</code>{% else %}Add or Update MCP Server{% endif %}</h3>
+  {% if mcp_form.is_edit %}
+  <button type="button"
+          class="secondary"
+          hx-get="/ui/partials/policy/mcp-server-form"
+          hx-target="#mcp-server-upsert-form"
+          hx-swap="innerHTML">
+    Clear / New MCP Server
+  </button>
+  {% endif %}
+</div>
+<form hx-post="/ui/policy/mcp-servers/upsert"
+      hx-target="#policy-live"
+      hx-swap="innerHTML"
+      {% if !mcp_form.is_edit %}data-reset-on-success="true"{% endif %}>
+  <div class="row-3">
+    <label>
+      Server ID
+      <input type="text" name="server_id" value="{{ mcp_form.server_id }}" placeholder="docs-ro" required />
+    </label>
+    <label>
+      Access Tier
+      <select name="access_tier">
+        <option value="read_only" {% if mcp_form.access_tier == "read_only" %}selected{% endif %}>Read-Only</option>
+        <option value="mutating" {% if mcp_form.access_tier == "mutating" %}selected{% endif %}>Mutating (Workers RW only)</option>
+      </select>
+    </label>
+    <div>
+      <div class="field-label">Allowed Roles</div>
+      <div class="checks">
+        <label class="inline-check"><input type="checkbox" name="role_planner" value="1" {% if mcp_form.role_planner %}checked{% endif %} /> planner</label>
+        <label class="inline-check"><input type="checkbox" name="role_worker" value="1" {% if mcp_form.role_worker %}checked{% endif %} /> worker</label>
+        <label class="inline-check"><input type="checkbox" name="role_auditor" value="1" {% if mcp_form.role_auditor %}checked{% endif %} /> auditor</label>
+      </div>
+    </div>
+  </div>
+
+  <div class="row-3">
+    <label>
+      Central HTTP URL (optional; must match Allowed MCP Upstreams)
+      <input type="text" name="url" value="{{ mcp_form.url }}" placeholder="https://mcp.corp.internal/docs" />
+    </label>
+    <label>
+      Auth Scheme
+      <select name="auth_scheme_mode">
+        <option value="none" {% if mcp_form.auth_scheme_mode == "none" %}selected{% endif %}>Default (Bearer)</option>
+        <option value="bearer" {% if mcp_form.auth_scheme_mode == "bearer" %}selected{% endif %}>Explicit Bearer</option>
+        <option value="raw_header" {% if mcp_form.auth_scheme_mode == "raw_header" %}selected{% endif %}>Raw Header</option>
+      </select>
+    </label>
+    <label>
+      Raw Header Name (when Auth Scheme = Raw Header)
+      <input type="text" name="auth_header_name" value="{{ mcp_form.auth_header_name }}" placeholder="X-Api-Key" />
+    </label>
+  </div>
+
+  <div class="row">
+    <label>
+      API Key Env Ref (optional)
+      <input type="text" name="api_key_ref" value="{{ mcp_form.api_key_ref }}" placeholder="CORP_MCP_TOKEN" />
+    </label>
+    <label>
+      Allowed Tools Allowlist (optional; one per line or comma-separated — blank = unrestricted)
+      <textarea name="allowed_tools" rows="2" placeholder="search_docs&#10;get_page">{{ mcp_form.allowed_tools }}</textarea>
+    </label>
+  </div>
+
+  <label class="inline-check">
+    <input type="checkbox" name="enabled" value="1" {% if mcp_form.enabled %}checked{% endif %} />
+    Enabled
+  </label>
+  <div style="margin-top: 0.5rem;">
+    <button type="submit">{% if mcp_form.is_edit %}Update MCP Server{% else %}Save MCP Server{% endif %}</button>
+  </div>
+</form>

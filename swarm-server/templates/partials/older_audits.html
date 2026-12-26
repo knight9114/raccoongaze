@@ -1,0 +1,18 @@
+{% if hidden_audits > 0 %}
+  {% if let Some(oldest) = oldest_audit_id %}
+  <button type="button"
+          class="secondary load-more"
+          hx-get="/ui/partials/problems/{{ problem_id }}/audits?before={{ oldest }}&limit=50"
+          hx-swap="outerHTML">
+    Load earlier audit events ({{ hidden_audits }} older)
+  </button>
+  {% endif %}
+{% endif %}
+{% for a in audit_events %}
+<div class="subcard">
+  #{{ a.id }} <code>{{ a.phase }}</code>{% if !a.tool_category.is_empty() %} [<code>{{ a.tool_category }}</code>]{% endif %} &rarr;
+  <strong>{% if a.approved %}approved{% else %}denied{% endif %}</strong>
+  {% if !a.reason.is_empty() %}({{ a.reason }}){% endif %}
+  <div class="muted">task <code>{{ a.task_id }}</code> &middot; {{ a.created_at }}</div>
+</div>
+{% endfor %}

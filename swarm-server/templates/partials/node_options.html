@@ -33,3 +33,88 @@
     {% endif %}
   </div>
 </div>
+
+<details>
+  <summary>Harnesses, Auditor &amp; MCP Servers (Node-specific)</summary>
+
+  <div class="row-3">
+    <label>
+      Planner Harness
+      <select name="planner_harness">
+        <option value="">
+          {% if let Some(def) = node_opts.planner_default_harness %}
+          Node default ({{ def }})
+          {% else %}
+          Node default
+          {% endif %}
+        </option>
+        {% for h in node_opts.harnesses %}
+        <option value="{{ h }}">{{ h }}</option>
+        {% endfor %}
+      </select>
+    </label>
+    <label>
+      Worker Harness
+      <select name="worker_harness">
+        <option value="">
+          {% if let Some(def) = node_opts.worker_default_harness %}
+          Node default ({{ def }})
+          {% else %}
+          Node default
+          {% endif %}
+        </option>
+        {% for h in node_opts.harnesses %}
+        <option value="{{ h }}">{{ h }}</option>
+        {% endfor %}
+      </select>
+    </label>
+    <label>
+      Auditor Harness
+      <select name="auditor_harness">
+        <option value="">
+          {% if let Some(def) = node_opts.auditor_default_harness %}
+          Node default ({{ def }})
+          {% else %}
+          Node default
+          {% endif %}
+        </option>
+        {% for h in node_opts.harnesses %}
+        <option value="{{ h }}">{{ h }}</option>
+        {% endfor %}
+      </select>
+    </label>
+  </div>
+
+  <div class="row">
+    <label>
+      Auditor Model
+      <select name="auditor_model">
+        <option value="">
+          {% if let Some(def) = node_opts.auditor_default_model %}
+          Node default ({{ def }})
+          {% else %}
+          Select a model (no node default)
+          {% endif %}
+        </option>
+        {% for m in node_opts.auditor_models %}
+        <option value="{{ m }}">{{ m }}</option>
+        {% endfor %}
+      </select>
+    </label>
+    <div>
+      <div class="field-label">Enabled MCP Servers</div>
+      <div class="checks">
+        {% if node_opts.mcps.is_empty() %}
+        <span class="muted">No enabled MCP servers available for this node.</span>
+        {% else %}
+        {% for mcp in node_opts.mcps %}
+        <label class="inline-check">
+          <input type="checkbox" name="mcp_servers" value="{{ mcp.id }}" />
+          <code>{{ mcp.id }}</code> <span class="muted">({{ mcp.label }})</span>
+        </label>
+        {% endfor %}
+        {% endif %}
+      </div>
+    </div>
+  </div>
+</details>

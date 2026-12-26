@@ -1,0 +1,24 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="card-header" style="margin-bottom: 0.75rem;">
+  <div>
+    <h2 style="margin: 0;">Registered Nodes</h2>
+    <div class="muted">
+      {% if is_admin %}Showing all registered workstations{% else %}Scoped to nodes owned by <strong>{{ actor }}</strong>{% endif %}
+    </div>
+  </div>
+  <div class="actions">
+    <button type="button"
+            class="secondary"
+            hx-get="/ui/partials/nodes"
+            hx-target="#nodes-live"
+            hx-swap="innerHTML">
+      Refresh
+    </button>
+  </div>
+</div>
+
+<div id="nodes-live">
+  {% include "partials/nodes_list.html" %}
+</div>
+{% endblock %}

@@ -7,7 +7,11 @@
   <div class="actions">
     <span class="badge">Policy v{{ live.version }}</span>
     <span class="badge">Upstream: {{ live.default_base_url }}</span>
+    {% if !live.default_tls_server_name.is_empty() %}
+    <span class="badge">Default TLS SAN: {{ live.default_tls_server_name }}</span>
+    {% endif %}
     <span class="badge">Upstream mTLS: {% if live.require_upstream_mtls %}required{% else %}off{% endif %}</span>
+    <span class="badge">Unlisted models: {% if live.unlisted_models_allowed %}allowed ({{ live.unlisted_fs_mode }}){% else %}blocked{% endif %}</span>
     <span class="badge">Workers: {{ live.limits.workers_default }} (max {{ live.limits.workers_max }})</span>
     <span class="badge">Turns: {{ live.limits.turns_default }} (max {{ live.limits.turns_max }})</span>
     <span class="badge">Timeout: {{ live.limits.timeout_default }}s (max {{ live.limits.timeout_max }}s)</span>
@@ -66,6 +70,61 @@
 
 <section class="grid">
   <article class="card">
+    <h3>Audit &amp; Resource Limits</h3>
+    <div class="subcard">
+      <div><strong>Audit:</strong> pre-task <code>{{ live.audit.on_task_proposed_label }}</code> &middot; runtime tool <code>{{ live.audit.on_worker_tool_label }}</code> &middot; fail-closed: <strong>{% if live.audit.fail_closed_on_error %}on{% else %}off{% endif %}</strong></div>
+      <div class="muted" style="margin-top: 0.25rem;">
+        Reviewed tools ({{ live.audit.reviewed_tools_mode }}): {{ live.audit.reviewed_summary }}
+      </div>
+    </div>
+    <div class="subcard">
+      <div><strong>RLimits:</strong></div>
+      <div class="muted">Memory: {{ live.rlimits.memory_mib.display }}</div>
+      <div class="muted">CPU: {{ live.rlimits.cpu_secs.display }}</div>
+      <div class="muted">Open files: {{ live.rlimits.open_files.display }}</div>
+      <div class="muted">Processes: {{ live.rlimits.processes.display }}</div>
+    </div>
+  </article>
+
+  <article class="card">
+    <h3>MCP Policy &amp; Allowed Upstreams</h3>
+    <div class="subcard">
+      <div class="actions">
+        <span class="badge">MCP mTLS: {% if live.mcp.require_upstream_mtls %}required{% else %}off{% endif %}</span>
+        <span class="badge">Stdio: {% if live.mcp.allow_stdio_servers %}allowed{% else %}blocked{% endif %}</span>
+        <span class="badge">Unlisted: {% if live.mcp.unlisted_allowed %}allowed ({{ live.mcp.unlisted_access_tier }}){% else %}blocked{% endif %}</span>
+      </div>
+    </div>
+    <table>
+      <thead><tr><th>Allowed MCP Upstream</th><th>Action</th></tr></thead>
+      <tbody>
+        {% if live.mcp.upstreams.is_empty() %}
+        <tr><td colspan="2" class="muted">No allowed MCP upstreams configured.</td></tr>
+        {% else %}
+        {% for u in live.mcp.upstreams %}
+        <tr>
+          <td><code>{{ u.display }}</code></td>
+          <td>
+            <form hx-post="/ui/policy/mcp-upstreams/remove" hx-target="#policy-live" hx-swap="innerHTML" class="inline">
+              <input type="hidden" name="scheme" value="{{ u.scheme }}" />
+              <input type="hidden" name="host" value="{{ u.host }}" />
+              <input type="hidden" name="port_mode" value="{{ u.port_mode }}" />
+              <input type="hidden" name="port_exact" value="{{ u.port_exact }}" />
+              <input type="hidden" name="port_min" value="{{ u.port_min }}" />
+              <input type="hidden" name="port_max" value="{{ u.port_max }}" />
+              <button type="submit" class="danger">Remove</button>
+            </form>
+          </td>
+        </tr>
+        {% endfor %}
+        {% endif %}
+      </tbody>
+    </table>
+  </article>
+</section>
+
+<section class="grid">
+  <article class="card">
     <h3>Allowed Model Upstreams</h3>
     <table>
       <thead><tr><th>Rule</th><th>Action</th></tr></thead>
@@ -97,7 +156,7 @@
   <article class="card">
     <h3>Configured Models</h3>
     <table>
-      <thead><tr><th>Model</th><th>Roles / FS</th><th>State</th><th>Actions</th></tr></thead>
+      <thead><tr><th>Model</th><th>Roles / FS / Context</th><th>State</th><th>Actions</th></tr></thead>
       <tbody>
         {% if live.models.is_empty() %}
         <tr><td colspan="4" class="muted">No models configured.</td></tr>
@@ -107,10 +166,21 @@
           <td>
             <code>{{ m.id }}</code>
             <div class="muted">{{ m.description }} &middot; {{ m.base_url }}</div>
+            {% if !m.tls_server_name.is_empty() %}<div class="muted">TLS SAN: <code>{{ m.tls_server_name }}</code></div>{% endif %}
           </td>
-          <td class="muted">{{ m.roles_label }}<br />{{ m.fs_label }}</td>
+          <td class="muted">
+            {{ m.roles_label }}<br />
+            {{ m.fs_label }} &middot; {{ m.max_context }} ctx
+          </td>
           <td><span class="badge">{% if m.enabled %}enabled{% else %}disabled{% endif %}</span></td>
           <td class="actions">
+            <button type="button"
+                    class="secondary"
+                    hx-get="/ui/partials/policy/model-form?model_id={{ m.id_encoded }}"
+                    hx-target="#model-upsert-form"
+                    hx-swap="innerHTML show:#model-upsert-form:top">
+              Edit
+            </button>
             <form hx-post="/ui/policy/models/toggle" hx-target="#policy-live" hx-swap="innerHTML" class="inline">
               <input type="hidden" name="model_id" value="{{ m.id }}" />
               <button type="submit" class="secondary">{% if m.enabled %}Disable{% else %}Enable{% endif %}</button>
@@ -129,16 +199,68 @@
 </section>
 
 <article class="card">
+  <h3>Configured MCP Servers</h3>
+  <table>
+    <thead><tr><th>Server</th><th>Tier / Roles</th><th>Auth / Allowed Tools</th><th>State</th><th>Actions</th></tr></thead>
+    <tbody>
+      {% if live.mcp.servers.is_empty() %}
+      <tr><td colspan="5" class="muted">No MCP servers configured in policy.</td></tr>
+      {% else %}
+      {% for s in live.mcp.servers %}
+      <tr>
+        <td>
+          <code>{{ s.id }}</code>
+          <div class="muted">{{ s.url_label }}</div>
+        </td>
+        <td class="muted">{{ s.access_tier }}<br />{{ s.roles_label }}</td>
+        <td class="muted">
+          {{ s.auth_label }}
+          {% if !s.api_key_ref.is_empty() %} (ref <code>{{ s.api_key_ref }}</code>){% endif %}<br />
+          Tools: {{ s.tools_label }}
+        </td>
+        <td><span class="badge">{% if s.enabled %}enabled{% else %}disabled{% endif %}</span></td>
+        <td class="actions">
+          <button type="button"
+                  class="secondary"
+                  hx-get="/ui/partials/policy/mcp-server-form?server_id={{ s.id_encoded }}"
+                  hx-target="#mcp-server-upsert-form"
+                  hx-swap="innerHTML show:#mcp-server-upsert-form:top">
+            Edit
+          </button>
+          <form hx-post="/ui/policy/mcp-servers/toggle" hx-target="#policy-live" hx-swap="innerHTML" class="inline">
+            <input type="hidden" name="server_id" value="{{ s.id }}" />
+            <button type="submit" class="secondary">{% if s.enabled %}Disable{% else %}Enable{% endif %}</button>
+          </form>
+          <form hx-post="/ui/policy/mcp-servers/delete" hx-target="#policy-live" hx-swap="innerHTML" class="inline">
+            <input type="hidden" name="server_id" value="{{ s.id }}" />
+            <button type="submit" class="danger">Delete</button>
+          </form>
+        </td>
+      </tr>
+      {% endfor %}
+      {% endif %}
+    </tbody>
+  </table>
+</article>
+
+<article class="card">
   <h3>Policy Version History</h3>
   <table>
-    <thead><tr><th>Version</th><th>Published By</th><th>Timestamp</th><th>Action</th></tr></thead>
+    <thead><tr><th>Version</th><th>Published By</th><th>Timestamp</th><th>Actions</th></tr></thead>
     <tbody>
       {% for h in live.history %}
       <tr>
         <td><code>v{{ h.version.0 }}</code></td>
         <td>{{ h.created_by }}</td>
         <td class="muted">{{ h.created_at }}</td>
-        <td>
+        <td class="actions">
+          <button type="button"
+                  class="secondary"
+                  hx-get="/ui/partials/policy/version/{{ h.version.0 }}"
+                  hx-target="#policy-version-viewer"
+                  hx-swap="innerHTML show:#policy-version-viewer:top">
+            Inspect JSON
+          </button>
           {% if h.version.0 == live.version %}
           <span class="badge">current</span>
           {% else %}

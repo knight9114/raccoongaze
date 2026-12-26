@@ -1,0 +1,30 @@
+<article class="card">
+  <details open>
+    <summary>Task Inspector: {{ role }} (<code>{{ task_id }}</code>)</summary>
+    <div class="muted" style="margin-bottom: 0.5rem;">
+      Model: <code>{{ model }}</code> &middot;
+      FS: <span class="badge">{{ fs_access }}</span> &middot;
+      State: <span class="badge">{{ state }}</span> &middot;
+      Timeout: {{ timeout_secs }} &middot;
+      MCPs: {{ mcps }}
+    </div>
+    <div class="muted" style="margin-bottom: 0.5rem;">
+      Created: {{ created_at }} &middot; Updated: {{ updated_at }}
+      {% if !usage_label.is_empty() %} &middot; Tokens: {{ usage_label }}{% endif %}
+    </div>
+
+    <div class="subcard">
+      <div class="muted"><strong>Assigned Instructions</strong></div>
+      <pre>{{ instructions }}</pre>
+    </div>
+
+    <div class="subcard">
+      <div class="muted"><strong>Full Output</strong></div>
+      {% if let Some(out) = output %}
+      <pre>{{ out }}</pre>
+      {% else %}
+      <p class="muted" style="margin: 0.35rem 0 0;">No output recorded yet.</p>
+      {% endif %}
+    </div>
+  </details>
+</article>

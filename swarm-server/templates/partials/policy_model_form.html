@@ -1,0 +1,69 @@
+<div class="card-header" style="margin-bottom: 0.5rem;">
+  <h3 style="margin: 0;">{% if model_form.is_edit %}Edit Model: <code>{{ model_form.model_id }}</code>{% else %}Add or Update Model{% endif %}</h3>
+  {% if model_form.is_edit %}
+  <button type="button"
+          class="secondary"
+          hx-get="/ui/partials/policy/model-form"
+          hx-target="#model-upsert-form"
+          hx-swap="innerHTML">
+    Clear / New Model
+  </button>
+  {% endif %}
+</div>
+<form hx-post="/ui/policy/models/upsert"
+      hx-target="#policy-live"
+      hx-swap="innerHTML"
+      {% if !model_form.is_edit %}data-reset-on-success="true"{% endif %}>
+  <div class="row-3">
+    <label>
+      Model ID
+      <input type="text" name="model_id" value="{{ model_form.model_id }}" placeholder="claude-sonnet-4" required />
+    </label>
+    <label>
+      Description
+      <input type="text" name="description" value="{{ model_form.description }}" placeholder="Fast coding worker" />
+    </label>
+    <label>
+      Max Context Size (tokens)
+      <input type="number" name="max_context_size" min="1" value="{{ model_form.max_context_size }}" required />
+    </label>
+  </div>
+  <div class="row">
+    <div>
+      <div class="field-label">Allowed Roles</div>
+      <div class="checks">
+        <label class="inline-check"><input type="checkbox" name="role_planner" value="1" {% if model_form.role_planner %}checked{% endif %} /> planner</label>
+        <label class="inline-check"><input type="checkbox" name="role_worker" value="1" {% if model_form.role_worker %}checked{% endif %} /> worker</label>
+        <label class="inline-check"><input type="checkbox" name="role_auditor" value="1" {% if model_form.role_auditor %}checked{% endif %} /> auditor</label>
+      </div>
+    </div>
+    <label>
+      Max Filesystem Access
+      <select name="max_fs_mode">
+        <option value="read_only" {% if model_form.max_fs_mode == "read_only" %}selected{% endif %}>Locked Read-Only (untrusted)</option>
+        <option value="read_write" {% if model_form.max_fs_mode == "read_write" %}selected{% endif %}>Up to Read-Write (trusted)</option>
+      </select>
+    </label>
+  </div>
+  <div class="row-3">
+    <label>
+      Base URL Override (optional)
+      <input type="text" name="base_url" value="{{ model_form.base_url }}" placeholder="default: {{ model_form.default_base_url }}" />
+    </label>
+    <label>
+      TLS Server Name Override (optional, for SSH tunnels)
+      <input type="text" name="tls_server_name" value="{{ model_form.tls_server_name }}" placeholder="llm.corp.internal" />
+    </label>
+    <label>
+      API Key Env Ref (optional)
+      <input type="text" name="api_key_ref" value="{{ model_form.api_key_ref }}" placeholder="CORP_MODEL_KEY" />
+    </label>
+  </div>
+  <label class="inline-check">
+    <input type="checkbox" name="enabled" value="1" {% if model_form.enabled %}checked{% endif %} />
+    Enabled
+  </label>
+  <div style="margin-top: 0.5rem;">
+    <button type="submit">{% if model_form.is_edit %}Update Model{% else %}Save Model{% endif %}</button>
+  </div>
+</form>

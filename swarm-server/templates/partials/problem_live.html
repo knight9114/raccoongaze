@@ -72,6 +72,17 @@
     <article class="card">
       <h3>Tasks</h3>
       <div class="scroll-pane">
+        {% if live.hidden_tasks > 0 %}
+          {% if let Some(oldest) = live.oldest_task_id %}
+          <button type="button"
+                  class="secondary load-more"
+                  hx-get="/ui/partials/problems/{{ live.problem_id }}/tasks?before={{ oldest }}&limit=50"
+                  hx-swap="outerHTML">
+            Load earlier tasks ({{ live.hidden_tasks }} older)
+          </button>
+          {% endif %}
+        {% endif %}
+
         {% if live.tasks.is_empty() %}
         <p class="muted">No tasks spawned yet.</p>
         {% else %}
@@ -80,16 +91,26 @@
           <div class="card-header">
             <div>
               <strong>{{ t.role }}</strong> &middot; model <code>{{ t.model }}</code> &middot;
+              <span class="badge">{{ t.fs_access }}</span>
               <span class="badge">{{ t.state }}</span>
             </div>
-            {% if t.can_cancel %}
-            <form hx-post="/ui/problems/{{ live.problem_id }}/tasks/{{ t.task_id }}/cancel"
-                  hx-target="#problem-live"
-                  hx-swap="outerHTML"
-                  class="inline">
-              <button type="submit" class="danger">Cancel Task</button>
-            </form>
-            {% endif %}
+            <div class="actions">
+              <button type="button"
+                      class="secondary"
+                      hx-get="/ui/partials/problems/{{ live.problem_id }}/tasks/{{ t.task_id }}"
+                      hx-target="#task-inspector"
+                      hx-swap="innerHTML show:#task-inspector:top">
+                {% if t.is_truncated %}View Full Output &amp; Spec{% else %}Inspect{% endif %}
+              </button>
+              {% if t.can_cancel %}
+              <form hx-post="/ui/problems/{{ live.problem_id }}/tasks/{{ t.task_id }}/cancel"
+                    hx-target="#problem-live"
+                    hx-swap="outerHTML"
+                    class="inline">
+                <button type="submit" class="danger">Cancel Task</button>
+              </form>
+              {% endif %}
+            </div>
           </div>
           <div class="muted">ID: <code>{{ t.task_id }}</code></div>
           {% if !t.usage_label.is_empty() %}
@@ -101,18 +122,30 @@
         {% endif %}
 
         <h3>Audit Events</h3>
+        {% if live.hidden_audits > 0 %}
+          {% if let Some(oldest) = live.oldest_audit_id %}
+          <button type="button"
+                  class="secondary load-more"
+                  hx-get="/ui/partials/problems/{{ live.problem_id }}/audits?before={{ oldest }}&limit=50"
+                  hx-swap="outerHTML">
+            Load earlier audit events ({{ live.hidden_audits }} older)
+          </button>
+          {% endif %}
+        {% endif %}
+
         {% if live.audit_events.is_empty() %}
         <p class="muted">No audit events recorded.</p>
         {% else %}
-        <ul>
+        <div>
           {% for a in live.audit_events %}
-          <li>
-            #{{ a.id }} <code>{{ a.phase }}</code> &rarr;
+          <div class="subcard">
+            #{{ a.id }} <code>{{ a.phase }}</code>{% if !a.tool_category.is_empty() %} [<code>{{ a.tool_category }}</code>]{% endif %} &rarr;
             <strong>{% if a.approved %}approved{% else %}denied{% endif %}</strong>
             {% if !a.reason.is_empty() %}({{ a.reason }}){% endif %}
-          </li>
+            <div class="muted">task <code>{{ a.task_id }}</code> &middot; {{ a.created_at }}</div>
+          </div>
           {% endfor %}
-        </ul>
+        </div>
         {% endif %}
       </div>
     </article>

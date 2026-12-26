@@ -63,6 +63,72 @@
           <span class="muted">{{ limits.timeout.bounds_label }}</span>
         </label>
       </div>
+      <details style="margin-bottom: 0.75rem;">
+        <summary>Advanced Options (Paths, Extra Mounts, RLimits &amp; Env)</summary>
+
+        <div class="row">
+          <label>
+            Agent Root Directory (optional)
+            <input type="text" name="agent_root_directory" placeholder="/path/to/agent-root" />
+          </label>
+          <label>
+            Scratch Directory Override (optional, local disk)
+            <input type="text" name="scratch_directory" placeholder="Node default scratch dir" />
+          </label>
+        </div>
+
+        <label>
+          Additional Mounts (one per line: <code>ro:/abs/path</code> or <code>rw:/abs/path</code>)
+          <textarea name="additional_mounts" rows="2" placeholder="ro:/mnt/reference/docs&#10;rw:/home/user/shared-lib"></textarea>
+        </label>
+
+        <div class="row">
+          <label>
+            Max Memory (MiB)
+            <input type="number" name="rlimit_max_memory_mib"
+                   {% if let Some(min) = rlimits.max_memory_mib.min %}min="{{ min }}"{% endif %}
+                   {% if let Some(max) = rlimits.max_memory_mib.max %}max="{{ max }}"{% endif %}
+                   {% if rlimits.max_memory_mib.locked %}disabled{% endif %}
+                   placeholder="{{ rlimits.max_memory_mib.default }}" />
+            <span class="muted">{{ rlimits.max_memory_mib.bounds_label }}</span>
+          </label>
+          <label>
+            Max CPU (secs)
+            <input type="number" name="rlimit_max_cpu_secs"
+                   {% if let Some(min) = rlimits.max_cpu_secs.min %}min="{{ min }}"{% endif %}
+                   {% if let Some(max) = rlimits.max_cpu_secs.max %}max="{{ max }}"{% endif %}
+                   {% if rlimits.max_cpu_secs.locked %}disabled{% endif %}
+                   placeholder="{{ rlimits.max_cpu_secs.default }}" />
+            <span class="muted">{{ rlimits.max_cpu_secs.bounds_label }}</span>
+          </label>
+        </div>
+
+        <div class="row">
+          <label>
+            Max Open Files
+            <input type="number" name="rlimit_max_open_files"
+                   {% if let Some(min) = rlimits.max_open_files.min %}min="{{ min }}"{% endif %}
+                   {% if let Some(max) = rlimits.max_open_files.max %}max="{{ max }}"{% endif %}
+                   {% if rlimits.max_open_files.locked %}disabled{% endif %}
+                   placeholder="{{ rlimits.max_open_files.default }}" />
+            <span class="muted">{{ rlimits.max_open_files.bounds_label }}</span>
+          </label>
+          <label>
+            Max Processes
+            <input type="number" name="rlimit_max_processes"
+                   {% if let Some(min) = rlimits.max_processes.min %}min="{{ min }}"{% endif %}
+                   {% if let Some(max) = rlimits.max_processes.max %}max="{{ max }}"{% endif %}
+                   {% if rlimits.max_processes.locked %}disabled{% endif %}
+                   placeholder="{{ rlimits.max_processes.default }}" />
+            <span class="muted">{{ rlimits.max_processes.bounds_label }}</span>
+          </label>
+        </div>
+
+        <label>
+          Extra Environment Variables (one <code>KEY=VALUE</code> per line; reserved sandbox keys rejected)
+          <textarea name="env" rows="2" placeholder="RUST_LOG=debug&#10;MY_FLAG=1"></textarea>
+        </label>
+      </details>
       <button type="submit">Launch Problem</button>
     </form>
   </article>

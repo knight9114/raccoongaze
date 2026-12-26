@@ -547,6 +547,374 @@ async fn ui_problems_flow_and_admin_allowlist_enforcement() {
         StatusCode::FORBIDDEN
     );
 
+    // 6. /ui/nodes visibility, HostProfile rendering, Reconcile authz, and /ui/usage limit
+    let owner_nodes_html = analyst_http
+        .get(format!("{base_ui}/nodes"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(owner_nodes_html.contains("analyst@localhost"));
+    assert!(owner_nodes_html.contains("/tmp/swarm-ui-scratch"));
+    assert!(owner_nodes_html.contains("inkling-2-mini"));
+
+    // Non-owner collaborator sees no owned nodes and cannot reconcile analyst's node
+    let collab_nodes_html = collab_http
+        .get(format!("{base_ui}/nodes"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(!collab_nodes_html.contains("analyst@localhost"));
+    assert_eq!(
+        collab_http
+            .post(format!("{base_ui}/nodes/analyst@localhost/reconcile"))
+            .header("HX-Request", "true")
+            .header("Sec-Fetch-Site", "same-origin")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+
+    // Owner can reconcile their own node cleanly
+    let reconcile_resp = analyst_http
+        .post(format!("{base_ui}/nodes/analyst@localhost/reconcile"))
+        .header("HX-Request", "true")
+        .header("Sec-Fetch-Site", "same-origin")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reconcile_resp.status(), StatusCode::OK);
+    let reconcile_html = reconcile_resp.text().await.unwrap();
+    assert!(reconcile_html.contains("analyst@localhost"));
+
+    // /ui/usage respects limit query parameter
+    let usage_html = analyst_http
+        .get(format!("{base_ui}/usage?limit=250"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(usage_html.contains(r#"<option value="250" selected>250</option>"#));
+
+    // 7. Full ProblemSpec creation (harnesses, auditor, mounts, rlimits, env) + Spec & Task Inspectors
+    let adv_resp = no_redir_client
+        .post(format!("{base_ui}/problems"))
+        .header("HX-Request", "true")
+        .header("Sec-Fetch-Site", "same-origin")
+        .form(&[
+            ("target_node_id", "analyst@localhost"),
+            ("problem_directory", "/tmp/proj-adv"),
+            ("statement", "Run advanced check"),
+            ("agent_root_directory", "/tmp/agent-root"),
+            ("scratch_directory", "/tmp/custom-scratch"),
+            ("additional_mounts", "ro:/tmp/ref-docs\nrw:/tmp/shared-lib"),
+            ("planner_harness", "pi"),
+            ("worker_harness", "pi"),
+            ("auditor_model", "inkling-2-mini"),
+            ("auditor_harness", "pi"),
+            ("rlimit_max_memory_mib", "1024"),
+            ("rlimit_max_cpu_secs", "120"),
+            ("rlimit_max_open_files", "256"),
+            ("rlimit_max_processes", "128"),
+            ("env", "FOO_VAR=hello=world"),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(adv_resp.status(), StatusCode::CREATED);
+    let adv_redir = adv_resp
+        .headers()
+        .get("HX-Redirect")
+        .and_then(|v| v.to_str().ok())
+        .unwrap()
+        .to_string();
+    let adv_id = ProblemId(adv_redir.trim_start_matches("/ui/problems/").to_string());
+
+    let adv_view = store.get_problem_view(&adv_id).await.unwrap();
+    assert_eq!(
+        adv_view.spec.agent_root_directory,
+        Some(PathBuf::from("/tmp/agent-root"))
+    );
+    assert_eq!(
+        adv_view.spec.scratch_directory,
+        Some(PathBuf::from("/tmp/custom-scratch"))
+    );
+    assert_eq!(adv_view.spec.additional_mounts.len(), 2);
+    assert_eq!(
+        adv_view.spec.rlimits.max_memory_bytes,
+        Some(1024 * 1024 * 1024)
+    );
+    assert_eq!(
+        adv_view.spec.env.get("FOO_VAR").map(String::as_str),
+        Some("hello=world")
+    );
+
+    let adv_detail_html = analyst_http
+        .get(format!("https://127.0.0.1:{}{adv_redir}", addr.port()))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(adv_detail_html.contains("Problem Configuration (Spec)"));
+    assert!(adv_detail_html.contains("/tmp/ref-docs"));
+    assert!(adv_detail_html.contains("FOO_VAR"));
+
+    // Spawn a task on the advanced problem and verify the on-demand Task Inspector partial
+    store.claim_planner_turn(&adv_id).await.unwrap();
+    let turn_res = store
+        .complete_planner_turn(
+            &adv_id,
+            1,
+            swarm_core::protocol::PlannerOutput {
+                status_messages: vec![],
+                cancel_tasks: vec![],
+                decision: swarm_core::protocol::PlannerDecision::Continue {
+                    new_tasks: vec![swarm_core::config::turns::TaskSpec {
+                        role: "inspector-test".into(),
+                        instructions: "Check full instructions visibility".into(),
+                        model: ModelId("inkling-2-mini".into()),
+                        requested_fs_access_mode: FsAccessMode::ReadOnly,
+                        mcps: None,
+                        timeout_secs: Some(90),
+                    }],
+                },
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let created_tid = &turn_res.created_task_ids[0].0;
+
+    let task_insp_html = analyst_http
+        .get(format!(
+            "{base_ui}/partials/problems/{}/tasks/{created_tid}",
+            adv_id.0
+        ))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(task_insp_html.contains("Check full instructions visibility"));
+    assert!(task_insp_html.contains("90s"));
+
+    // Reserved env var is rejected cleanly with 422 inline alert
+    let bad_env_resp = analyst_http
+        .post(format!("{base_ui}/problems"))
+        .header("HX-Request", "true")
+        .header("Sec-Fetch-Site", "same-origin")
+        .form(&[
+            ("target_node_id", "analyst@localhost"),
+            ("problem_directory", "/tmp/proj-bad"),
+            ("statement", "Bad env"),
+            ("env", "LD_PRELOAD=/tmp/evil.so"),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_env_resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+    // 8. Full /ui/policy parity: audit, rlimits, MCP upstream + server CRUD, model edit prefill,
+    //    historical version JSON viewer, and Raw JSON publisher with optimistic lock + admin guard.
+    let audit_resp = admin_http
+        .post(format!("{base_ui}/policy/audit"))
+        .header("HX-Request", "true")
+        .header("Sec-Fetch-Site", "same-origin")
+        .form(&[
+            ("on_task_proposed", "default_true"),
+            ("on_worker_tool", "locked_true"),
+            ("fail_closed_on_error", "1"),
+            ("default_shell_exec", "1"),
+            ("required_shell_exec", "1"),
+            ("default_file_delete", "1"),
+            ("required_file_delete", "1"),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(audit_resp.status(), StatusCode::OK);
+    assert!(audit_resp.text().await.unwrap().contains("Updated audit governance policy"));
+
+    let rlimits_resp = admin_http
+        .post(format!("{base_ui}/policy/rlimits"))
+        .header("HX-Request", "true")
+        .header("Sec-Fetch-Site", "same-origin")
+        .form(&[
+            ("mem_default_mib", "4096"),
+            ("mem_min_mib", "512"),
+            ("mem_max_mib", "8192"),
+            ("cpu_default", "300"),
+            ("cpu_min", "30"),
+            ("cpu_max", "600"),
+            ("fd_default", "1024"),
+            ("fd_min", "128"),
+            ("fd_max", "4096"),
+            ("procs_default", "1024"),
+            ("procs_min", "64"),
+            ("procs_max", "4096"),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rlimits_resp.status(), StatusCode::OK);
+    assert!(rlimits_resp.text().await.unwrap().contains("Updated sandbox resource limits"));
+
+    // Add MCP upstream + MCP server + verify click-to-edit prefill
+    let mcp_up_resp = admin_http
+        .post(format!("{base_ui}/policy/mcp-upstreams/add"))
+        .header("HX-Request", "true")
+        .header("Sec-Fetch-Site", "same-origin")
+        .form(&[
+            ("scheme", "https_only"),
+            ("host", "mcp.corp.internal"),
+            ("port_mode", "exact"),
+            ("port_exact", "443"),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(mcp_up_resp.status(), StatusCode::OK);
+    assert!(mcp_up_resp.text().await.unwrap().contains("mcp.corp.internal:443"));
+
+    let mcp_srv_resp = admin_http
+        .post(format!("{base_ui}/policy/mcp-servers/upsert"))
+        .header("HX-Request", "true")
+        .header("Sec-Fetch-Site", "same-origin")
+        .form(&[
+            ("server_id", "docs-ro"),
+            ("access_tier", "read_only"),
+            ("role_planner", "1"),
+            ("role_worker", "1"),
+            ("url", "https://mcp.corp.internal/docs"),
+            ("auth_scheme_mode", "raw_header"),
+            ("auth_header_name", "X-Docs-Key"),
+            ("allowed_tools", "search_docs\nget_page"),
+            ("enabled", "1"),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(mcp_srv_resp.status(), StatusCode::OK);
+    let mcp_srv_html = mcp_srv_resp.text().await.unwrap();
+    assert!(mcp_srv_html.contains("Saved MCP server"));
+    assert!(mcp_srv_html.contains("X-Docs-Key"));
+
+    let mcp_edit_form = admin_http
+        .get(format!("{base_ui}/partials/policy/mcp-server-form?server_id=docs-ro"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(mcp_edit_form.contains("Edit MCP Server"));
+    assert!(mcp_edit_form.contains("X-Docs-Key"));
+
+    // Upsert model with explicit max_context_size + tls_server_name & verify prefill
+    let model_resp = admin_http
+        .post(format!("{base_ui}/policy/models/upsert"))
+        .header("HX-Request", "true")
+        .header("Sec-Fetch-Site", "same-origin")
+        .form(&[
+            ("model_id", "inkling-2-mini"),
+            ("description", "Updated local model"),
+            ("max_context_size", "256000"),
+            ("role_planner", "1"),
+            ("role_worker", "1"),
+            ("role_auditor", "1"),
+            ("max_fs_mode", "read_write"),
+            ("tls_server_name", "llm.corp.internal"),
+            ("enabled", "1"),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(model_resp.status(), StatusCode::OK);
+    let model_html = model_resp.text().await.unwrap();
+    assert!(model_html.contains("256,000"));
+    assert!(model_html.contains("llm.corp.internal"));
+
+    let model_edit_form = admin_http
+        .get(format!("{base_ui}/partials/policy/model-form?model_id=inkling-2-mini"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(model_edit_form.contains("256000"));
+    assert!(model_edit_form.contains("llm.corp.internal"));
+
+    // Historical version JSON viewer (v1)
+    let v1_html = admin_http
+        .get(format!("{base_ui}/partials/policy/version/1"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(v1_html.contains("Policy v1 Snapshot"));
+    assert!(v1_html.contains("inkling-2-mini"));
+
+    // Raw JSON editor: rejects empty admin_users, succeeds with valid JSON + expected_version
+    let latest_pol = store.latest_policy().await.unwrap();
+    let cur_ver = latest_pol.version.0;
+
+    let mut bad_pol = latest_pol.clone();
+    bad_pol.access.admin_users = PolicySet::Locked {
+        values: BTreeSet::new(),
+    };
+    let bad_raw_resp = admin_http
+        .post(format!("{base_ui}/policy/raw"))
+        .header("HX-Request", "true")
+        .header("Sec-Fetch-Site", "same-origin")
+        .form(&[
+            ("expected_version", cur_ver.to_string()),
+            ("policy_json", serde_json::to_string(&bad_pol).unwrap()),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_raw_resp.status(), StatusCode::OK);
+    assert!(
+        bad_raw_resp
+            .text()
+            .await
+            .unwrap()
+            .contains("at least one admin identity")
+    );
+
+    let mut good_pol = latest_pol;
+    good_pol.mcp.allow_stdio_servers = true;
+    let good_raw_resp = admin_http
+        .post(format!("{base_ui}/policy/raw"))
+        .header("HX-Request", "true")
+        .header("Sec-Fetch-Site", "same-origin")
+        .form(&[
+            ("expected_version", cur_ver.to_string()),
+            ("policy_json", serde_json::to_string(&good_pol).unwrap()),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(good_raw_resp.status(), StatusCode::OK);
+    let good_raw_html = good_raw_resp.text().await.unwrap();
+    assert!(good_raw_html.contains("Published raw AdminPolicy"));
+    assert!(store.latest_policy().await.unwrap().mcp.allow_stdio_servers);
+
     let _ = shutdown_tx.send(true);
     let _ = tokio::time::timeout(Duration::from_secs(2), srv_handle).await;
 }

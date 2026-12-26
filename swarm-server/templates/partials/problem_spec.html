@@ -1,0 +1,66 @@
+<article class="card">
+  <details>
+    <summary>Problem Configuration (Spec)</summary>
+    <section class="grid">
+      <div class="subcard">
+        <div class="muted" style="margin-bottom: 0.35rem;"><strong>Directories &amp; Mounts</strong></div>
+        <div>Problem dir: <code>{{ spec_view.problem_dir }}</code></div>
+        {% if let Some(root) = spec_view.agent_root_directory %}
+        <div>Agent root dir: <code>{{ root }}</code></div>
+        {% endif %}
+        {% if let Some(scratch) = spec_view.scratch_directory %}
+        <div>Scratch dir: <code>{{ scratch }}</code></div>
+        {% endif %}
+        {% if !spec_view.additional_mounts.is_empty() %}
+        <div class="muted" style="margin-top: 0.35rem;">Additional mounts:</div>
+        <ul style="margin: 0.25rem 0 0; padding-left: 1.1rem;">
+          {% for m in spec_view.additional_mounts %}
+          <li><span class="badge">{{ m.access }}</span> <code>{{ m.path }}</code></li>
+          {% endfor %}
+        </ul>
+        {% endif %}
+      </div>
+
+      <div class="subcard">
+        <div class="muted" style="margin-bottom: 0.35rem;"><strong>Agents, Limits &amp; MCPs</strong></div>
+        <div>Planner: {{ spec_view.planner_summary }}</div>
+        <div>Worker: {{ spec_view.worker_summary }}</div>
+        <div>Auditor: {{ spec_view.auditor_summary }}</div>
+        <div class="muted" style="margin-top: 0.25rem;">
+          Turns: {{ spec_view.max_planner_turns }} &middot;
+          Workers: {{ spec_view.max_parallel_workers }} &middot;
+          Timeout: {{ spec_view.task_timeout_secs }}
+        </div>
+        <div class="muted">
+          RLimits: mem={{ spec_view.rlimit_memory }}, cpu={{ spec_view.rlimit_cpu }},
+          fd={{ spec_view.rlimit_open_files }}, procs={{ spec_view.rlimit_processes }}
+        </div>
+        <div style="margin-top: 0.25rem;">
+          MCP servers:
+          {% if spec_view.mcp_servers.is_empty() %}
+          <span class="muted">none</span>
+          {% else %}
+          {% for id in spec_view.mcp_servers %}<code>{{ id }}</code> {% endfor %}
+          {% endif %}
+        </div>
+      </div>
+    </section>
+
+    {% if !spec_view.env.is_empty() %}
+    <div class="subcard">
+      <div class="muted" style="margin-bottom: 0.35rem;"><strong>Extra Environment Variables</strong></div>
+      <table>
+        <thead><tr><th>Key</th><th>Value</th></tr></thead>
+        <tbody>
+          {% for e in spec_view.env %}
+          <tr>
+            <td><code>{{ e.key }}</code></td>
+            <td><code>{{ e.value }}</code></td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    {% endif %}
+  </details>
+</article>

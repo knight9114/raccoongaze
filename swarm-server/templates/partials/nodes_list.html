@@ -1,0 +1,164 @@
+{% if let Some(b) = live.banner %}
+<div class="{% if b.is_error %}alert{% else %}notice{% endif %}">{{ b.message }}</div>
+{% endif %}
+
+{% if live.nodes.is_empty() %}
+<article class="card">
+  <p class="muted">No nodes registered yet. Start <code>swarm-agent</code> on a workstation to register.</p>
+</article>
+{% else %}
+{% for n in live.nodes %}
+<article class="card">
+  <div class="card-header">
+    <div>
+      <h3 style="margin: 0;"><code>{{ n.node_id }}</code></h3>
+      <div class="muted">
+        Host: <strong>{{ n.username }}@{{ n.hostname }}</strong> &middot;
+        Owner: <code>{{ n.owner_email }}</code> &middot;
+        Last seen: {{ n.updated_at }}
+      </div>
+      <div class="muted">
+        Profile hash: <code>{{ n.profile_hash }}</code> &middot;
+        Outbox head: <code>#{{ n.outbox_head_seq }}</code>
+      </div>
+    </div>
+    <div class="actions">
+      <span class="badge">{{ n.pending_items.len() }} pending</span>
+      <form hx-post="/ui/nodes/{{ n.node_id }}/reconcile"
+            hx-target="#nodes-live"
+            hx-swap="innerHTML"
+            class="inline">
+        <button type="submit" class="secondary">Reconcile Node</button>
+      </form>
+    </div>
+  </div>
+
+  <section class="grid" style="margin-top: 0.75rem;">
+    <div class="subcard">
+      <div class="muted" style="margin-bottom: 0.35rem;"><strong>Role Defaults</strong></div>
+      <div>Planner: <code>{{ n.planner_harness }}</code> &middot; model <code>{{ n.planner_model }}</code></div>
+      <div>
+        Worker: <code>{{ n.worker_harness }}</code> &middot;
+        {% if n.worker_inherit_policy %}inherits policy models{% else %}host models only{% endif %}
+        {% if !n.worker_models.is_empty() %} (<code>{{ n.worker_models }}</code>){% endif %}
+      </div>
+      <div>Auditor: <code>{{ n.auditor_harness }}</code> &middot; model <code>{{ n.auditor_model }}</code></div>
+    </div>
+
+    <div class="subcard">
+      <div class="muted" style="margin-bottom: 0.35rem;"><strong>Pending Work</strong></div>
+      {% if n.pending_items.is_empty() %}
+      <div class="muted">Idle — no queued planner wakes, audits, dispatches, or cancellations.</div>
+      {% else %}
+      <ul style="margin: 0; padding-left: 1.1rem;">
+        {% for item in n.pending_items %}
+        <li>
+          <span class="badge">{{ item.kind }}</span>
+          <a href="/ui/problems/{{ item.problem_id }}"><code>{{ item.problem_id }}</code></a>
+          {% if !item.detail.is_empty() %}<span class="muted">&middot; {{ item.detail }}</span>{% endif %}
+        </li>
+        {% endfor %}
+      </ul>
+      {% endif %}
+    </div>
+  </section>
+
+  <details>
+    <summary>HostProfile Details (Sandbox, Harnesses, Local Models, MCPs, RLimits)</summary>
+
+    <div class="grid">
+      <div class="subcard">
+        <div class="muted" style="margin-bottom: 0.35rem;"><strong>Sandbox &amp; Identity Paths</strong></div>
+        <div>bwrap: <code>{{ n.bwrap_bin }}</code> <span class="muted">({{ n.bwrap_version }})</span></div>
+        <div>pasta: <code>{{ n.pasta_bin }}</code> <span class="muted">({{ n.pasta_version }})</span></div>
+        <div>Scratch dir: <code>{{ n.default_scratch_dir }}</code></div>
+        <div class="muted" style="margin-top: 0.25rem;">
+          Capabilities: userns={% if n.cap_userns %}on{% else %}off{% endif %},
+          die_with_parent={% if n.cap_die_with_parent %}on{% else %}off{% endif %},
+          clearenv={% if n.cap_clearenv %}on{% else %}off{% endif %}
+        </div>
+        <div class="muted" style="margin-top: 0.25rem;">
+          CA bundle: <code>{{ n.ca_bundle_path }}</code><br />
+          Client PFX: <code>{{ n.pfx_path }}</code>
+        </div>
+      </div>
+
+      <div class="subcard">
+        <div class="muted" style="margin-bottom: 0.35rem;"><strong>Local RLimits Cap</strong></div>
+        {% if let Some(cap) = n.local_rlimits_cap %}
+        <div>Memory: <code>{{ cap.max_memory }}</code></div>
+        <div>CPU: <code>{{ cap.max_cpu }}</code></div>
+        <div>Open files: <code>{{ cap.max_open_files }}</code></div>
+        <div>Processes: <code>{{ cap.max_processes }}</code></div>
+        {% else %}
+        <div class="muted">None configured (inherits AdminPolicy bounds).</div>
+        {% endif %}
+      </div>
+    </div>
+
+    <div class="subcard">
+      <div class="muted" style="margin-bottom: 0.35rem;"><strong>Configured Harnesses</strong></div>
+      {% if n.harnesses.is_empty() %}
+      <div class="muted">No harnesses configured.</div>
+      {% else %}
+      <table>
+        <thead><tr><th>Harness</th><th>Binary</th><th>Runtime RO Dirs</th></tr></thead>
+        <tbody>
+          {% for h in n.harnesses %}
+          <tr>
+            <td><code>{{ h.kind }}</code></td>
+            <td><code>{{ h.bin }}</code></td>
+            <td class="muted">{% if h.runtime_ro_dirs.is_empty() %}&mdash;{% else %}<code>{{ h.runtime_ro_dirs }}</code>{% endif %}</td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+      {% endif %}
+    </div>
+
+    <div class="subcard">
+      <div class="muted" style="margin-bottom: 0.35rem;"><strong>Host Model Overrides</strong></div>
+      {% if n.models.is_empty() %}
+      <div class="muted">No host-local model overrides configured.</div>
+      {% else %}
+      <table>
+        <thead><tr><th>Model</th><th>Max Context</th><th>FS Cap</th><th>Endpoint Override</th><th>Local Key</th></tr></thead>
+        <tbody>
+          {% for m in n.models %}
+          <tr>
+            <td><code>{{ m.id }}</code></td>
+            <td>{{ m.max_context }}</td>
+            <td>{{ m.max_fs_mode }}</td>
+            <td class="muted">{{ m.endpoint }}</td>
+            <td>{% if m.has_local_api_key %}<span class="badge">yes</span>{% else %}<span class="muted">no</span>{% endif %}</td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+      {% endif %}
+    </div>
+
+    <div class="subcard">
+      <div class="muted" style="margin-bottom: 0.35rem;"><strong>Host MCP Servers</strong></div>
+      {% if n.mcps.is_empty() %}
+      <div class="muted">No host-local MCP servers configured.</div>
+      {% else %}
+      <table>
+        <thead><tr><th>Server ID</th><th>Transport</th><th>Target</th><th>Details</th></tr></thead>
+        <tbody>
+          {% for mcp in n.mcps %}
+          <tr>
+            <td><code>{{ mcp.id }}</code></td>
+            <td><span class="badge">{{ mcp.transport }}</span></td>
+            <td><code>{{ mcp.target }}</code></td>
+            <td class="muted">{{ mcp.details }}</td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+      {% endif %}
+    </div>
+  </details>
+</article>
+{% endfor %}
+{% endif %}

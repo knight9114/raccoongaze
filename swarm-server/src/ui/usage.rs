@@ -27,6 +27,7 @@ pub struct UsageFilterForm {
     pub task_id: Option<String>,
     pub since: Option<String>,
     pub until: Option<String>,
+    pub limit: Option<String>,
 }
 
 struct UsageRowView {
@@ -58,6 +59,7 @@ struct UsageFiltersView {
     task_id: String,
     since: String,
     until: String,
+    limit: i64,
 }
 
 #[derive(Template)]
@@ -139,6 +141,10 @@ fn build_usage_query(
     let task_id = clean(&form.task_id);
     let since = clean(&form.since);
     let until = clean(&form.until);
+    let limit = clean(&form.limit)
+        .and_then(|s| s.parse::<i64>().ok())
+        .unwrap_or(50)
+        .clamp(1, 500);
 
     let filters = UsageFiltersView {
         user_email: if is_admin {
@@ -152,6 +158,7 @@ fn build_usage_query(
         task_id: task_id.clone().unwrap_or_default(),
         since: since.clone().unwrap_or_default(),
         until: until.clone().unwrap_or_default(),
+        limit,
     };
 
     let query = UsageQuery {
@@ -162,7 +169,7 @@ fn build_usage_query(
         task_id: task_id.map(TaskId),
         since,
         until,
-        limit: Some(50),
+        limit: Some(limit),
     };
 
     (filters, query)

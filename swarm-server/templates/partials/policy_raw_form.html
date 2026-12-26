@@ -1,0 +1,21 @@
+<form hx-post="/ui/policy/raw" hx-target="#policy-live" hx-swap="innerHTML">
+  <div class="card-header" style="margin-bottom: 0.5rem;">
+    <div class="muted">
+      Supports every <code>AdminPolicy</code> field and mode (<code>locked</code>, <code>bounded</code>, <code>subset_of</code>, <code>superset_of</code>).
+      Protected by optimistic version locking (current: <code>v{{ raw_form.version }}</code>).
+    </div>
+    <button type="button"
+            class="secondary"
+            hx-get="/ui/partials/policy/raw-form"
+            hx-target="#policy-raw-form"
+            hx-swap="innerHTML">
+      Reload Current JSON
+    </button>
+  </div>
+  <input type="hidden" name="expected_version" value="{{ raw_form.version }}" />
+  <label>
+    AdminPolicy JSON
+    <textarea name="policy_json" rows="18" style="font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.8rem;" required>{{ raw_form.policy_json }}</textarea>
+  </label>
+  <button type="submit">Publish Raw Policy JSON</button>
+</form>

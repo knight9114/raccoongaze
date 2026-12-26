@@ -7,6 +7,8 @@
   {% include "partials/policy_live.html" %}
 </div>
 
+<div id="policy-version-viewer"></div>
+
 <section class="grid">
   <article class="card">
     <h3>Add User / Admin</h3>
@@ -21,18 +23,39 @@
   </article>
 
   <article class="card">
-    <h3>Default Upstream &amp; mTLS</h3>
+    <h3>Default Upstream, mTLS &amp; Unlisted Models</h3>
     <form hx-post="/ui/policy/models-config" hx-target="#policy-live" hx-swap="innerHTML">
-      <label>
-        Default Upstream Base URL
-        <input type="text" name="default_base_url" value="{{ live.default_base_url }}" required />
-      </label>
-      <label class="inline-check">
-        <input type="checkbox" name="require_upstream_mtls" value="true" {% if live.require_upstream_mtls %}checked{% endif %} />
-        Require upstream mTLS
-      </label>
+      <div class="row">
+        <label>
+          Default Upstream Base URL
+          <input type="text" name="default_base_url" value="{{ live.default_base_url }}" required />
+        </label>
+        <label>
+          Default TLS Server Name (optional)
+          <input type="text" name="default_tls_server_name" value="{{ live.default_tls_server_name }}" placeholder="llm.corp.internal" />
+        </label>
+      </div>
+      <div class="row">
+        <div style="display: flex; flex-direction: column; gap: 0.4rem;">
+          <label class="inline-check">
+            <input type="checkbox" name="require_upstream_mtls" value="true" {% if live.require_upstream_mtls %}checked{% endif %} />
+            Require upstream mTLS
+          </label>
+          <label class="inline-check">
+            <input type="checkbox" name="unlisted_allowed" value="true" {% if live.unlisted_models_allowed %}checked{% endif %} />
+            Allow unlisted models
+          </label>
+        </div>
+        <label>
+          Unlisted Model FS Ceiling
+          <select name="unlisted_fs_mode">
+            <option value="read_only" {% if live.unlisted_fs_mode == "read_only" %}selected{% endif %}>Locked Read-Only</option>
+            <option value="read_write" {% if live.unlisted_fs_mode == "read_write" %}selected{% endif %}>Up to Read-Write</option>
+          </select>
+        </label>
+      </div>
       <div style="margin-top: 0.5rem;">
-        <button type="submit">Save Upstream Settings</button>
+        <button type="submit">Save Model Defaults</button>
       </div>
     </form>
   </article>
@@ -65,7 +88,7 @@
           </select>
         </label>
         <label>
-          Exact / Min Port
+          Exact Port
           <input type="number" name="port_exact" placeholder="443" />
         </label>
         <label>
@@ -76,7 +99,7 @@
           </div>
         </label>
       </div>
-      <button type="submit">Add Upstream Rule</button>
+      <button type="submit">Add Model Upstream Rule</button>
     </form>
   </article>
 
@@ -113,58 +136,218 @@
           <input type="number" name="task_timeout_secs_max" min="60" value="{{ live.limits.timeout_max }}" required />
         </label>
       </div>
-      <button type="submit">Save Limits</button>
+      <button type="submit">Save Problem Limits</button>
     </form>
   </article>
 </section>
 
-<article class="card">
-  <h3>Add or Update Model</h3>
-  <form hx-post="/ui/policy/models/upsert" hx-target="#policy-live" hx-swap="innerHTML" data-reset-on-success="true">
-    <div class="row">
-      <label>
-        Model ID
-        <input type="text" name="model_id" placeholder="claude-sonnet-4" required />
+<article class="card" id="model-upsert-form">
+  {% include "partials/policy_model_form.html" %}
+</article>
+
+<section class="grid">
+  <article class="card">
+    <h3>Audit Governance</h3>
+    <form hx-post="/ui/policy/audit" hx-target="#policy-live" hx-swap="innerHTML">
+      <div class="row">
+        <label>
+          Pre-Task Audit (<code>on_task_proposed</code>)
+          <select name="on_task_proposed">
+            <option value="locked_true" {% if live.audit.on_task_proposed == "locked_true" %}selected{% endif %}>Locked ON</option>
+            <option value="locked_false" {% if live.audit.on_task_proposed == "locked_false" %}selected{% endif %}>Locked OFF</option>
+            <option value="default_true" {% if live.audit.on_task_proposed == "default_true" %}selected{% endif %}>Default ON</option>
+            <option value="default_false" {% if live.audit.on_task_proposed == "default_false" %}selected{% endif %}>Default OFF</option>
+          </select>
+        </label>
+        <label>
+          Runtime Tool Audit (<code>on_worker_tool</code>)
+          <select name="on_worker_tool">
+            <option value="locked_true" {% if live.audit.on_worker_tool == "locked_true" %}selected{% endif %}>Locked ON</option>
+            <option value="locked_false" {% if live.audit.on_worker_tool == "locked_false" %}selected{% endif %}>Locked OFF</option>
+            <option value="default_true" {% if live.audit.on_worker_tool == "default_true" %}selected{% endif %}>Default ON</option>
+            <option value="default_false" {% if live.audit.on_worker_tool == "default_false" %}selected{% endif %}>Default OFF</option>
+          </select>
+        </label>
+      </div>
+
+      <label class="inline-check" style="margin-bottom: 0.75rem;">
+        <input type="checkbox" name="fail_closed_on_error" value="1" {% if live.audit.fail_closed_on_error %}checked{% endif %} />
+        Fail closed on auditor error or timeout
       </label>
-      <label>
-        Description
-        <input type="text" name="description" placeholder="Fast coding worker" />
-      </label>
-    </div>
-    <div class="row">
-      <div>
-        <div class="field-label">Allowed Roles</div>
-        <div class="checks">
-          <label class="inline-check"><input type="checkbox" name="role_planner" value="1" /> planner</label>
-          <label class="inline-check"><input type="checkbox" name="role_worker" value="1" checked /> worker</label>
-          <label class="inline-check"><input type="checkbox" name="role_auditor" value="1" /> auditor</label>
+
+      <table>
+        <thead><tr><th>Tool Category</th><th>Reviewed by Default</th><th>Required Floor</th></tr></thead>
+        <tbody>
+          {% for t in live.audit.tools %}
+          <tr>
+            <td><code>{{ t.key }}</code></td>
+            <td><input type="checkbox" name="default_{{ t.key }}" value="1" {% if t.in_default %}checked{% endif %} /></td>
+            <td><input type="checkbox" name="required_{{ t.key }}" value="1" {% if t.in_required %}checked{% endif %} /></td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+      <div style="margin-top: 0.6rem;">
+        <button type="submit">Save Audit Policy</button>
+      </div>
+    </form>
+  </article>
+
+  <article class="card">
+    <h3>Sandbox Resource Limits (RLimits)</h3>
+    <form hx-post="/ui/policy/rlimits" hx-target="#policy-live" hx-swap="innerHTML">
+      <div class="row-3">
+        <label>
+          Memory Default (MiB)
+          <input type="number" name="mem_default_mib" min="1" value="{{ live.rlimits.memory_mib.default }}" required />
+        </label>
+        <label>
+          Memory Min (MiB)
+          <input type="number" name="mem_min_mib" min="1" value="{{ live.rlimits.memory_mib.min_str }}" />
+        </label>
+        <label>
+          Memory Max (MiB)
+          <input type="number" name="mem_max_mib" min="1" value="{{ live.rlimits.memory_mib.max_str }}" />
+        </label>
+      </div>
+      <div class="row-3">
+        <label>
+          CPU Default (secs)
+          <input type="number" name="cpu_default" min="1" value="{{ live.rlimits.cpu_secs.default }}" required />
+        </label>
+        <label>
+          CPU Min (secs)
+          <input type="number" name="cpu_min" min="1" value="{{ live.rlimits.cpu_secs.min_str }}" />
+        </label>
+        <label>
+          CPU Max (secs)
+          <input type="number" name="cpu_max" min="1" value="{{ live.rlimits.cpu_secs.max_str }}" />
+        </label>
+      </div>
+      <div class="row-3">
+        <label>
+          Open Files Default
+          <input type="number" name="fd_default" min="1" value="{{ live.rlimits.open_files.default }}" required />
+        </label>
+        <label>
+          Open Files Min
+          <input type="number" name="fd_min" min="1" value="{{ live.rlimits.open_files.min_str }}" />
+        </label>
+        <label>
+          Open Files Max
+          <input type="number" name="fd_max" min="1" value="{{ live.rlimits.open_files.max_str }}" />
+        </label>
+      </div>
+      <div class="row-3">
+        <label>
+          Processes Default
+          <input type="number" name="procs_default" min="1" value="{{ live.rlimits.processes.default }}" required />
+        </label>
+        <label>
+          Processes Min
+          <input type="number" name="procs_min" min="1" value="{{ live.rlimits.processes.min_str }}" />
+        </label>
+        <label>
+          Processes Max
+          <input type="number" name="procs_max" min="1" value="{{ live.rlimits.processes.max_str }}" />
+        </label>
+      </div>
+      <button type="submit">Save RLimits Policy</button>
+    </form>
+  </article>
+</section>
+
+<section class="grid">
+  <article class="card">
+    <h3>MCP Global Settings</h3>
+    <form hx-post="/ui/policy/mcp-config" hx-target="#policy-live" hx-swap="innerHTML">
+      <div style="display: flex; flex-direction: column; gap: 0.45rem; margin-bottom: 0.75rem;">
+        <label class="inline-check">
+          <input type="checkbox" name="require_upstream_mtls" value="1" {% if live.mcp.require_upstream_mtls %}checked{% endif %} />
+          Require upstream mTLS for HTTP MCP servers
+        </label>
+        <label class="inline-check">
+          <input type="checkbox" name="allow_stdio_servers" value="1" {% if live.mcp.allow_stdio_servers %}checked{% endif %} />
+          Allow local stdio MCP servers inside bwrap
+        </label>
+        <label class="inline-check">
+          <input type="checkbox" name="unlisted_allowed" value="1" {% if live.mcp.unlisted_allowed %}checked{% endif %} />
+          Allow unlisted host-local MCP servers
+        </label>
+      </div>
+      <div class="row">
+        <label>
+          Unlisted Access Tier
+          <select name="unlisted_access_tier">
+            <option value="read_only" {% if live.mcp.unlisted_access_tier == "read_only" %}selected{% endif %}>Read-Only</option>
+            <option value="mutating" {% if live.mcp.unlisted_access_tier == "mutating" %}selected{% endif %}>Mutating</option>
+          </select>
+        </label>
+        <div>
+          <div class="field-label">Unlisted Allowed Roles</div>
+          <div class="checks">
+            <label class="inline-check"><input type="checkbox" name="unlisted_role_planner" value="1" {% if live.mcp.unlisted_role_planner %}checked{% endif %} /> planner</label>
+            <label class="inline-check"><input type="checkbox" name="unlisted_role_worker" value="1" {% if live.mcp.unlisted_role_worker %}checked{% endif %} /> worker</label>
+            <label class="inline-check"><input type="checkbox" name="unlisted_role_auditor" value="1" {% if live.mcp.unlisted_role_auditor %}checked{% endif %} /> auditor</label>
+          </div>
         </div>
       </div>
-      <label>
-        Max Filesystem Access
-        <select name="max_fs_mode">
-          <option value="read_only">Locked Read-Only (untrusted)</option>
-          <option value="read_write">Up to Read-Write (trusted)</option>
-        </select>
-      </label>
+      <button type="submit">Save MCP Settings</button>
+    </form>
+  </article>
+
+  <article class="card">
+    <h3>Add Allowed MCP Upstream</h3>
+    <form hx-post="/ui/policy/mcp-upstreams/add" hx-target="#policy-live" hx-swap="innerHTML" data-reset-on-success="true">
+      <div class="row">
+        <label>
+          Scheme
+          <select name="scheme">
+            <option value="https_only">https only</option>
+            <option value="http_or_https">http or https</option>
+          </select>
+        </label>
+        <label>
+          Host (hostname or IPv4)
+          <input type="text" name="host" placeholder="mcp.corp.internal" required />
+        </label>
+      </div>
+      <div class="row-3">
+        <label>
+          Port Rule
+          <select name="port_mode">
+            <option value="exact">Exact</option>
+            <option value="any">Any</option>
+            <option value="range">Range</option>
+          </select>
+        </label>
+        <label>
+          Exact Port
+          <input type="number" name="port_exact" placeholder="443" />
+        </label>
+        <label>
+          Range Min / Max
+          <div class="row">
+            <input type="number" name="port_min" placeholder="min" />
+            <input type="number" name="port_max" placeholder="max" />
+          </div>
+        </label>
+      </div>
+      <button type="submit">Add MCP Upstream Rule</button>
+    </form>
+  </article>
+</section>
+
+<article class="card" id="mcp-server-upsert-form">
+  {% include "partials/policy_mcp_form.html" %}
+</article>
+
+<article class="card">
+  <details>
+    <summary>Advanced: Raw AdminPolicy JSON Editor (Full Schema &amp; Governance Modes)</summary>
+    <div id="policy-raw-form">
+      {% include "partials/policy_raw_form.html" %}
     </div>
-    <div class="row">
-      <label>
-        Base URL Override (optional, must match Allowed Upstreams)
-        <input type="text" name="base_url" placeholder="default: {{ live.default_base_url }}" />
-      </label>
-      <label>
-        API Key Env Ref (optional)
-        <input type="text" name="api_key_ref" placeholder="CORP_MODEL_KEY" />
-      </label>
-    </div>
-    <label class="inline-check">
-      <input type="checkbox" name="enabled" value="1" checked />
-      Enabled immediately
-    </label>
-    <div style="margin-top: 0.5rem;">
-      <button type="submit">Save Model</button>
-    </div>
-  </form>
+  </details>
 </article>
 {% endblock %}
